@@ -452,10 +452,10 @@ pub fn take_out<S: Mail>(shared: &Shared<S>, side: usize, id: u64) -> Option<Mes
     message
 }
 
-/// Before this process lets go of a side, somebody else has to take what it keeps for that.
-pub fn leave_letters<S: Mail>(shared: &Shared<S>, side: usize) {
+/// Before this process lets go of a side, or ends, somebody else has to take what it keeps for that.
+pub fn leave_letters<S: Mail>(shared: &Shared<S>, side: usize, ends: bool) {
     let kept: Vec<Parcel> = shared.lock().letters(side).iter().filter_map(|m| m.gifts.clone()).filter(Parcel::is_here).collect();
-    if kept.is_empty() || shared.count(side) > 1 { return; }
+    if kept.is_empty() || !ends && shared.count(side) > 1 { return; }
     match shared.holders(side).into_iter().find(|&p| p != Process::own()) {
         Some(other) => for parcel in kept { hand(shared, parcel, other); },
         None => {
@@ -654,9 +654,10 @@ impl Paired {
     }
 }
 
-impl Drop for Paired { fn drop(&mut self) { leave_letters(&self.both, self.side); self.both.leave(self.side); } }
+impl Drop for Paired { fn drop(&mut self) { leave_letters(&self.both, self.side, false); self.both.leave(self.side); } }
 
 impl Object for Paired {
+    fn ends(&self) { leave_letters(&self.both, self.side, true); }
     fn read(&self, to: &mut [u8]) -> Option<i64> {
         if to.is_empty() { return Some(0); }
         self.try_receive(to, true).map(|got| got.map_or_else(|error| error, Got::only_bytes))

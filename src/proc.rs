@@ -2,7 +2,7 @@
 //! `/etc` that depend on where the computer is.
 
 use crate::system::{self, RELEASE, adapters, computer, name_servers};
-use crate::{family, files, image, memory, tree, win::*};
+use crate::{family, files, image, memory, ptys, tree, win::*};
 use std::sync::LazyLock;
 
 /// What one of those files says now.
@@ -53,7 +53,7 @@ fn about_self(name: &str) -> Option<String> {
         "stat" => {
             let ([user, kernel], own) = (system::time_spent().map(|t| t / 100_000), memory_use());
             let zeros = |n: usize| " 0".repeat(n);
-            format!("{id} ({}) R {} {} {} 0 -1 4194304 {} 0 0 0 {user} {kernel} 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 {}", own_name(), family::parent(), family::group_of(0), family::session_of(0), own.faults, started(), memory::taken(), own.now / 4096, image::first_rsp())
+            format!("{id} ({}) R {} {} {} {} -1 4194304 {} 0 0 0 {user} {kernel} 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 {}", own_name(), family::parent(), family::group_of(0), family::session_of(0), match ptys::own() { ptys::NONE => 0, ptys::WINDOW_OF_WINDOWS if ptys::exists(0) => ptys::place(0)[1], ptys::WINDOW_OF_WINDOWS => 0, own => ptys::place(own - 1)[1] }, own.faults, started(), memory::taken(), own.now / 4096, image::first_rsp())
                 + &zeros(9) + " 17" + &zeros(14) + "\n"
         }
         "statm" => format!("{} {} 0 0 0 {1} 0\n", memory::taken() / 4096, memory_use().now / 4096),
@@ -199,8 +199,30 @@ fn new_id() -> String {
     [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-")
 }
 
+/// The devices in `/dev`: the permissions, the number of the file, and what Linux calls the device.
+pub const DEVICES: [(&str, u32, [u64; 2]); 7] = [
+    ("null", 0o666, [4, 0x103]), ("zero", 0o666, [5, 0x105]), ("full", 0o666, [6, 0x107]), ("random", 0o666, [7, 0x108]),
+    ("urandom", 0o666, [8, 0x109]), ("tty", 0o666, [11, 0x500]), ("ptmx", 0o666, [2, 0x502]),
+];
+
+pub fn device(name: &str) -> Option<(u32, [u64; 2])> {
+    const IS_DEVICE: u32 = 0o020000;
+    let name = name.strip_prefix("/dev/")?;
+    if name == "pts/ptmx" { return Some((IS_DEVICE, ptys::place_of_maker())); }
+    if let Some(number) = name.strip_prefix("pts/") { return number.parse().ok().filter(|&n| ptys::exists(n)).map(|n| (IS_DEVICE | 0o620, ptys::place(n))); }
+    DEVICES.iter().find(|d| d.0 == name).map(|d| (IS_DEVICE | d.1, d.2))
+}
+
+/// The number of an open file, if the name stands for one.
+pub fn number_in(name: &str) -> Option<u64> {
+    match name { "/dev/stdin" => return Some(0), "/dev/stdout" => return Some(1), "/dev/stderr" => return Some(2), _ => {} }
+    let own = || { let (who, rest) = name.strip_prefix("/proc/")?.split_once('/')?; (who == "self" || who == "thread-self" || who.parse() == Ok(family::number())).then_some(rest)?.strip_prefix("fd/") };
+    name.strip_prefix("/dev/fd/").or_else(own)?.parse().ok()
+}
+
 /// The places in `/proc` that are links, such as to the files that the program has open.
 pub fn link(name: &str) -> Option<String> {
+    match name { "/dev/fd" => return Some("/proc/self/fd".into()), "/dev/stdin" | "/dev/stdout" | "/dev/stderr" => return Some(format!("/proc/self/fd/{}", number_in(name)?)), _ => {} }
     let rest = name.strip_prefix("/proc/")?;
     if rest == "self" { return Some(family::number().to_string()); }
     if rest == "mounts" { return Some("self/mounts".into()); }

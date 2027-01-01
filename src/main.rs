@@ -20,6 +20,7 @@ mod pipes;
 mod proc;
 mod project;
 mod rewrite;
+mod ptys;
 mod rules;
 mod segments;
 mod setup;

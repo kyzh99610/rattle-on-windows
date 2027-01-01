@@ -406,11 +406,13 @@ impl<S: State> Shared<S> {
 
     /// Takes sides of what has this number, which starts out as `fresh` if nobody has it yet.
     pub fn join(id: u64, fresh: S, sides: [u32; 2], changes: impl FnOnce(&mut S)) -> Option<Arc<Shared<S>>> {
-        // Only one thread at a time may find out that nobody has it.
+        // Only one thread of all processes at a time may find out that nobody has it. This isn't the turn to change it, as
+        // another thread here could wait for that turn already, and keep this one from ever getting to it.
         static JOINS: Mutex<()> = Mutex::new(());
         let _alone = JOINS.lock().unwrap();
         let first = Place::open(id, S::MOST)?;
-        unsafe { WaitForSingleObject(first.turn, u32::MAX) };
+        let alone = unsafe { CreateMutexW(std::ptr::null(), 0, name(&format!("{id:x}-join")).as_ptr()) };
+        unsafe { WaitForSingleObject(alone, u32::MAX) };
         let shared = if first.version() == 0 {
             let new = Shared::with_id(id, fresh, [0; 2]);
             new.publish();
@@ -420,7 +422,7 @@ impl<S: State> Shared<S> {
             shared.give(Process::own(), sides);
             changes(&mut shared.lock());
         }
-        unsafe { ReleaseMutex(first.turn) };
+        unsafe { ReleaseMutex(alone); CloseHandle(alone); }
         shared
     }
 
@@ -457,6 +459,7 @@ impl<S: State> Watched for Shared<S> {
         guard.own.change_holders(|all| all.retain(|h| h.process != process));
         drop(guard);
         self.turn.next();
+        S::changed(self);
     }
 }
 

@@ -30,11 +30,14 @@ pub const TERMINATE: u32 = 15;
 pub const CHILD: u32 = 17;
 const CONTINUE: u32 = 18;
 const STOP: u32 = 19;
+pub const SUSPEND: u32 = 20;
 const URGENT_DATA: u32 = 23;
 const WINDOW: u32 = 28;
 /// What nobody wants to hear of unless they ask.
 const QUIET: u64 = bit(CHILD) | bit(CONTINUE) | bit(URGENT_DATA) | bit(WINDOW);
 const NEVER_BLOCKED: u64 = bit(KILL) | bit(STOP);
+/// These halt a program until it's told to go on.
+const HALTS: u64 = bit(STOP) | bit(SUSPEND) | bit(21) | bit(22);
 
 /// A call was interrupted.
 pub const EINTR: i64 = -4;
@@ -183,7 +186,9 @@ pub fn is_thread(number: u32) -> bool { THREADS.lock().unwrap().iter().any(|t| t
 /// Ends the process. Windows first ends all other threads, and if one of them had just stopped this one to tell it of a
 /// signal, nobody would let it go on. So none may begin with that any more.
 pub fn exit(status: u32) -> ! {
+    files::ends();
     family::ends(status << 8);
+    terminal::ends();
     for _ in 0..1000 {
         match THREADS.try_lock() {
             Err(std::sync::TryLockError::WouldBlock) => unsafe { Sleep(1) },
@@ -201,6 +206,8 @@ pub fn post(info: Info, to: Option<u32>) -> i64 {
     let this = bit(info.signal);
     if info.signal == KILL { end(KILL); }
     if family::forward(info).is_some() { return 0; }
+    if this & HALTS != 0 { forget(bit(CONTINUE)); }
+    if info.signal == CONTINUE { forget(HALTS); go_on(); }
     let threads = THREADS.lock().unwrap();
     let target = match to { Some(number) => match threads.iter().find(|t| t.number == number) { None => return -3, found => found }, None => None };
     let hears = |t: &&Arc<Thread>| t.mask() & this == 0;
@@ -214,11 +221,53 @@ pub fn post(info: Info, to: Option<u32>) -> i64 {
     };
     let handled = HANDLED.load(SeqCst);
     if (IGNORED.load(SeqCst) | QUIET & !handled) & this != 0 { return 0; }
-    if handled & this == 0 { drop(threads); end(info.signal); }
+    if handled & this == 0 {
+        drop(threads);
+        if this & HALTS == 0 { end(info.signal); }
+        halt(info.signal);
+        return 0;
+    }
     queue.add(info);
     unsafe { nudge(chosen) };
     0
 }
+
+/// No thread has these any more.
+fn forget(signals: u64) {
+    PROCESS.forget(signals);
+    for thread in THREADS.lock().unwrap().iter() { thread.queue.forget(signals); }
+}
+
+/// Which signal halted the program, or 0.
+static HALTED: AtomicU32 = AtomicU32::new(0);
+
+/// Stops all threads, each at the next place where it looks for signals.
+fn halt(signal: u32) {
+    // Without a shell that could let it go on, only one of these signals counts.
+    if signal != STOP && family::is_orphan() { return; }
+    HALTED.store(signal, SeqCst);
+    for thread in THREADS.lock().unwrap().iter() { unsafe { nudge(thread) }; }
+    family::tell_halted(signal);
+}
+
+pub fn is_halted() -> bool { HALTED.load(SeqCst) != 0 }
+
+fn go_on() {
+    if HALTED.swap(0, SeqCst) == 0 { return; }
+    unsafe { WakeByAddressAll(HALTED.as_ptr()) };
+    family::tell_halted(family::GOES_ON);
+}
+
+fn rest() {
+    loop {
+        let signal = HALTED.load(SeqCst);
+        if signal == 0 { return; }
+        unsafe { WaitOnAddress(HALTED.as_ptr(), &signal, 4, u32::MAX) };
+    }
+}
+
+/// Whether the calling thread would never hear of that signal.
+pub fn is_deaf_to(signal: u32) -> bool { is_ignored(signal) || me().is_some_and(|t| t.mask() & bit(signal) != 0) }
 
 const IO: u64 = 2;
 
@@ -262,6 +311,7 @@ pub fn waiting_for_windows() -> Option<Waiting> { waiting(IO) }
 pub fn interrupts() -> bool {
     let Some(thread) = me() else { return false };
     if STOPPED.load(SeqCst) { thread.attention().store(1, SeqCst); return true; }
+    rest();
     if thread.attention().swap(0, SeqCst) == 0 { return false; }
     let found = claim(thread);
     if found { thread.attention().store(1, SeqCst); }
@@ -282,7 +332,15 @@ fn claim(thread: &Thread) -> bool {
             PROCESS.forget(this);
             continue;
         }
-        if handled & this == 0 { end(this.trailing_zeros() + 1); }
+        if handled & this == 0 {
+            let signal = this.trailing_zeros() + 1;
+            if this & HALTS == 0 { end(signal); }
+            thread.queue.forget(this);
+            PROCESS.forget(this);
+            halt(signal);
+            rest();
+            continue;
+        }
         if thread.queue.set.load(SeqCst) & this == 0 {
             let Some(info) = PROCESS.take(this) else { continue };
             thread.queue.add(info);
@@ -302,7 +360,13 @@ pub fn stop_others() {
 pub fn is_ignored(signal: u32) -> bool { IGNORED.load(SeqCst) & bit(signal) != 0 }
 
 /// Whether it does nothing to a program that doesn't ask for it.
-pub fn is_quiet(signal: u32) -> bool { QUIET & bit(signal) != 0 }
+pub fn is_quiet(signal: u32) -> bool { (QUIET | HALTS) & bit(signal) != 0 }
+
+/// Whether the program wants to hear when those halt or go on that it started.
+pub fn hears_of_halts() -> bool {
+    const NOT_WHEN_HALTED: u64 = 1;
+    ACTIONS.lock().unwrap()[CHILD as usize].flags & NOT_WHEN_HALTED == 0
+}
 
 /// Whether the program never wants to hear how those ended that it started.
 pub fn forgets_children() -> bool {
@@ -522,6 +586,7 @@ unsafe extern "C" fn rw_deliver(context: *mut Context) { unsafe { deliver(&mut *
 pub unsafe fn deliver(c: &mut Context, mut call: Option<u64>) -> bool {
     let Some(thread) = me() else { return false };
     while STOPPED.load(SeqCst) { unsafe { Sleep(u32::MAX) }; }
+    rest();
     let mut any = false;
     c.attention.store(0, SeqCst);
     if let Some(fault) = c.fault.take() {
@@ -551,7 +616,7 @@ unsafe fn enter(c: &mut Context, thread: &Thread, info: &Info, fault: Option<&Fa
         }
         action
     };
-    match action.handler { 0 if QUIET & bit(info.signal) != 0 => return false, 0 => end(info.signal), 1 => return false, _ => {} }
+    match action.handler { 0 if (QUIET | HALTS) & bit(info.signal) != 0 => return false, 0 => end(info.signal), 1 => return false, _ => {} }
 
     let (rip, mut shown) = (c.rip, image::shown(c.rip));
     let mut again = 0;
@@ -679,6 +744,7 @@ fn watch_window() {
             loop {
                 std::thread::sleep(Duration::from_millis(200));
                 let now = terminal::window_size();
+                if let Some(size) = now && now != before { terminal::tell_size(size); }
                 if now.is_some() && now != before { post(Info::new(WINDOW, Sender::Kernel), None); }
                 before = now;
             }

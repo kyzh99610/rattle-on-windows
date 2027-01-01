@@ -4,11 +4,11 @@ use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
 use crate::shared::{Pass, Process, Shared, pass, with_anchors};
-use crate::{family, locks, net, proc, rules, signals, system, terminal, tree, win::*};
+use crate::{family, locks, net, proc, ptys, rules, signals, system, terminal, tree, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::MetadataExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub enum What {
@@ -138,6 +138,13 @@ pub fn table() -> &'static Mutex<Table> { family::acting().map_or(&*TABLE, |chil
 /// Closes everything, as another process has taken over.
 pub fn let_go() { let all = std::mem::take(&mut *TABLE.lock().unwrap()); drop(all); }
 
+/// Before the process ends, others get what it only keeps for them.
+pub fn ends() {
+    // A thread that is just being ended may have it.
+    let all: Vec<Open> = TABLE.try_lock().map_or(vec![], |table| table.iter().flatten().map(|(open, _)| open.clone()).collect());
+    for open in all { if let Some(object) = open.object() { object.ends(); } }
+}
+
 // What another process gets
 
 /// A process that gets something from this one.
@@ -236,7 +243,12 @@ impl Parcel {
         let to = Receiver { handle, process: keeper };
         let (given, anchors) = with_anchors(handle, || {
             let mut giving = Giving::new(&to);
-            let numbers = opens.iter().map(|open| Ok(Some((giving.index(open)?, false)))).collect::<Result<_, i64>>()?;
+            let numbers = opens.iter().map(|open| {
+                // The other process may not have this window.
+                let lent = matches!(open.what, What::File(handle) if is_console(handle)).then(terminal::for_others).flatten();
+                let lent = lent.map(|side| new_open(What::Object(Box::new(side)), open.status()));
+                Ok(Some((giving.index(lent.as_ref().unwrap_or(open))?, false)))
+            }).collect::<Result<_, i64>>()?;
             Ok::<Given, i64>(Given { numbers, opens: giving.given })
         });
         unsafe { CloseHandle(handle) };
@@ -268,7 +280,8 @@ pub fn describe_number(number: u64) -> Option<String> {
     let open = find_any(number)?;
     Some(match open.kind() {
         Kind::File | Kind::Folder => { let What::File(handle) = open.what else { return None }; linux_name(&full_name(handle)?) }
-        Kind::Stream if matches!(open.what, What::File(handle) if is_console(handle)) => "/dev/tty".into(),
+        Kind::Stream if matches!(open.what, What::File(handle) if is_console(handle)) => "/dev/pts/0".into(),
+        Kind::Stream if let Some(side) = open.object().and_then(|object| object.terminal()) => side.name(),
         Kind::Stream => format!("{}:[{number}]", if matches!(open.what, What::Socket(_)) { "socket" } else { "pipe" }),
         Kind::Device => "/dev/null".into(),
         _ => format!("anon_inode:[{number}]"),
@@ -320,7 +333,9 @@ impl Description {
                 2 if !is_console(*handle) => Kind::Device,
                 _ => Kind::Stream,
             },
+            What::Object(object) if object.terminal().is_some() => Kind::Stream,
             What::Object(object) if object.mode() >> 12 == 2 => Kind::Device,
+            What::Object(object) if object.mode() >> 12 == 4 => Kind::Folder,
             What::Object(object) if matches!(object.mode() >> 12, 1 | 0o14) => Kind::Stream,
             What::Socket(_) => Kind::Stream,
             _ => Kind::Other,
@@ -444,6 +459,7 @@ pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
     let (mut done, mut end) = (0, Overlapped { offset: u64::MAX, ..Default::default() });
     let at = if status & APPENDS != 0 { &mut end as *mut _ } else { std::ptr::null_mut() };
     let may_wait = unsafe { GetFileType(handle) } != 1;
+    if may_wait { terminal::settle(); }
     loop {
         if may_wait && signals::interrupts() { return signals::RESTARTS; }
         let Some(_waits) = (if may_wait { signals::waiting_for_windows().map(Some) } else { Some(None) }) else { continue };
@@ -668,7 +684,43 @@ fn folder_error(name: &[u16]) -> Option<i64> {
 }
 
 /// A file that Linux has in `/dev`. None of them can be changed by a program that has no special rights.
-unsafe fn is_device(at: u64) -> bool { at != 0 && matches!(unsafe { CStr::from_ptr(at as *const _) }.to_bytes(), b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom" | b"/dev/tty") }
+unsafe fn is_device(at: u64) -> bool { at != 0 && unsafe { CStr::from_ptr(at as *const _) }.to_str().is_ok_and(|name| proc::device(name).is_some()) }
+
+/// The folder that has a link for each open file.
+fn is_numbers(name: &str) -> bool { matches!(name.trim_end_matches('/'), "/proc/self/fd" | "/proc/thread-self/fd" | "/dev/fd") || name.trim_end_matches('/').strip_prefix("/proc/").and_then(|n| n.strip_suffix("/fd")).is_some_and(|n| n.parse() == Ok(family::number())) }
+
+struct Numbers;
+impl Object for Numbers {
+    fn read(&self, _to: &mut [u8]) -> Option<i64> { Some(EISDIR) }
+    fn ready(&self) -> u32 { events::IN | events::OUT }
+    fn turn(&self) -> &events::Turn { static NEVER: events::Turn = events::Turn::new(); &NEVER }
+    fn news(&self) -> [u32; 2] { [0; 2] }
+    fn mode(&self) -> u32 { 0o040500 }
+}
+
+/// What `stat` says of a file that only Linux has.
+unsafe fn describe_own(at: u64, to: u64, follows: bool) -> Option<i64> {
+    let name = if at == 0 { return None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok()? };
+    unsafe {
+        if let Some((mode, place)) = proc::device(name) { describe_device(mode, place, to); return Some(0); }
+        let link = proc::link(name);
+        if !follows && let Some(link) = link { describe_as(0o120777, 7, link.len() as u64, to); return Some(0); }
+        if is_numbers(name) { describe_as(0o040500, 8, 0, to); return Some(0); }
+        // Such a link leads to the open file itself, even if that has no name any more.
+        let number = proc::number_in(name)?;
+        Some(if find_any(number).is_some() { fstat(number, to) } else { ENOENT })
+    }
+}
+
+/// What tells devices apart: the number of the file, and what Linux calls the device.
+unsafe fn describe_device(mode: u32, [index, device]: [u64; 2], to: u64) {
+    const FOLDER_OF_DEVICES: u64 = 5;
+    unsafe {
+        describe_as(mode, index, 0, to);
+        put(to, FOLDER_OF_DEVICES);
+        put(to + 40, device);
+    }
+}
 
 /// The text of a file that only Linux has.
 unsafe fn text_of(at: u64) -> Option<Vec<u8>> { if at == 0 { None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok().and_then(proc::text) } }
@@ -724,10 +776,23 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             }
             if let Some(text) = own.filter(|_| flags & 3 == 0) { return passing(&text, 0, closes); }
             if let Some(device) = device { return add(What::Object(device), status, closes); }
-            if text == "/dev/tty" { return terminal::open().map_or(-6, |handle| add(What::File(handle), status, closes)); }
-            let number = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/")).and_then(|n| n.parse().ok());
-            let number = number.or(match text { "/dev/stdin" => Some(0), "/dev/stdout" => Some(1), "/dev/stderr" => Some(2), _ => None });
-            if let Some(number) = number { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
+            const NO_SUCH_DEVICE: i64 = -6;
+            if matches!(text, "/dev/ptmx" | "/dev/pts/ptmx") { return ptys::make().map_or(-28, |side| add(What::Object(Box::new(side)), status, closes)); }
+            let number = match (text, ptys::own()) {
+                ("/dev/tty", ptys::WINDOW_OF_WINDOWS) | ("/dev/pts/0", _) => return terminal::open().map_or(NO_SUCH_DEVICE, |handle| add(What::File(handle), status, closes)),
+                ("/dev/tty", ptys::NONE) => return NO_SUCH_DEVICE,
+                ("/dev/tty", own) => Some(own - 1),
+                _ => ptys::number_in(text),
+            };
+            if let Some(number) = number {
+                const STAYS_WITHOUT: u64 = 0o400;
+                let side = match ptys::open(number) { Ok(side) => side, Err(error) => return error };
+                // The first terminal that the leader of a session opens is the session's.
+                if flags & STAYS_WITHOUT == 0 && ptys::own() == ptys::NONE { side.become_own(); }
+                return add(What::Object(Box::new(side)), status, closes);
+            }
+            if is_numbers(text) { return if flags & 3 != 0 { EISDIR } else { add(What::Object(Box::new(Numbers)), status, closes) }; }
+            if let Some(number) = proc::number_in(text) { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
         }
         let is_link_itself = flags & NOT_THROUGH_LINKS != 0 || creates && fresh;
         let (at, name) = (name, if creates { match find_path(folder, name, !is_link_itself) { Ok(path) => path, Err(error) => return error } } else if is_link_itself { own_path!(folder, name) } else { path!(folder, name) });
@@ -894,7 +959,18 @@ fn release(number: u64, unlocks: bool) -> i64 {
     drop(open);
     // A thread that waits for it may hold it for the moment, and lets it go once it wakes.
     if others { events::changed(); }
+    leave_window();
     0
+}
+
+/// A program that belongs to no terminal stays when somebody closes the window that it was started in. Windows would
+/// end it together with all others there.
+pub fn leave_window() {
+    static IS_GONE: AtomicBool = AtomicBool::new(false);
+    if ptys::own() == ptys::WINDOW_OF_WINDOWS || family::acting().is_some() || IS_GONE.load(SeqCst) { return; }
+    if TABLE.lock().unwrap().iter().flatten().any(|(open, _)| matches!(open.what, What::File(handle) if is_console(handle))) { return; }
+    IS_GONE.store(true, SeqCst);
+    unsafe { FreeConsole() };
 }
 
 /// Ends the process's locks on a file that it closes one number of.
@@ -913,6 +989,7 @@ pub fn copy_to(number: u64, to: u64, closes: bool) -> i64 {
     if let Some((before, _)) = &before { unlock(before); }
     drop(before);
     events::changed();
+    leave_window();
     to as i64
 }
 
@@ -972,6 +1049,7 @@ pub unsafe fn fstat(number: u64, to: u64) -> i64 {
             return result;
         },
         What::Socket(_) => 0o140777,
+        What::Object(object) if let Some(side) = object.terminal() => { unsafe { describe_device(object.mode(), side.place(), to) }; return 0; }
         What::Object(object) => object.mode(),
         What::Epoll(_) => 0o600,
     };
@@ -994,7 +1072,7 @@ unsafe fn describe_as(mode: u32, index: u64, size: u64, to: u64) {
 /// `stat` and `lstat`, which doesn't follow a symbolic link.
 pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
     unsafe {
-        if is_device(name) { describe_as(0o020666, 5, 0, to); return 0; }
+        if let Some(result) = describe_own(name, to, follows) { return result; }
         if let Some(text) = text_of(name) { describe_as(0o100444, 6, text.len() as u64, to); return 0; }
         let follows = follows || ending(name).1;
         let name = if follows { path!(folder, name) } else { own_path!(folder, name) };
@@ -1034,9 +1112,10 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<String>) -> i64 {
         put(to + 28, system::owner());
         put(to + 56, 4096u64);
         let kind = GetFileType(handle);
+        if kind == 2 && let Some((mode, place)) = proc::device(if is_console(handle) { "/dev/pts/0" } else { "/dev/null" }) { describe_device(mode, place, to); return 0; }
         if kind != 1 {
             put(to + 16, 1u64);
-            put(to + 24, if kind == 2 { 0o020666u32 } else { 0o010666 });
+            put(to + 24, 0o010666u32);
             return 0;
         }
         let mut info = FileInfo::default();
@@ -1081,6 +1160,8 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
             put(to + new, seconds);
             put(to + new + 8, nanoseconds as u32);
         }
+        let device = get::<u64>(at + 40) as u32;
+        put(to + 128, [device >> 8 & 0xfff, device & 0xff]);
         put(to + 140, get::<u64>(at) as u32);
         0
     }
@@ -1088,9 +1169,26 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
 
 struct Entry { name: String, kind: u8, index: u64 }
 
+const DEVICE: u8 = 2;
+const LINK: u8 = 10;
+
+/// What the folder of this program's open files has in it.
+fn list_numbers() -> Vec<Entry> {
+    let all = table().lock().unwrap();
+    let numbers = all.iter().enumerate().rev().filter(|(_, entry)| entry.is_some()).map(|(n, _)| Entry { name: n.to_string(), kind: LINK, index: n as u64 + 2 });
+    numbers.chain(["..", "."].map(|n| Entry { name: n.into(), kind: 4, index: 1 })).collect()
+}
+
 fn list(handle: Handle) -> Option<Vec<Entry>> {
     let mut entries: Vec<Entry> = [".", ".."].map(|n| Entry { name: n.into(), kind: 4, index: 1 }).into();
-    for (index, entry) in std::fs::read_dir(full_name(handle)?).ok()?.enumerate() {
+    let folder = full_name(handle)?;
+    let more = match tree::root().and_then(|_| tree::name_of(&folder)).as_deref() {
+        Some("/dev") => proc::DEVICES.iter().map(|d| (d.0.to_string(), DEVICE)).chain(["fd", "stdin", "stdout", "stderr"].map(|name| (name.into(), LINK))).collect(),
+        Some("/dev/pts") => ptys::all().iter().map(u64::to_string).chain(["ptmx".into()]).map(|name| (name, DEVICE)).collect(),
+        _ => vec![],
+    };
+    entries.extend(more.into_iter().enumerate().map(|(index, (name, kind))| Entry { name, kind, index: 1 << 40 | index as u64 }));
+    for (index, entry) in std::fs::read_dir(folder).ok()?.enumerate() {
         let entry = entry.ok()?;
         const STANDS_FOR_SOMETHING: u32 = 0x400;
         // For what Linux doesn't know here, programs look at the file itself.
@@ -1104,10 +1202,9 @@ fn list(handle: Handle) -> Option<Vec<Entry>> {
 
 pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
     let open = open!(number);
-    let What::File(handle) = open.what else { return ENOTDIR };
     if open.kind() != Kind::Folder { return ENOTDIR; }
     let mut left = open.list.lock().unwrap();
-    if left.is_none() { *left = list(handle); }
+    if left.is_none() { *left = match open.what { What::File(handle) => list(handle), _ => Some(list_numbers()) }; }
     let Some(left) = left.as_mut() else { return -20 };
     let mut used = 0;
     while let Some(entry) = left.last() {
@@ -1183,6 +1280,7 @@ pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
     unsafe {
         match (request, &open.what) {
             (_, What::File(handle)) if is_console(*handle) && let Some(result) = terminal::control(request, to) => result,
+            (_, What::Object(object)) if request != SET_NONBLOCKING && let Some(side) = object.terminal() => side.control(request, to),
             (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
             (UNREAD, What::Socket(_)) => net::unread(number, to),
             (UNSENT, What::Socket(socket)) => { put(to, socket.unsent()); 0 }

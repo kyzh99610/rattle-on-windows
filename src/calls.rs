@@ -84,7 +84,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             13 => signals::set_action(a, b, d, e),
             14 if a <= 2 => signals::set_mask(a, b, d, e),
             14 => if b == 0 || image::on_main_stack(b) { -22 } else { -14 },
-            16 => files::device_control(a, b, d),
+            16 => files::device_control(a, b as u32 as u64, d),
             17 => files::read_at(a, b, d, e),
             18 => files::write_at(a, b, d, e),
             19 => files::read_parts(a, b, d),

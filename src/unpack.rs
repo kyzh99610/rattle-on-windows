@@ -110,6 +110,6 @@ pub fn unpack(archive: &Path, folder: &Path) -> Result<usize> {
     let (ended, said) = (tar.wait(), said.join().unwrap_or_default());
     let problems: Vec<&str> = said.lines().filter(|line| !line.contains("translate") && !line.contains("previous errors")).collect();
     if ended.is_err() || count == 0 || !problems.is_empty() { return Err(format!("Windows' tar.exe can't read {}. {}", archive.display(), problems.join("\n"))); }
-    for name in ["dev/shm", "proc", "sys", "tmp", "root", "run"] { let _ = std::fs::create_dir_all(place(name)?); }
+    for name in ["dev/shm", "dev/pts", "proc", "sys", "tmp", "root", "run"] { let _ = std::fs::create_dir_all(place(name)?); }
     Ok(count)
 }

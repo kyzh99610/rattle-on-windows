@@ -17,14 +17,14 @@ use crate::events::{self, EINVAL, Object, Turn};
 use crate::files::{self, Giving, Open, Receiver, Table, What};
 use crate::shared::{self, Pass, Process, Shared, State, pass};
 use crate::signals::{self, Info, Sender};
-use crate::{image, memory, segments, system, tree, win::*};
+use crate::{image, memory, ptys, segments, system, tree, win::*};
 use std::ffi::{CStr, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,8 @@ pub fn own_number() -> u32 { if acting().is_some() { number() | PLAYED } else { 
 fn is_own(which: u32) -> bool { which == own_number() }
 
 /// What others can see of a program: who runs it, who started it, how it ended, and the signals that they sent to it.
-pub struct Seat { process: Process, parent: u32, parent_process: Process, group: u32, session: u32, status: Option<u32>, mail: Vec<Info> }
-pass!(Seat { process, parent, parent_process, group, session, status, mail });
+pub struct Seat { process: Process, parent: u32, parent_process: Process, group: u32, session: u32, status: Option<u32>, halted: u32, mail: Vec<Info> }
+pass!(Seat { process, parent, parent_process, group, session, status, halted, mail });
 impl State for Seat { const MOST: usize = 1 << 14; fn closed(&mut self, _side: usize) {} }
 
 fn seat_of(number: u32) -> u64 { (number as u64) << 32 | u32::MAX as u64 }
@@ -58,14 +58,25 @@ static SEAT: OnceLock<Arc<Shared<Seat>>> = OnceLock::new();
 fn seat() -> &'static Arc<Shared<Seat>> {
     SEAT.get_or_init(|| {
         let none = Process { id: 1, started: 0 };
-        let seat = Shared::with_id(seat_of(number()), Seat { process: Process::own(), parent: 1, parent_process: none, group: number(), session: number(), status: None, mail: vec![] }, [1, 0]);
+        let seat = Shared::with_id(seat_of(number()), Seat { process: Process::own(), parent: 1, parent_process: none, group: number(), session: number(), status: None, halted: 0, mail: vec![] }, [1, 0]);
         seat.publish();
         seat
     })
 }
 
 /// One that this program started. Another program of Windows has no seat.
-struct Child { number: u32, process: Process, handle: Handle, seat: Option<Arc<Shared<Seat>>>, group: u32, killed: Option<u32>, status: Option<u32> }
+struct Child {
+    number: u32,
+    process: Process,
+    handle: Handle,
+    seat: Option<Arc<Shared<Seat>>>,
+    group: u32,
+    killed: Option<u32>,
+    status: Option<u32>,
+    /// The signal that halted it, as far as this one knows, and what `wait` still has to say of that.
+    halted: u32,
+    news: Option<u32>,
+}
 
 impl Drop for Child { fn drop(&mut self) { if self.handle != 0 { unsafe { CloseHandle(self.handle) }; } } }
 
@@ -90,7 +101,7 @@ fn update(children: &mut Vec<Child>, gone: &[Process]) -> Vec<(u32, u32)> {
 fn add_child(number: u32, from: Receiver, seat: Option<Arc<Shared<Seat>>>, group: u32) {
     shared::watch(from.process);
     shared::listen();
-    children().lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None });
+    children().lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None, halted: 0, news: None });
     // It may have ended before it was in the list.
     look(&[]);
 }
@@ -109,10 +120,59 @@ fn status_of(handle: Handle) -> u32 {
     }
 }
 
+/// In the place of a signal that halted a program: it goes on again.
+pub const GOES_ON: u32 = u32::MAX;
+
+/// Finds out which of them halted or went on.
+fn update_halted(children: &mut [Child]) -> Vec<Info> {
+    let mut news = vec![];
+    for child in children.iter_mut().filter(|c| c.status.is_none()) {
+        let Some(now) = child.seat.as_ref().map(|seat| seat.lock().halted).filter(|&now| now != child.halted) else { continue };
+        child.halted = now;
+        const WENT_ON: u32 = 0xffff;
+        child.news = Some(if now == GOES_ON { WENT_ON } else { now << 8 | 0x7f });
+        news.push(about_halt(child.number, now));
+    }
+    news
+}
+
+fn about_halt(number: u32, now: u32) -> Info {
+    const HALTED: i32 = 5;
+    const WENT_ON: i32 = 6;
+    let (code, value) = if now == GOES_ON { (WENT_ON, 18) } else { (HALTED, now) };
+    Info { signal: signals::CHILD, code, more: [number as u64 | (system::ids(false)[0] as u64) << 32, value as u64, 0, 0] }
+}
+
+/// A signal halted this program, or it goes on.
+pub fn tell_halted(now: u32) { if let Some(seat) = SEAT.get() { seat.lock().halted = now; } }
+
+/// Whether nobody in this session could let this program's group go on, as no shell has started it.
+pub fn is_orphan() -> bool {
+    let Some(seat) = SEAT.get() else { return true };
+    let (group, session, mut parent) = { let own = seat.lock(); (own.group, own.session, own.parent) };
+    for _ in 0..1000 {
+        if parent <= 1 { return true; }
+        match ask(parent, |its| (its.group, its.session, its.parent)) {
+            Some((_, its, _)) if its != session => return true,
+            Some((its, ..)) if its != group => return false,
+            Some((.., next)) => parent = next,
+            None => return true,
+        }
+    }
+    true
+}
+
 /// Something happened to other processes, or they changed what this one shares with them.
 pub fn look(gone: &[Process]) {
     let ended = {
         let mut children = CHILDREN.lock().unwrap();
+        let halted = update_halted(&mut children);
+        if !halted.is_empty() {
+            drop(children);
+            CHANGED.next();
+            if signals::hears_of_halts() { for info in halted { signals::post(info, None); } }
+            children = CHILDREN.lock().unwrap();
+        }
         let ended = update(&mut children, gone);
         if !ended.is_empty() && signals::forgets_children() { children.retain(|c| c.status.is_none()); }
         ended
@@ -124,7 +184,11 @@ pub fn look(gone: &[Process]) {
     let Some(seat) = SEAT.get() else { return };
     let mail = {
         let mut own = seat.lock();
-        if gone.contains(&own.parent_process) { own.parent = 1; }
+        if gone.contains(&own.parent_process) {
+            own.parent = 1;
+            // Nobody else would let it go on.
+            if signals::is_halted() { for signal in [signals::HANGUP, 18] { own.mail.push(Info::new(signal, Sender::Kernel)); } }
+        }
         // The program that runs in this one's place reads its own.
         if own.process == Process::own() && !own.mail.is_empty() { std::mem::take(&mut own.mail) } else { vec![] }
     };
@@ -142,6 +206,7 @@ fn about_end(number: u32, status: u32) -> Info {
 /// This program ends now, in this way.
 pub fn ends(status: u32) {
     segments::let_go();
+    ptys::ends();
     let Some(seat) = SEAT.get() else { return };
     let mut own = seat.lock();
     if own.status.is_none() { own.status = Some(status); }
@@ -150,14 +215,23 @@ pub fn ends(status: u32) {
 // What the program asks for
 
 /// Returns the number, the status and the time that it took of one that has ended and that the program wants to hear of.
-fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool) -> Result<Option<(u32, u32, [u64; 2])>, i64> {
+/// `also` says whether that is so for those that halted (2) or went on (8), too.
+fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool, also: u64) -> Result<Option<(u32, u32, [u64; 2])>, i64> {
+    const WENT_ON: u32 = 0xffff;
+    let has_ended = |c: &Child| also & ENDED != 0 && c.status.is_some();
+    let has_news = |c: &Child| c.status.is_none() && c.news.is_some_and(|news| also & if news == WENT_ON { 8 } else { 2 } != 0);
     loop {
         let seen = CHANGED.now();
         {
             let mut children = children().lock().unwrap();
             if acting().is_some() { update(&mut children, &[]); }
-            if let Some(at) = children.iter().position(|c| wants(c) && c.status.is_some()) {
-                let child = &children[at];
+            if acting().is_some() { update_halted(&mut children); }
+            if let Some(at) = children.iter().position(|c| wants(c) && (has_ended(c) || has_news(c))) {
+                let child = &mut children[at];
+                if child.status.is_none() {
+                    let news = if keeps { child.news } else { child.news.take() };
+                    return Ok(Some((child.number, news.unwrap_or(0), [0; 2])));
+                }
                 let (mut other, mut kernel, mut user) = ([0u64; 2], 0, 0);
                 let [created, ended] = &mut other;
                 unsafe { GetProcessTimes(child.handle, created, ended, &mut kernel, &mut user) };
@@ -174,6 +248,9 @@ fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool) -> Resul
     }
 }
 
+/// `WEXITED`.
+const ENDED: u64 = 4;
+
 unsafe fn give_usage(time: [u64; 2], to: u64) {
     if to == 0 { return; }
     unsafe { put(to, [0u64; 18]); put(to, time.map(|t| [t / 10_000_000, t % 10_000_000 / 10])); }
@@ -187,7 +264,7 @@ pub unsafe fn wait(which: i32, to: u64, options: u64, usage: u64) -> i64 {
     if options & !0xe000_000b != 0 { return EINVAL; }
     let group = match which { 0 => own_group(), i32::MIN..=-2 => which.unsigned_abs(), _ => 0 };
     let wants = |c: &Child| match which { -1 => true, 1.. => c.number == which as u32, _ => is_in(c, group) };
-    match next_ended(wants, options & AT_ONCE == 0, false) {
+    match next_ended(wants, options & AT_ONCE == 0, false, options & 10 | ENDED) {
         Ok(Some((number, status, time))) => unsafe {
             if to != 0 { put(to, status); }
             give_usage(time, usage);
@@ -201,16 +278,14 @@ pub unsafe fn wait(which: i32, to: u64, options: u64, usage: u64) -> i64 {
 /// `waitid`.
 pub unsafe fn wait_for(kind: u64, which: u64, to: u64, options: u64, usage: u64) -> i64 {
     const AT_ONCE: u64 = 1;
-    const ENDED: u64 = 4;
     const KEEPS: u64 = 0x0100_0000;
     let which = which as u32;
     if kind > 2 || options & 14 == 0 { return EINVAL; }
-    if options & ENDED == 0 { return if options & AT_ONCE != 0 { 0 } else { ECHILD }; }
     let group = if which == 0 { own_group() } else { which };
     let wants = |c: &Child| match kind { 0 => true, 1 => c.number == which, _ => is_in(c, group) };
-    match next_ended(wants, options & AT_ONCE == 0, options & KEEPS != 0) {
+    match next_ended(wants, options & AT_ONCE == 0, options & KEEPS != 0, options & 14) {
         Ok(found) => unsafe {
-            if to != 0 { match found { Some((number, status, _)) => about_end(number, status).write(to), None => put(to, [0u8; 128]) } }
+            if to != 0 { match found { Some((number, 0xffff, _)) => about_halt(number, GOES_ON).write(to), Some((number, status, _)) if status & 0xff == 0x7f => about_halt(number, status >> 8).write(to), Some((number, status, _)) => about_end(number, status).write(to), None => put(to, [0u8; 128]) } }
             if let Some((.., time)) = found { give_usage(time, usage); }
             0
         },
@@ -248,10 +323,13 @@ pub fn set_group(which: u64, group: u64) -> i64 {
 }
 
 pub fn start_session() -> i64 {
-    if let Some(child) = acting() { child.group.store(0, SeqCst); child.has_session.store(1, SeqCst); return own_number() as i64; }
+    if let Some(child) = acting() { child.group.store(0, SeqCst); child.has_session.store(1, SeqCst); child.terminal.store(ptys::NONE, SeqCst); return own_number() as i64; }
     let mut own = seat().lock();
     if own.group == number() { return EPERM; }
     (own.group, own.session) = (number(), number());
+    drop(own);
+    ptys::enter(ptys::NONE);
+    files::leave_window();
     number() as i64
 }
 
@@ -312,6 +390,8 @@ pub struct Newborn {
     has_session: AtomicU32,
     /// Whether the keyboard is for the child's group once it has one.
     takes_terminal: AtomicU32,
+    /// The terminal that the child belongs to, if that isn't the parent's.
+    terminal: AtomicU64,
     parent: context::Given,
     parent_mask: u64,
     number_to: u64,
@@ -321,6 +401,17 @@ pub struct Newborn {
 pub fn acting() -> Option<&'static Newborn> { context::current().and_then(|c| unsafe { (*c).newborn.as_deref() }) }
 
 const SAME_GROUP: u32 = u32::MAX;
+const SAME_TERMINAL: u64 = u64::MAX - 1;
+
+impl Newborn {
+    pub fn terminal(&self) -> Option<u64> { Some(self.terminal.load(SeqCst)).filter(|&t| t != SAME_TERMINAL) }
+    /// Whether it began a session of its own.
+    pub fn leads(&self) -> bool { self.has_session.load(SeqCst) != 0 }
+    pub fn take_terminal(&self, terminal: u64) {
+        self.terminal.store(terminal, SeqCst);
+        self.takes_terminal.store((terminal != ptys::NONE) as u32, SeqCst);
+    }
+}
 
 /// Whether the group that gets the terminal is the one of a child that has no number yet. It gets the terminal later.
 pub fn takes_terminal(group: u32) -> bool {
@@ -343,7 +434,7 @@ pub unsafe fn divide(c: &mut Context, flags: u64, stack: u64, parent_to: u64, ch
         actions: Mutex::new(outer.as_ref().map_or_else(signals::actions, |child| *child.actions.lock().unwrap())),
         mask: outer.as_ref().map_or(thread.mask(), |child| child.mask.load(SeqCst)).into(),
         outer, children: Mutex::default(), table: Mutex::new(table),
-        group: SAME_GROUP.into(), has_session: 0.into(), takes_terminal: 0.into(), parent: c.give(), parent_mask: thread.mask(), number_to: parent_to,
+        group: SAME_GROUP.into(), has_session: 0.into(), takes_terminal: 0.into(), terminal: SAME_TERMINAL.into(), parent: c.give(), parent_mask: thread.mask(), number_to: parent_to,
     };
     // The child's handlers would be the parent's, so nothing comes through until it's the parent again.
     thread.set_mask(!0);
@@ -373,7 +464,7 @@ pub fn child_ends(c: &mut Context, code: u32) -> i64 {
     let (number, status) = (NUMBERS.fetch_add(4, SeqCst), (code & 0xff) << 8);
     let result = become_parent(c, number);
     if !signals::forgets_children() {
-        children().lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status) });
+        children().lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status), halted: 0, news: None });
     }
     CHANGED.next();
     signals::post(about_end(number, status), None);
@@ -390,10 +481,11 @@ struct Birth {
     signals: signals::Given,
     umask: u32,
     ids: [[u32; 3]; 2],
+    terminal: u64,
     copy: Option<Copied>,
     program: Option<Program>,
 }
-pass!(Birth { number, has_seat, files, signals, umask, ids, copy, program });
+pass!(Birth { number, has_seat, files, signals, umask, ids, terminal, copy, program });
 
 struct Copied { parent: u64, context: context::Given, memory: memory::Given, segments: Vec<([u64; 2], u32)>, image: image::Given, program: String, number_to: u64 }
 pass!(Copied { parent, context, memory, segments, image, program, number_to });
@@ -406,9 +498,10 @@ const BIRTH: &str = "RATTLE_WIN_BIRTH";
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> { text.as_ref().encode_wide().chain([0]).collect() }
 
 /// Windows opens a new window for a program of this kind if this one has none.
-fn window() -> u32 {
+fn window(is_ours: bool) -> u32 {
     const NO_WINDOW: u32 = 0x0800_0000;
-    if unsafe { GetConsoleCP() } == 0 { NO_WINDOW } else { 0 }
+    const NONE_AT_ALL: u32 = 8;
+    if unsafe { GetConsoleCP() } != 0 { 0 } else if is_ours { NONE_AT_ALL } else { NO_WINDOW }
 }
 
 /// Starts this loader again, and waits until the new process has all that it needs from this one.
@@ -423,7 +516,7 @@ fn start(title: &str, folder: Option<&Path>, describe: impl FnOnce(&Receiver) ->
     let folder = folder.map(wide);
     let (how, mut made) = (StartupInfo { size: size_of::<StartupInfo>() as u32, ..Default::default() }, ProcessInfo::default());
     let is_made = unsafe {
-        CreateProcessW(wide(&exe).as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, SUSPENDED | WIDE_VARIABLES | window(), variables.as_ptr(), folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()), &how, &mut made)
+        CreateProcessW(wide(&exe).as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, SUSPENDED | WIDE_VARIABLES | window(true), variables.as_ptr(), folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()), &how, &mut made)
     };
     if is_made == 0 { return Err(EAGAIN); }
     let to = Receiver { handle: made.process, process: Process::of(made.process, made.id) };
@@ -469,7 +562,7 @@ pub fn born() {
     };
     // Without that, nobody started this one for it.
     if text.is_empty() { std::process::exit(CANT_LOAD as i32); }
-    let Birth { number, has_seat, files, signals, umask, ids, copy, program } = Pass::take(&mut &text[..]);
+    let Birth { number, has_seat, files, signals, umask, ids, terminal, copy, program } = Pass::take(&mut &text[..]);
     drop(text);
     NUMBER.store(number, SeqCst);
     crate::calls::UMASK.store(umask, SeqCst);
@@ -483,6 +576,9 @@ pub fn born() {
         seat.lock().process = Process::own();
         let _ = SEAT.set(seat);
     }
+    ptys::enter(terminal);
+    files::leave_window();
+    crate::terminal::listen();
     let mask = signals::receive(signals);
     let (context, ready) = unsafe { (
         match (copy, program) {
@@ -528,7 +624,7 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), to.handle, &mut parent, MAY_READ, 0, 0) };
         let copy = Copied { parent: parent as u64, context: registers, memory, segments: segments::give(), image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
         its_seat = Some(new_seat(to, parent_group, parent_session, true));
-        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: Some(copy), program: None })
+        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), terminal: ptys::own(), copy: Some(copy), program: None })
     });
     drop(held);
     match started {
@@ -548,7 +644,7 @@ fn new_seat(to: &Receiver, group: u32, session: u32, is_copy: bool) -> Arc<Share
     let id = to.process.id;
     // A child that the thread plays soon ends or becomes another process, and leaves its own children behind.
     let (parent, parent_process) = if acting().is_some_and(|child| is_copy || child.outer.is_some()) { (1, Process { id: 1, started: 0 }) } else { (number(), Process::own()) };
-    let seat = Seat { process: to.process, parent, parent_process, group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, status: None, mail: vec![] };
+    let seat = Seat { process: to.process, parent, parent_process, group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, status: None, halted: 0, mail: vec![] };
     let seat = Shared::with_id(seat_of(id), seat, [1, 0]);
     seat.give(to.process, [1, 0]);
     seat
@@ -680,12 +776,13 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     let group = acting.map_or(0, |child| match child.group.load(SeqCst) { SAME_GROUP => own_group(), group => group });
     let session = acting.map_or(0, |child| if child.has_session.load(SeqCst) != 0 { 0 } else { SEAT.get().map_or(number(), |s| s.lock().session) });
     let (number, mut its_seat) = if acting.is_some() { (0, None) } else { (number(), Some(seat().clone())) };
+    let terminal = ptys::own();
     let started = start(&text, folder.as_deref(), |to| {
         let giving = Giving::new(to);
-        if acting.is_some_and(|child| child.takes_terminal.load(SeqCst) != 0) { crate::terminal::set_group(to.process.id, if session == 0 { to.process.id } else { session }); }
+        if acting.is_some_and(|child| child.takes_terminal.load(SeqCst) != 0) { ptys::set_group(terminal, to.process.id, if session == 0 { to.process.id } else { session }); }
         match &its_seat { None => its_seat = Some(new_seat(to, group, session, false)), Some(seat) => { seat.give(to.process, [1, 0]); } }
         let program = Program { path: path.to_string_lossy().into_owned(), args, env };
-        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: None, program: Some(program) })
+        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), terminal, copy: None, program: Some(program) })
     });
     drop(table);
     match started {
@@ -720,6 +817,7 @@ fn stand_in(process: Handle, pumps: Vec<std::thread::JoinHandle<()>>, is_ours: b
     signals::stop_others();
     files::let_go();
     segments::let_go();
+    ptys::let_go();
     unsafe { WaitForSingleObject(process, u32::MAX) };
     ends(status_of(process));
     // What it wrote still has to get to whoever reads it.
@@ -785,7 +883,7 @@ fn run_on_windows(c: &mut Context, target: Target, env: &[Vec<u8>], table: &Tabl
     for one in env { if let Some((name, value)) = String::from_utf8_lossy(one).split_once('=') && !name.is_empty() { command.env(name, if name == "PATH" { windows_path(value) } else { value.to_string() }); } }
     if let Some(folder) = folder { command.current_dir(folder); }
     let mut pumps = vec![];
-    command.stdin(for_windows(table, 0, &mut pumps)).stdout(for_windows(table, 1, &mut pumps)).stderr(for_windows(table, 2, &mut pumps)).creation_flags(window());
+    command.stdin(for_windows(table, 0, &mut pumps)).stdout(for_windows(table, 1, &mut pumps)).stderr(for_windows(table, 2, &mut pumps)).creation_flags(window(false));
     let child = command.spawn();
     drop(command);
     let child = match child {

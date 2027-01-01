@@ -339,6 +339,7 @@ fn reserve(kind: Kind, name: &[u8]) -> Option<Arc<Shared<Post>>> {
 }
 
 impl Object for Local {
+    fn ends(&self) { if let Some(post) = self.post.get() { pipes::leave_letters(post, OWNER, true); } }
     fn read(&self, to: &mut [u8]) -> Option<i64> {
         if let Some(pair) = self.pair.get() { return pair.read(to); }
         self.try_receive(to, true).map(|got| got.map_or_else(|error| error, Got::only_bytes))
@@ -402,7 +403,7 @@ impl Object for Local {
 impl Drop for Local {
     fn drop(&mut self) {
         let Some(post) = self.post.get() else { return };
-        pipes::leave_letters(post, OWNER);
+        pipes::leave_letters(post, OWNER, false);
         post.leave(OWNER);
     }
 }

@@ -7,6 +7,7 @@ use crate::calls::{get, put};
 use crate::files::{self, Description, Giving, Open, Receiver, What};
 use crate::local::Local;
 use crate::pipes::{BothEnds, self, End, Kind, Paired};
+use crate::ptys::{self, Side};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
 use crate::{rules, win::*};
@@ -80,11 +81,16 @@ pub trait Object: Send + Sync {
     fn pipe(&self) -> Option<&End> { None }
     fn pair(&self) -> Option<&Paired> { None }
     fn local(&self) -> Option<&Local> { None }
+    fn terminal(&self) -> Option<&Side> { None }
+    /// How long a read waits for anything at all, if not for ever.
+    fn patience(&self) -> Option<Duration> { None }
     /// Whether nothing will ever come, so that waiting has no point.
     fn is_over(&self) -> bool { false }
     fn timer(&self) -> Option<&Timer> { None }
     fn signals(&self) -> Option<&Signals> { None }
     fn shut_down(&self, _how: u64) -> i64 { -88 }
+    /// The process ends, and nobody will let go of this.
+    fn ends(&self) {}
     /// What another process needs to have it too: its kind, and what `receive` reads.
     fn give(&self, _to: &Receiver) -> Option<(u8, Vec<u8>)> { None }
 }
@@ -97,6 +103,7 @@ pub const SIGNALS: u8 = 7;
 pub const DEVICE: u8 = 8;
 pub const BOTH_ENDS: u8 = 9;
 pub const LOCAL: u8 = 10;
+pub const TERMINAL: u8 = 11;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -109,19 +116,21 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         DEVICE => crate::system::device(&String::take(from))?,
         BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End { pipe: Shared::open(id)?, writes: false }, End { pipe: Shared::open(id)?, writes: true })) }
         LOCAL => Box::new(Local::receive_from_another_process(from)?),
+        TERMINAL => Box::new(ptys::receive(from)?),
         _ => return None,
     })
 }
 
 /// Both are for blocking and nonblocking use.
 pub fn read(object: &dyn Object, to: &mut [u8], waits: bool) -> i64 {
+    let end = object.patience().filter(|_| waits).map(|time| Instant::now() + time);
     loop {
         let seen = object.turn().now();
         if let Some(result) = object.read(to) { return result; }
         if !waits { return AGAIN; }
-        if object.is_over() { return 0; }
+        if object.is_over() || end.is_some_and(|end| end <= Instant::now()) { return 0; }
         if signals::interrupts() { return RESTARTS; }
-        object.turn().wait(seen, object.due());
+        object.turn().wait(seen, object.due().or(end));
     }
 }
 
