@@ -45,10 +45,11 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 |---|---|---|
 | 写第一个程序之前 | 构建编译器：12 核、32 GB 内存，4 到 6 小时 | 下载就行 |
 | 编译器、标准库和证明检查器 | Rattle 自己的 | 同样的文件 |
-| 得到什么 | Linux 程序 | 大约 1 MB 的 `.exe`，不依赖别的东西 |
+| 得到什么 | Linux 程序 | 大约 1.6 MB 的 `.exe`，不依赖别的东西 |
 | 测试、`-O3`、边改边查 | 支持 | 支持 |
 | 管道、信号、`epoll`、套接字、域名解析 | 支持 | 支持 |
-| 调用 C、C++ 和 Rust | 支持 | 支持，但[有一些限制](#做不到的事) |
+| 调用 C、C++ 和 Rust | 支持 | 支持 |
+| 从证明过的程序里启动其他程序 | 标准库没有 | 用[一个小 crate](#启动其他程序) |
 
 ## 命令
 
@@ -63,7 +64,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 | `rattle-win test [文件夹] [-- 关键词]` | 证明并运行 `#[test]` 函数，写了关键词就只运行名字里有它的 |
 | `rattle-win watch [文件夹]` | 每次保存文件后自动重新检查 |
 | `rattle-win rattle 参数` | 直接调用 Rattle 编译器 |
-| `rattle-win 程序 [参数]` | 运行 Rattle 编译器生成的 Linux 程序 |
+| `rattle-win 程序 [参数]` | 运行 Linux 程序：Rattle 编译器生成的，或者[别的静态程序](#运行别的-linux-程序) |
 | `rattle-win kill 进程号 [信号]` | 给正在等信号的程序发送 `TERM` 或别的信号 |
 
 还有两个选项：
@@ -71,11 +72,13 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 - `--release` 用在 `build` 和 `run` 上，做完整的优化，相当于 Rattle 的 `-O3 --whole-program`。结果照样经过证明。上面的光线追踪器因此快了大约一倍。
 - `--unproved` 用在 `build`、`run`、`test` 和 `watch` 上，只编译，小程序不到一秒就好，适合随手试东西。它不检查任何证明，所以生成的程序单独放在 `target\unproved` 里。
 
-一个项目就是一个文件夹，里面有 `src/main.rt`（库则是 `src/lib.rt`），需要时再加上 `specs/`、`lemmas/` 和 `proofs/`。要用别的项目，就把它们的文件夹写进 `deps.txt`，每行一个。只有测试才用到的写进 `test-deps.txt`。
+一个项目就是一个文件夹，里面有 `src/main.rt`（库则是 `src/lib.rt`），需要时再加上 `specs/`、`lemmas/` 和 `proofs/`。要用别的项目，就把它们的文件夹写进 `deps.txt`，每行一个。Rattle 自带但默认不用的 crate 只写名字，例如 `access`。只有测试才用到的写进 `test-deps.txt`。
 
 Rattle 的证明检查器不接受 Windows 换行符。`rattle-win new` 会加一个 `.gitattributes`，防止 Git 改换行符。克隆别的仓库之前，先运行 `git config --global core.autocrlf input`。
 
 检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。如果优化器的表放不下，就会放进临时文件。这些表大部分是空的，用完后 Windows 会自动删除。
+
+程序的栈最多能长到 8 MB，和 Linux 上通常的上限一样。不够用的话，把 `RATTLE_WIN_STACK` 设成别的数字，单位是 MB。
 
 ## 调用 C、C++ 和 Rust
 
@@ -93,6 +96,35 @@ unsafe extern "C" {
 C 编译器的选项写在 `c/options.txt` 里，每行一个。要调用 Rust 函数，就把用到的 crate 写进 `rust-deps.toml`，写法和 Cargo 的 `[dependencies]` 一样。这需要安装 [Rust](https://rustup.rs) 和它的 `x86_64-unknown-linux-musl` 目标。
 
 [`examples/sqlite.ps1`](examples/sqlite.ps1) 会把整个 SQLite 数据库编进一个 Rattle 程序，再用它写入 10 万行数据。我们还让八个这样的程序同时给同一个数据库里的计数器加数，每个加 1,000 次，最后正好是 8,000。
+
+## 启动其他程序
+
+Rattle 的标准库不能启动程序，在 Linux 上也一样。[`examples/commands`](examples/commands) 这个 crate 可以，它用少量 C 代码实现，对外只提供安全的函数。在 `deps.txt` 里写上它的文件夹，证明过的程序就能这样写：
+
+```rust
+let mut find = Command::new("where.exe");
+find.arg("cmd.exe");
+let found = find.output();
+println!("where.exe ended with {} and printed {} bytes", found.status, found.text.len());
+```
+
+Windows 程序和 Linux 程序它都找得到。完整的例子在 [`examples/starts_programs`](examples/starts_programs)。当然，被启动的程序做了什么，不在任何证明的范围内。
+
+## 运行别的 Linux 程序
+
+和 Rattle 无关的 Linux 程序，`rattle-win` 也能运行，只要它是静态链接的，也就是自带全部依赖库。很多工具都发布了这样的版本。比如下面几行会装好一个 Linux shell 和 400 个小工具，全在一个 1 MB 的文件里：
+
+```powershell
+curl.exe -LO https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
+mkdir bin
+.\rattle-win busybox --install bin
+$env:PATH = "$PWD\bin;$env:PATH"
+.\rattle-win busybox sh
+```
+
+在这个 shell 里，Linux 程序和 Windows 程序可以混着用，例如 `cmd.exe /c ver | tail -n 1`。命令行编辑、Ctrl+C、`vi` 和 `less` 也都能用。
+
+我们还试过 jq、ripgrep、fd、fzf、hyperfine 和 Task，这些工具有用 C 写的，有用 Rust 写的，也有用 Go 写的。启动一个程序大约要 6 毫秒。这本来是为了 Rattle 里的 C 代码做的，顺带有了这个用处，并不能代替 WSL：依赖动态库的程序运行不了，[也还有些功能没做](#做不到的事)。
 
 ## 在 GitHub 上检查证明
 
@@ -122,30 +154,32 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 - **系统调用。** 每条 `syscall` 指令都换成一次跳转，跳到这里的代码，再由它用 Windows 的功能做同样的事，例如打开文件、启动线程。
 - **线程指针。** C 代码靠 `fs` 寄存器找到当前线程的数据，而 Windows 会不断重置这个寄存器。编译器里用到它的 2,231 处都换成跳转，改用 Windows 自己的线程存储。
 
-改写后的代码不能往栈指针以下写东西，因为 Linux 程序可能在那里存着数据。出于同样的原因，所有内存都提前申请好。如果等到出异常时再由加载器补上，Windows 会先把异常信息写到那个位置。
+跳过去执行的代码不能往栈指针以下写东西，因为 Linux 程序可能在那里存着数据。出于同样的原因，所有内存都提前申请好。如果等到出异常时再由加载器补上，Windows 会先把异常信息写到那个位置。
 
 C 代码走的是同一条路：Rattle 编译器写明需要哪些函数，Zig 把它们和一个 Linux 的 C 标准库编译在一起，再由 Rattle 把自己的程序链接进去。
+
+Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个功能。这里的做法是新建一个进程，由加载器给它同样地址上的同样内存、同样的已打开文件，再让它从同一个位置接着运行。大多数程序调用 `fork` 只是为了马上启动另一个程序，这种情况什么都不用复制。
 
 设置 `RATTLE_WIN_TRACE=1` 可以打印每一次系统调用。
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序和一个调用 C 的程序，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
 
 - **回答和 Linux 相同。** 我们写了[一个测试程序](tests/random_calls.c)，随机调用和文件、文件夹、管道、内存、锁、定时器、信号有关的系统调用，并记下每个回答。每次改动之后，GitHub 都会在 Linux 和这里各跑 280 组，56,000 个回答必须全部相同。我们自己另外跑了六千多组，也包括套接字。套接字和少数文件操作的回答会有差别，例如 Windows 不允许把映射到内存里的文件截短，也不允许给里面有文件开着的文件夹改名。
+- **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍，在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
 - **测试功能。** Rattle 有一些专门检验测试运行器的项目。其中三个附有标准报告，覆盖通过、失败、panic 和永不结束的测试，`rattle-win test --unproved` 给出的报告与之逐行相同。另外五个完成了证明，测试也都通过。
-- **在 Linux 上编译好的程序。** Rattle 的 `tests/programs` 里有 87 个程序，其中 86 个的输出和退出码与 Linux 上一致。剩下一个用多个线程打印，顺序在 Linux 上也会变。还有两个用到网络的程序没有算在内。
-- **外部代码。** Rattle 的 `tests/ffi` 里有 25 个程序，其中 17 个的结果符合 Rattle 的预期。另外六个需要像 glibc 那样的 C 标准库，而 Zig 带的是 musl。有一个需要 C 的信号处理函数。最后一个要等 C 代码把栈用完，但 Zig 的优化器去掉了它依赖的递归。我们自己写的程序确实用完了栈，也像在 Linux 上一样被终止。
+- **在 Linux 上编译好的程序。** 我们从 Rattle 的 `tests/programs` 里拿了 87 个程序，输出和退出码全部与 Linux 上一致。其中一个用多个线程打印，顺序在 Linux 上也会变。还有两个用到网络的程序没有算在内。
+- **外部代码。** Rattle 的 `tests/ffi` 里有 25 个程序，其中 23 个的结果符合 Rattle 的预期。另有一个要传递一个 2.2 GB 的值，Zig 里的 Clang 编译器会从错误的位置读它，换成 GCC 编译的代码，结果就符合预期了。最后一个要等 C 代码用掉 2,100 页栈之后溢出，而这里的栈多出 1 MB，改成 2,400 页，它就和在 Linux 上一样被终止。
 
 ## 做不到的事
 
-- **不能证明它自己。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。所以，一个程序的可信范围只到系统调用为止。我们能做的是[反复和 Linux 对比](#测试结果)。
-- **不能启动其他程序。** Rattle 的标准库在 Linux 上也做不到。C 代码在 Linux 上可以，在这里会得到错误 `ENOSYS`。
-- **C 代码能做的事比 Linux 上少。** C 的信号处理函数不会运行，不过信号可以结束程序、被忽略，或者从 `signalfd` 读出来。为 glibc 写的 C 程序可能要改一改才能用 musl。
-- **不能运行别的 Linux 程序。** 它只为 Rattle 编译器、它生成的程序和其中的 C 代码而写。
+- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，新分配的内存绝不会落在正在使用的地方。这大约是 10,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
+- **不能证明 C 代码或其他程序。** 它能运行它们，但证明里只能相信它们的承诺。
+- **不能运行所有的 Linux 程序。** 依赖动态库的程序运行不了，Linux 发行版自带的程序大多是这种。Ctrl+Z 不能暂停程序，`/proc` 里只有几个文件，`fork` 出来的副本也不共享 `flock` 锁。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
 - **不能代替 Bazel。** `rattle-win` 不能从网上下载 Rattle 的 crate，也不支持给某个 crate 单独设置选项。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
 
 程序监听网络端口时，Windows 会询问是否允许其他设备连接。选择拒绝也没关系，在本机上照常能用。

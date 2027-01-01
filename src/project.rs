@@ -16,7 +16,7 @@ rattle-win run [FOLDER] [-- ARGS]     the same, and run it
 rattle-win test [FOLDER] [-- WORD]    prove the #[test] functions and run them, or only those with WORD in their name
 rattle-win watch [FOLDER]             check again each time that you save a file
 rattle-win rattle ARGS                run Rattle's compiler itself
-rattle-win PROGRAM [ARGS]             run a Linux program that Rattle's compiler made
+rattle-win PROGRAM [ARGS]             run a static Linux program, whether Rattle's compiler made it or not
 rattle-win kill PID [SIGNAL]          send TERM or another signal to a running program that waits for it
 
   --release     with build and run: optimize fully, which takes longer
@@ -28,6 +28,9 @@ each line. Those that only its tests use go in `test-deps.txt`.
 
 C and C++ files go in a folder `c`, and options for them in `c/options.txt`. Rust crates go in `rust-deps.toml`, written
 like Cargo's dependencies. Proofs can't cover such code: a program lists in `axioms.txt` whose contracts it believes.
+
+RATTLE_WIN_MEMORY is the number of GB that one step of a proof may reserve, and RATTLE_WIN_STACK the number of MB that a
+program's stack may grow to. RATTLE_WIN_TRACE=1 prints each system call.
 
 The toolchain is the folder `toolchain` beside this program, or the one that RATTLE_TOOLCHAIN names. `setup` can
 also take it from a file that you downloaded another way: rattle-win setup FILE";
