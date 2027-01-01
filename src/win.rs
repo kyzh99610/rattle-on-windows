@@ -45,6 +45,14 @@ pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub no
 pub struct MemoryInfo { pub at: u64, pub whole_at: u64, pub whole_rights: u32, pub part: u32, pub size: u64, pub state: u32, pub rights: u32, pub kind: u32, pub rest: u32 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct StartupInfo { pub size: u32, pub texts: [usize; 3], pub numbers: [u32; 8], pub shown: [u16; 2], pub more: usize, pub handles: [Handle; 3] }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessInfo { pub process: Handle, pub thread: Handle, pub id: u32, pub thread_id: u32 }
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WsaBuf { pub len: u32, pub buf: *mut u8 }
 
@@ -136,6 +144,18 @@ unsafe extern "system" {
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetModuleHandleW(name: *const u16) -> Handle;
     pub fn TlsAlloc() -> u32;
+    pub fn TlsFree(i: u32) -> i32;
+    pub fn GetConsoleCP() -> u32;
+    pub fn SetStdHandle(which: u32, h: Handle) -> i32;
+    pub fn CreatePipe(reads: *mut Handle, writes: *mut Handle, sec: *const c_void, size: u32) -> i32;
+    pub fn CreateProcessW(exe: *const u16, line: *mut u16, sec: *const c_void, thread_sec: *const c_void, inherits: i32, flags: u32, env: *const u16, folder: *const u16, how: *const StartupInfo, made: *mut ProcessInfo) -> i32;
+    pub fn TerminateProcess(h: Handle, code: u32) -> i32;
+    pub fn CreateJobObjectW(sec: *const c_void, name: *const u16) -> Handle;
+    pub fn SetInformationJobObject(job: Handle, what: i32, from: *const c_void, size: u32) -> i32;
+    pub fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    pub fn VirtualQueryEx(process: Handle, at: *const c_void, to: *mut MemoryInfo, size: usize) -> usize;
+    pub fn VirtualProtectEx(process: Handle, at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
+    pub fn ReadProcessMemory(process: Handle, at: *const c_void, to: *mut c_void, size: usize, done: *mut usize) -> i32;
     pub fn TlsSetValue(i: u32, v: *mut c_void) -> i32;
     pub fn TlsGetValue(i: u32) -> *mut c_void;
     pub fn AddVectoredExceptionHandler(first: u32, run: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut c_void;
@@ -169,6 +189,7 @@ unsafe extern "system" {
     pub fn WSAStartup(version: u16, data: *mut u8) -> i32;
     pub fn WSAGetLastError() -> i32;
     pub fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *const c_void, group: u32, flags: u32) -> usize;
+    pub fn WSADuplicateSocketW(s: usize, process: u32, info: *mut u8) -> i32;
     pub fn closesocket(s: usize) -> i32;
     pub fn connect(s: usize, to: *const u8, len: i32) -> i32;
     pub fn bind(s: usize, to: *const u8, len: i32) -> i32;

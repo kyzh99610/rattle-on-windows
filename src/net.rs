@@ -1,6 +1,7 @@
 //! Sockets. Windows and Linux agree on most of this, but not on numbers.
 
 use crate::calls::{get, put};
+use crate::shared::Pass;
 use crate::{events, signals};
 use crate::files::{self, NONBLOCKING, Open, What};
 use crate::win::*;
@@ -44,6 +45,18 @@ pub struct Socket {
 }
 
 impl Socket {
+    /// What another process needs to use it too.
+    pub fn give(&self, to: &files::Receiver) -> Result<Vec<u8>, i64> {
+        let mut info = vec![0u8; PROTOCOL_INFO];
+        if unsafe { WSADuplicateSocketW(self.handle, to.process.id, info.as_mut_ptr()) } != 0 { return Err(error()); }
+        let mut all = vec![];
+        info.put(&mut all);
+        [self.is_datagram, self.has_news.load(SeqCst), self.is_over.load(SeqCst), self.is_refused.load(SeqCst)].put(&mut all);
+        [self.phase() as u8, self.shut.load(SeqCst)].put(&mut all);
+        self.sent.load(SeqCst).put(&mut all);
+        Ok(all)
+    }
+
     fn enter(&self, phase: Phase) {
         self.phase.store(phase as u8, SeqCst);
         events::changed();
@@ -188,21 +201,43 @@ unsafe fn give_address(mut bytes: [u8; 128], size: i32, to: u64, to_size: u64) {
 const TELLS_UNREACHABLE: u32 = 0x9800_000c;
 
 unsafe fn finish(handle: usize, kind: i32, phase: Phase) -> i64 {
-    const GET_BASE: u32 = 0x4800_0022;
     const CLOSES_ON_EXEC: i32 = 0o200_0000;
-    let (mut base, mut size) = (handle, 0);
-    unsafe {
-        if kind as u32 & NONBLOCKING != 0 { ioctlsocket(handle, 0x8004_667eu32 as i32, &mut 1); }
-        WSAIoctl(handle, GET_BASE, std::ptr::null(), 0, (&raw mut base).cast(), 8, &mut size, std::ptr::null(), std::ptr::null());
-    }
-    let socket = Socket { handle, base, is_datagram: kind & 15 == 2, phase: AtomicU8::new(phase as u8), has_news: false.into(), is_over: false.into(), is_refused: false.into(), shut: 0.into(), sent: 0.into() };
+    if kind as u32 & NONBLOCKING != 0 { unsafe { ioctlsocket(handle, 0x8004_667eu32 as i32, &mut 1) }; }
+    let socket = Socket { handle, base: base_of(handle), is_datagram: kind & 15 == 2, phase: AtomicU8::new(phase as u8), has_news: false.into(), is_over: false.into(), is_refused: false.into(), shut: 0.into(), sent: 0.into() };
     if socket.is_datagram { socket.switch(TELLS_UNREACHABLE, &[0; 4]); }
     files::add(What::Socket(socket), 2 | kind as u32 & NONBLOCKING, kind & CLOSES_ON_EXEC != 0)
 }
 
-pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
+/// The size of Windows' `WSAPROTOCOL_INFOW`.
+const PROTOCOL_INFO: usize = 628;
+
+fn start() {
     static START: Once = Once::new();
     START.call_once(|| { unsafe { WSAStartup(0x0202, [0u8; 512].as_mut_ptr()) }; });
+}
+
+/// Windows can put layers on a socket, and this is the lowest.
+fn base_of(handle: usize) -> usize {
+    const GET_BASE: u32 = 0x4800_0022;
+    let (mut base, mut size) = (handle, 0);
+    unsafe { WSAIoctl(handle, GET_BASE, std::ptr::null(), 0, (&raw mut base).cast(), 8, &mut size, std::ptr::null(), std::ptr::null()) };
+    base
+}
+
+/// A socket that another process gave to this one.
+pub fn take_over(mut from: &[u8]) -> Option<Socket> {
+    const AS_GIVEN: i32 = -1;
+    start();
+    let from = &mut from;
+    let info = Vec::<u8>::take(from);
+    let handle = unsafe { WSASocketW(AS_GIVEN, AS_GIVEN, AS_GIVEN, info.as_ptr().cast(), 0, 0x81) };
+    if handle == NONE { return None; }
+    let ([is_datagram, has_news, is_over, is_refused], [phase, shut], sent) = (<[bool; 4]>::take(from), <[u8; 2]>::take(from), u64::take(from));
+    Some(Socket { handle, base: base_of(handle), is_datagram, phase: phase.into(), has_news: has_news.into(), is_over: is_over.into(), is_refused: is_refused.into(), shut: shut.into(), sent: sent.into() })
+}
+
+pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
+    start();
     let family = match family { 2 => 2, 10 => 23, _ => return -97 };
     unsafe {
         let socket = WSASocketW(family, kind & 15, protocol, std::ptr::null(), 0, 0x81);

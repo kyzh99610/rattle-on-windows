@@ -3,7 +3,8 @@
 use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
-use crate::{locks, net, signals, system, win::*};
+use crate::shared::{Pass, Process, Shared, pass};
+use crate::{family, locks, net, signals, system, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -116,12 +117,113 @@ impl Drop for Description {
 }
 
 /// Each open number, and whether a new program would lose it.
-type Table = Vec<Option<(Open, bool)>>;
+pub type Table = Vec<Option<(Open, bool)>>;
+
+/// What another process gave to this one.
+static RECEIVED: Mutex<Option<Table>> = Mutex::new(None);
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
+    if let Some(table) = RECEIVED.lock().unwrap().take() { return Mutex::new(table); }
     Mutex::new((0..3).map(|i| Some((describe_new(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
 });
 const MOST_NUMBERS: usize = 1 << 20;
+
+/// The numbers of the program, or of the child that the thread plays.
+pub fn table() -> &'static Mutex<Table> { family::acting().map_or(&*TABLE, |child| &child.table) }
+
+/// Closes everything, as another process has taken over.
+pub fn let_go() { let all = std::mem::take(&mut *TABLE.lock().unwrap()); drop(all); }
+
+// What another process gets
+
+/// A process that gets something from this one.
+pub struct Receiver { pub handle: Handle, pub process: Process }
+
+/// What each number stands for, in a form that another process understands.
+pub struct Given { numbers: Vec<Option<(u32, bool)>>, opens: Vec<GivenOpen> }
+pass!(Given { numbers, opens });
+struct GivenOpen { kind: u8, status: u32, options: u32, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
+pass!(GivenOpen { kind, status, options, news, pump, rest });
+
+const FILE: u8 = 0;
+const SOCKET: u8 = 1;
+const EPOLL: u8 = 2;
+
+/// Collects what goes to another process, and each open file only once.
+pub struct Giving<'a> { to: &'a Receiver, opens: Vec<Open>, given: Vec<GivenOpen> }
+
+impl Giving<'_> {
+    pub fn new(to: &Receiver) -> Giving<'_> { Giving { to, opens: vec![], given: vec![] } }
+
+    /// The same thing under a handle of the other process, or 0.
+    pub fn handle(&self, handle: Handle) -> Handle {
+        const SAME_RIGHTS: u32 = 2;
+        let mut its = 0;
+        unsafe { DuplicateHandle(GetCurrentProcess(), handle, self.to.handle, &mut its, 0, 0, SAME_RIGHTS) };
+        its
+    }
+
+    /// Where it is among those that go over.
+    pub fn index(&mut self, open: &Open) -> Result<u32, i64> {
+        if let Some(at) = self.opens.iter().position(|o| Arc::ptr_eq(o, open)) { return Ok(at as u32); }
+        let at = self.opens.len();
+        self.opens.push(open.clone());
+        self.given.push(GivenOpen { kind: FILE, status: open.status(), options: open.options.load(SeqCst), news: open.news(), pump: None, rest: vec![] });
+        let (kind, rest) = match &open.what {
+            What::File(handle) => { let mut rest = vec![]; (self.handle(*handle) as u64).put(&mut rest); (FILE, rest) }
+            What::Socket(socket) => (SOCKET, socket.give(self.to)?),
+            What::Epoll(epoll) => (EPOLL, epoll.give(self)?),
+            What::Object(object) => object.give(self.to).ok_or(-11i64)?,
+        };
+        let pump = open.pump.get().filter(|pump| pump.pipe.give(self.to.process, [1, 0])).map(|pump| pump.pipe.id);
+        (self.given[at].kind, self.given[at].rest, self.given[at].pump) = (kind, rest, pump);
+        Ok(at as u32)
+    }
+
+    pub fn give(mut self, table: &Table, keeps_all: bool) -> Result<Given, i64> {
+        let mut numbers = vec![];
+        for entry in table {
+            numbers.push(match entry { Some((open, closes)) if keeps_all || !closes => Some((self.index(open)?, *closes)), _ => None });
+        }
+        Ok(Given { numbers, opens: self.given })
+    }
+}
+
+/// Takes all that over. Returns what belongs to each place in the list, even if no number stands for it.
+pub fn receive(given: Given) -> Vec<Open> {
+    let opens: Vec<Open> = given.opens.iter().map(|one| {
+        let what = match one.kind {
+            FILE => What::File(u64::take(&mut &one.rest[..]) as Handle),
+            SOCKET => net::take_over(&one.rest).map_or(What::File(INVALID), What::Socket),
+            EPOLL => What::Epoll(Epoll::default()),
+            kind => events::receive(kind, &mut &one.rest[..]).map_or(What::File(INVALID), What::Object),
+        };
+        let pump = OnceLock::new();
+        if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End { pipe, writes: false }); }
+        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into() })
+    }).collect();
+    for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
+    let table: Table = given.numbers.iter().map(|n| n.map(|(at, closes)| (opens[at as usize].clone(), closes))).collect();
+    // The loader's own messages go to the same place as the program's.
+    const ERRORS: u32 = -12i32 as u32;
+    if let Some(Some((open, _))) = table.get(2) && let What::File(handle) = open.what { unsafe { SetStdHandle(ERRORS, handle) }; }
+    *RECEIVED.lock().unwrap() = Some(table);
+    opens
+}
+
+pub fn handle_of(open: &Open) -> Handle { if let What::File(handle) = open.what { handle } else { 0 } }
+
+/// The file that a name stands for.
+pub unsafe fn path_of(folder: u64, name: u64) -> Result<PathBuf, i64> { unsafe { path(folder, name) }.map(|name| as_path(&name)) }
+pub fn resolve(name: &str) -> Result<PathBuf, i64> {
+    let name = std::ffi::CString::new(name).map_err(|_| ENOENT)?;
+    unsafe { path_of(HERE, name.as_ptr() as u64) }
+}
+pub fn place_of(number: u64) -> Result<PathBuf, i64> {
+    let open = find_any(number).ok_or(EBADF)?;
+    let What::File(handle) = open.what else { return Err(-13) };
+    full_name(handle).map(PathBuf::from).ok_or(-13)
+}
 
 /// Tests run side by side, and here all of them share one table. One that closes a number and expects it to stay free
 /// has to keep the others out.
@@ -136,7 +238,7 @@ fn describe_new(what: What, status: u32) -> Open {
 }
 
 /// What the number stands for, even if it's only a place.
-fn find_any(number: u64) -> Option<Open> { Some(TABLE.lock().unwrap().get(number as u32 as usize)?.as_ref()?.0.clone()) }
+fn find_any(number: u64) -> Option<Open> { Some(table().lock().unwrap().get(number as u32 as usize)?.as_ref()?.0.clone()) }
 
 pub fn find(number: u64) -> Option<Open> { find_any(number).filter(|o| o.status() & PLACE == 0) }
 
@@ -181,7 +283,7 @@ fn is_folder(handle: Handle) -> bool {
 
 fn place(open: Open, from: usize, closes: bool) -> i64 {
     if from >= MOST_NUMBERS { return EINVAL; }
-    let mut table = TABLE.lock().unwrap();
+    let mut table = table().lock().unwrap();
     let free = (from..table.len()).find(|&i| table[i].is_none()).unwrap_or(table.len().max(from));
     if free >= table.len() { table.resize_with(free + 1, || None); }
     table[free] = Some((open, closes));
@@ -437,6 +539,9 @@ unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
     if at == 0 { return Err(-14); }
     let text = unsafe { CStr::from_ptr(at as *const _) }.to_str().map_err(|_| ENOENT)?;
     if text.is_empty() { return Err(ENOENT); }
+    // C's `realpath` takes `C:/a` for the name of something in the current folder. No such folder can exist.
+    let drive = (0..text.len()).rev().find(|&at| matches!(&text.as_bytes()[at..], [b'/', drive, b':'] | [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()));
+    let text = drive.map_or(text, |at| &text[at + 1..]);
     let bytes = text.as_bytes();
     let text = match bytes {
         b"/dev/null" => "NUL".to_string(),
@@ -448,7 +553,10 @@ unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
             format!("{}{}", std::env::temp_dir().to_string_lossy().trim_end_matches('\\'), &text[4..])
         }
         [b'/' | b'\\', ..] | [_, b':', ..] => text.to_string(),
-        _ if folder as i32 == HERE as i32 => text.to_string(),
+        _ if folder as i32 == HERE as i32 => match family::acting().and_then(|child| child.folder.lock().unwrap().clone()) {
+            Some(own) => format!("{}\\{text}", own.display()),
+            None => text.to_string(),
+        },
         _ => {
             let open = find_any(folder).ok_or(EBADF)?;
             let What::File(handle) = open.what else { return Err(ENOTDIR) };
@@ -611,7 +719,7 @@ pub fn close(number: u64) -> i64 { release(number, true) }
 
 /// Closes a number. If only a call here used it, the process keeps its locks on the file.
 fn release(number: u64, unlocks: bool) -> i64 {
-    let taken = TABLE.lock().unwrap().get_mut(number as u32 as usize).and_then(Option::take);
+    let taken = table().lock().unwrap().get_mut(number as u32 as usize).and_then(Option::take);
     let Some((open, _)) = taken else { return EBADF };
     if unlocks { unlock(&open); }
     let others = Arc::strong_count(&open) > 1;
@@ -622,14 +730,14 @@ fn release(number: u64, unlocks: bool) -> i64 {
 }
 
 /// Ends the process's locks on a file that it closes one number of.
-fn unlock(open: &Open) { locks::forget(|| open.to_lock(), 0); }
+fn unlock(open: &Open) { if family::acting().is_none() { locks::forget(|| open.to_lock(), 0); } }
 
 /// `dup`, `dup2` and `dup3`.
 pub fn copy_to(number: u64, to: u64, closes: bool) -> i64 {
     if to as u32 as usize >= MOST_NUMBERS { return EBADF; }
     let open = any!(number);
     if number as u32 == to as u32 { return to as i64; }
-    let mut table = TABLE.lock().unwrap();
+    let mut table = table().lock().unwrap();
     let to = to as u32 as usize;
     if to >= table.len() { table.resize_with(to + 1, || None); }
     let before = table[to].replace((open, closes));
@@ -645,7 +753,7 @@ pub fn copy_from(number: u64, from: u64, closes: bool) -> i64 { place(any!(numbe
 pub fn close_range(first: u64, last: u64, flags: u64) -> i64 {
     const ONLY_ON_EXEC: u64 = 4;
     if first as u32 > last as u32 || flags & !(ONLY_ON_EXEC | 2) != 0 { return EINVAL; }
-    let mut table = TABLE.lock().unwrap();
+    let mut table = table().lock().unwrap();
     let end = table.len().min(last as u32 as usize + 1);
     let range = (first as u32 as usize).min(end)..end;
     if flags & ONLY_ON_EXEC != 0 {
@@ -853,8 +961,8 @@ pub unsafe fn control(number: u64, command: u64, value: u64) -> i64 {
     match command {
         4.. if command != 1030 && open.status() & PLACE != 0 => EBADF,
         0 | 1030 => copy_from(number, value, command != 0),
-        1 => TABLE.lock().unwrap().get(number as u32 as usize).and_then(Option::as_ref).map_or(EBADF, |e| e.1 as i64),
-        2 => { if let Some(Some(entry)) = TABLE.lock().unwrap().get_mut(number as u32 as usize) { entry.1 = value & 1 != 0; } 0 }
+        1 => table().lock().unwrap().get(number as u32 as usize).and_then(Option::as_ref).map_or(EBADF, |e| e.1 as i64),
+        2 => { if let Some(Some(entry)) = table().lock().unwrap().get_mut(number as u32 as usize) { entry.1 = value & 1 != 0; } 0 }
         3 => open.status() as i64,
         4 => {
             const PACKETS: u32 = 0o4_0000;
@@ -966,7 +1074,8 @@ pub unsafe fn allocate(number: u64, mode: u64, offset: u64, size: u64) -> i64 {
 }
 
 pub unsafe fn current_folder(to: u64, size: u64) -> i64 {
-    let Ok(folder) = std::env::current_dir() else { return -2 };
+    let own = family::acting().and_then(|child| child.folder.lock().unwrap().clone());
+    let Some(folder) = own.or_else(|| std::env::current_dir().ok()) else { return -2 };
     let mut text = linux_name(&folder.to_string_lossy());
     text.push('\0');
     if text.len() as u64 > size { return -34; }
@@ -978,10 +1087,17 @@ fn outcome(result: std::io::Result<()>) -> i64 {
     match result { Ok(()) => 0, Err(e) => { unsafe { SetLastError(e.raw_os_error().unwrap_or(0) as u32) }; error() } }
 }
 
+/// A child that shares its parent's memory has a folder of its own all the same.
+fn enter(folder: PathBuf) -> i64 {
+    let Some(child) = family::acting() else { return outcome(std::env::set_current_dir(folder)) };
+    *child.folder.lock().unwrap() = std::path::absolute(folder).ok();
+    0
+}
+
 pub unsafe fn enter_folder(name: u64) -> i64 {
     unsafe {
         let name = path!(HERE, name);
-        match exists(&name) { None => name_error(&name), Some(false) => ENOTDIR, Some(true) => outcome(std::env::set_current_dir(as_path(&name))) }
+        match exists(&name) { None => name_error(&name), Some(false) => ENOTDIR, Some(true) => enter(as_path(&name)) }
     }
 }
 
@@ -989,7 +1105,7 @@ pub fn enter_open_folder(number: u64) -> i64 {
     let open = any!(number);
     let What::File(handle) = open.what else { return -20 };
     match full_name(handle).map(PathBuf::from) {
-        Some(name) if name.is_dir() => outcome(std::env::set_current_dir(name.to_string_lossy().trim_start_matches(r"\\?\"))),
+        Some(name) if name.is_dir() => enter(name.to_string_lossy().trim_start_matches(r"\\?\").into()),
         _ => -20,
     }
 }
@@ -1221,15 +1337,15 @@ unsafe fn lock_part(open: &Open, command: u64, at: u64) -> i64 {
     unsafe { locks::part(open.to_lock(), if command >= FIRST_OF_FILE { open.owner() } else { 0 }, command, at, (place, size), [open.reads(), open.writes()]) }
 }
 
-/// A file for `mmap`, its handle and its size.
-pub fn for_mapping(number: u64, writes: bool) -> Result<(Open, Handle, i64), i64> {
+/// A file for `mmap`, and its size.
+pub fn for_mapping(number: u64, writes: bool) -> Result<(Open, i64), i64> {
     let open = find(number).ok_or(EBADF)?;
     if !open.reads() || writes && !open.writes() { return Err(-13); }
     let What::File(handle) = open.what else { return Err(-19) };
     if open.kind() != Kind::File { return Err(-19); }
     let mut size = 0;
     unsafe { GetFileSizeEx(handle, &mut size) };
-    Ok((open, handle, size))
+    Ok((open, size))
 }
 
 /// `copy_file_range`.

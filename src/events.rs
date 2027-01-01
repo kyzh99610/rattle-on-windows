@@ -1,11 +1,12 @@
 //! Pipes, counters and timers that a program reads like files, and waiting for several things at once.
 //!
-//! No other process ever shares these, so they live in this one and follow Linux's rules exactly. Sockets belong to
+//! Only programs that run here ever share these, so they live in this process and follow Linux's rules exactly. Sockets belong to
 //! Windows, which tells through its own driver for them what each is ready for.
 
 use crate::calls::{get, put};
-use crate::files::{self, Description, Open, What};
+use crate::files::{self, Description, Giving, Open, Receiver, What};
 use crate::pipes::{self, End, Kind, Paired};
+use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
 use crate::win::*;
 use std::collections::BTreeMap;
@@ -82,6 +83,28 @@ pub trait Object: Send + Sync {
     fn timer(&self) -> Option<&Timer> { None }
     fn signals(&self) -> Option<&Signals> { None }
     fn shut_down(&self, _how: u64) -> i64 { -88 }
+    /// What another process needs to have it too: its kind, and what `receive` reads.
+    fn give(&self, _to: &Receiver) -> Option<(u8, Vec<u8>)> { None }
+}
+
+pub const PIPE: u8 = 3;
+pub const PAIR: u8 = 4;
+const COUNTER: u8 = 5;
+const TIMER: u8 = 6;
+pub const SIGNALS: u8 = 7;
+pub const DEVICE: u8 = 8;
+
+/// Something that another process gave to this one.
+pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
+    Some(match kind {
+        PIPE => { let (id, writes) = Pass::take(from); Box::new(End { pipe: Shared::open(id)?, writes }) }
+        PAIR => { let (id, [side, kind]) = <(u64, [u8; 2])>::take(from); Box::new(Paired::open(id, side as usize, kind)?) }
+        COUNTER => { let (id, takes_one) = Pass::take(from); Box::new(Counter { count: Shared::open(id)?, takes_one }) }
+        TIMER => Box::new(Timer::receive(from)),
+        SIGNALS => Box::new(Signals::new(u64::take(from))),
+        DEVICE => crate::system::device(&String::take(from))?,
+        _ => return None,
+    })
 }
 
 /// Both are for blocking and nonblocking use.
@@ -114,40 +137,53 @@ pub fn write(object: &dyn Object, from: &[u8], waits: bool) -> i64 {
 
 // Counters
 
-pub struct Counter { value: Mutex<(u64, [u32; 2])>, takes_one: bool, turn: Turn }
+pub struct Count { value: u64, news: [u32; 2] }
+pass!(Count { value, news });
+impl State for Count { const MOST: usize = 256; fn closed(&mut self, _side: usize) {} }
+
+pub struct Counter { count: Arc<Shared<Count>>, takes_one: bool }
+
+impl Drop for Counter { fn drop(&mut self) { self.count.leave(0); } }
 
 impl Object for Counter {
     fn read(&self, to: &mut [u8]) -> Option<i64> {
         if to.len() < 8 { return Some(EINVAL); }
-        let mut state = self.value.lock().unwrap();
-        if state.0 == 0 { return None; }
-        let taken = if self.takes_one { 1 } else { state.0 };
-        state.0 -= taken;
-        state.1[1] += 1;
-        drop(state);
+        let mut count = self.count.lock();
+        if count.value == 0 { return None; }
+        let taken = if self.takes_one { 1 } else { count.value };
+        count.value -= taken;
+        count.news[1] += 1;
+        drop(count);
         to[..8].copy_from_slice(&taken.to_le_bytes());
-        self.turn.next();
+        self.count.turn.next();
         Some(8)
     }
 
     fn write(&self, from: &[u8]) -> Option<i64> {
         let Some(added) = <[u8; 8]>::try_from(from).ok().map(u64::from_le_bytes).filter(|&n| n != u64::MAX) else { return Some(EINVAL) };
-        let mut state = self.value.lock().unwrap();
-        if added > u64::MAX - 1 - state.0 { return None; }
-        state.0 += added;
-        state.1[0] += 1;
-        drop(state);
-        self.turn.next();
+        let mut count = self.count.lock();
+        if added > u64::MAX - 1 - count.value { return None; }
+        count.value += added;
+        count.news[0] += 1;
+        drop(count);
+        self.count.turn.next();
         Some(8)
     }
 
     fn ready(&self) -> u32 {
-        let value = self.value.lock().unwrap().0;
+        let value = self.count.lock().value;
         when(value > 0, IN) | when(value < u64::MAX - 1, OUT)
     }
 
-    fn turn(&self) -> &Turn { &self.turn }
-    fn news(&self) -> [u32; 2] { self.value.lock().unwrap().1 }
+    fn turn(&self) -> &Turn { &self.count.turn }
+    fn news(&self) -> [u32; 2] { self.count.lock().news }
+
+    fn give(&self, to: &Receiver) -> Option<(u8, Vec<u8>)> {
+        if !self.count.give(to.process, [1, 0]) { return None; }
+        let mut rest = vec![];
+        (self.count.id, self.takes_one).put(&mut rest);
+        Some((COUNTER, rest))
+    }
 }
 
 // Timers
@@ -190,6 +226,14 @@ impl Object for Timer {
     }
 
     fn timer(&self) -> Option<&Timer> { Some(self) }
+
+    /// The other process gets a timer of its own that runs out at the same time.
+    fn give(&self, _to: &Receiver) -> Option<(u8, Vec<u8>)> {
+        let (plan, mut rest) = (*self.plan.lock().unwrap(), vec![]);
+        let left = plan.next.map(|next| next.saturating_duration_since(Instant::now()).as_nanos() as u64);
+        (left, (plan.every.as_nanos() as u64, (plan.news, self.is_wall_clock))).put(&mut rest);
+        Some((TIMER, rest))
+    }
 }
 
 fn span([seconds, nanoseconds]: [u64; 2]) -> Option<Duration> {
@@ -204,6 +248,12 @@ fn clock(is_wall: bool) -> Duration {
 }
 
 impl Timer {
+    fn receive(from: &mut &[u8]) -> Timer {
+        let (left, (every, (news, is_wall_clock))) = <(Option<u64>, (u64, (u32, bool)))>::take(from);
+        let next = left.and_then(|left| Instant::now().checked_add(Duration::from_nanos(left)));
+        Timer { plan: Mutex::new(Plan { next, every: Duration::from_nanos(every), news }), is_wall_clock, turn: Turn::default() }
+    }
+
     unsafe fn tell(&self, to: u64) {
         let plan = *self.plan.lock().unwrap();
         let left = plan.passed().1.map_or(Duration::ZERO, |next| next.saturating_duration_since(Instant::now()).max(Duration::from_nanos(1)));
@@ -524,6 +574,28 @@ type Key = (u32, usize);
 pub struct Epoll { list: Mutex<(BTreeMap<Key, Interest>, Option<Key>)> }
 
 impl Epoll {
+    /// The other process gets a list of its own.
+    pub fn give(&self, to: &mut Giving) -> Result<Vec<u8>, i64> {
+        let list = self.list.lock().unwrap();
+        let mut all: Vec<[u32; 10]> = vec![];
+        for (&(number, _), one) in &list.0 {
+            let Some(open) = one.open.upgrade() else { continue };
+            all.push([number, to.index(&open)?, one.events, one.data as u32, (one.data >> 32) as u32, one.is_off as u32 | (one.is_due as u32) << 1, one.told, one.news[0], one.news[1], one.ends]);
+        }
+        let mut rest = vec![];
+        all.put(&mut rest);
+        Ok(rest)
+    }
+
+    pub fn receive(&self, from: &mut &[u8], opens: &[Open]) {
+        let mut list = self.list.lock().unwrap();
+        for [number, at, events, low, high, flags, told, a, b, ends] in Vec::<[u32; 10]>::take(from) {
+            let open = &opens[at as usize];
+            let one = Interest { open: Arc::downgrade(open), events, data: low as u64 | (high as u64) << 32, is_off: flags & 1 != 0, is_due: flags & 2 != 0, told, news: [a, b], ends };
+            list.0.insert((number, Arc::as_ptr(open) as usize), one);
+        }
+    }
+
     fn wishes(&self, to: &mut Vec<(Key, Wish)>) {
         let mut list = self.list.lock().unwrap();
         // A file that is closed everywhere leaves the list by itself.
@@ -666,7 +738,7 @@ pub unsafe fn make_pair(family: u64, kind: u64, to: u64) -> i64 {
 
 pub fn make_counter(value: u64, flags: u64) -> i64 {
     if flags & !(CLOSES_ON_EXEC | NONBLOCKING as u64 | 1) != 0 { return EINVAL; }
-    add(Counter { value: Mutex::new((value as u32 as u64, [0; 2])), takes_one: flags & 1 != 0, turn: Turn::default() }, 2, flags)
+    add(Counter { count: Shared::new(Count { value: value as u32 as u64, news: [0; 2] }, [1, 0]), takes_one: flags & 1 != 0 }, 2, flags)
 }
 
 pub fn make_timer(clock: u64, flags: u64) -> i64 {

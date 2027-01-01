@@ -4,6 +4,7 @@
 //! moves to the thread's own Windows stack and calls `rw_syscall`. Linux keeps all registers but
 //! `rax`, `rcx` and `r11`, along with the flags and the 128 bytes below `rsp`, and so does this.
 
+use crate::shared::pass;
 use crate::{image, memory, rewrite::Slots, signals, win::*};
 use crate::calls::{get, put};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -33,6 +34,8 @@ pub struct Context {
     /// The mask from before a call that waits with another one.
     pub old_mask: Option<u64>,
     pub fault: Option<signals::Fault>,
+    /// The child that this thread plays at the moment.
+    pub newborn: Option<Box<crate::family::Newborn>>,
 }
 
 global_asm!(r#"
@@ -130,8 +133,9 @@ unsafe extern "C" {
 pub fn entry_address() -> u64 { rw_entry as *const () as u64 }
 
 /// The thread's slots for its `Context`, its thread pointer, and a register that a stub needs.
+static INDEXES: OnceLock<[u32; 3]> = OnceLock::new();
+
 fn indexes() -> [u32; 3] {
-    static INDEXES: OnceLock<[u32; 3]> = OnceLock::new();
     *INDEXES.get_or_init(|| {
         [(); 3].map(|()| {
             let index = unsafe { TlsAlloc() };
@@ -142,6 +146,37 @@ fn indexes() -> [u32; 3] {
 }
 
 pub fn tls_index() -> u32 { indexes()[0] }
+
+/// The context of the calling thread, if it's one of the program's.
+pub fn current() -> Option<*mut Context> { Some(unsafe { TlsGetValue(tls_index()) }.cast::<Context>()).filter(|c| !c.is_null()) }
+
+/// Takes the slots that the code in a copy of a program already has in it. False, if that can't work here.
+pub fn claim(given: &Given) -> bool {
+    let (mut others, mut found) = (vec![], 0);
+    while found < 3 {
+        let index = unsafe { TlsAlloc() };
+        if index == u32::MAX { break; }
+        if given.slots.contains(&index) { found += 1; } else { others.push(index); }
+    }
+    for index in others { unsafe { TlsFree(index) }; }
+    found == 3 && INDEXES.set(given.slots).is_ok() && entry_address() == given.entry
+}
+
+/// A thread's registers and all else that belongs to it, for a copy of it.
+pub struct Given { registers: [u64; 17], flags: u64, pointer: u64, spare: u64, clears: u64, handler_stack: [u64; 2], name: [u8; 16], vectors: Vec<u8>, slots: [u32; 3], entry: u64 }
+pass!(Given { registers, flags, pointer, spare, clears, handler_stack, name, vectors, slots, entry });
+
+impl Given {
+    /// What is different for a child, which sees 0 as the result of its call.
+    pub fn become_child(&mut self, stack: u64, pointer: Option<u64>, clears: u64) {
+        const RAX: usize = 0;
+        const RSP: usize = 7;
+        self.registers[RAX] = 0;
+        if stack != 0 { self.registers[RSP] = stack; }
+        if let Some(pointer) = pointer { self.pointer = pointer; }
+        self.clears = clears;
+    }
+}
 
 pub fn slots() -> Slots {
     let [context, pointer, spare] = indexes().map(|index| 0x1480 + 8 * index);
@@ -177,12 +212,36 @@ impl Context {
         child
     }
 
+    /// What a copy of this thread needs. Only for the calling thread.
+    pub fn give(&self) -> Given {
+        let (vectors, size) = self.vectors();
+        let (registers, vectors) = unsafe { (get(self as *const _ as u64), std::slice::from_raw_parts(vectors, size).to_vec()) };
+        Given { registers, flags: self.flags, pointer: self.pointer, spare: spare(), clears: self.clears, handler_stack: self.handler_stack, name: self.name, vectors, slots: indexes(), entry: entry_address() }
+    }
+
+    /// Only for the calling thread.
+    pub fn restore(&mut self, given: &Given) {
+        unsafe {
+            put(self as *mut _ as u64, given.registers);
+            std::ptr::copy_nonoverlapping(given.vectors.as_ptr(), self.vectors as *mut u8, given.vectors.len().min(vector_layout().size()));
+        }
+        (self.flags, self.handler_stack, self.name, self.clears) = (given.flags, given.handler_stack, given.name, given.clears);
+        self.set_pointer(given.pointer);
+        set_spare(given.spare);
+    }
+
+    pub fn receive(given: &Given) -> Box<Context> {
+        let mut context = Context::new(0, 0);
+        context.restore(given);
+        context
+    }
+
     /// Starts the program on the calling thread.
     pub fn start(self: Box<Context>, mask: u64) -> ! {
         let (context, id, process, mut own) = unsafe { (Box::into_raw(self), GetCurrentThreadId(), GetCurrentProcess(), 0) };
         const SAME_RIGHTS: u32 = 2;
         unsafe { DuplicateHandle(process, GetCurrentThread(), process, &mut own, 0, 0, SAME_RIGHTS) };
-        signals::join(std::process::id(), id, own, mask, context);
+        signals::join(crate::family::number(), id, own, mask, context);
         unsafe { Box::from_raw(context) }.run()
     }
 
@@ -291,7 +350,7 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
             // Only a system call that got a bad address from the program does this in our own code.
             if code == 0xc000_0005 && is_own_code(*rip) {
                 eprintln!("rattle-win: the program gave Linux an address that it doesn't have");
-                signals::exit(139);
+                signals::end(11);
             }
             return 0;
         }
@@ -369,5 +428,5 @@ extern "C" fn crashed(code: u32, rip: u64) -> ! {
         _ => (134, "the program crashed"),
     };
     eprintln!("rattle-win: {what} (at {:#x}, Windows code {code:#x})", crate::image::offset(rip));
-    signals::exit(status)
+    signals::end(status - 128)
 }

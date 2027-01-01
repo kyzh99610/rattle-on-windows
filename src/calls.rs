@@ -2,7 +2,7 @@
 
 use crate::files::{self, HERE};
 use crate::signals::{self, EINTR, RESTARTS, Sender};
-use crate::{alarms, context::Context, events, image, memory, net, system, win::*};
+use crate::{alarms, context::Context, events, family, image, memory, net, system, win::*};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -34,6 +34,10 @@ unsafe fn one_call(c: &mut Context) -> bool {
     // A thread can't lose the stack that it still runs on, so that waits until it ends.
     if call == 11 && (args[0]..args[0].saturating_add(args[1])).contains(&c.rsp) {
         (c.freed, c.rax) = ([args[0], args[1]], 0);
+        return true;
+    }
+    if matches!(call, 60 | 231) && c.newborn.is_some() {
+        c.rax = family::child_ends(c, args[0] as u32) as u64;
         return true;
     }
     if call == 60 {
@@ -97,7 +101,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             36 => alarms::tell(a, b),
             37 => alarms::ring_once(a),
             38 => alarms::set(a, b, d),
-            39 => std::process::id() as i64,
+            39 => family::number() as i64,
             40 => files::send_file(a, b, d, e),
             41 => net::socket(a as i32, b as i32, d as i32),
             42 => net::connect(a, b, d as i32),
@@ -115,7 +119,12 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             54 => net::set_option(a, b, d, e, f as i32),
             55 => net::get_option(a, b, d, e, f),
             56 if a & 0x1_0100 == 0x1_0100 => c.spawn(a, b, d, e, f).map_or(-11, i64::from),
-            62 if a as u32 == std::process::id() || a == 0 => signals::raise(b, Sender::Process, None),
+            56 => family::divide(c, a, b, d, e, f),
+            57 => family::divide(c, 0, 0, 0, 0, 0),
+            58 => family::divide(c, 0x4100, 0, 0, 0, 0),
+            59 => family::execute(c, HERE, a, b, d, false),
+            61 => family::wait(a as i32, b, d, e),
+            62 => family::kill(a as i32, b),
             63 => system::name(a),
             72 => files::control(a, b, d),
             73 => files::lock(a, b),
@@ -141,13 +150,17 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             99 => system_information(a),
             100 => system::times(a),
             102 | 104 | 107 | 108 => system::USER as i64,
-            110 => 1,
-            111 | 121 | 124 => std::process::id() as i64,
+            109 => family::set_group(a, b),
+            110 => family::parent(),
+            111 => family::group_of(0),
+            112 => family::start_session(),
+            121 => family::group_of(a),
+            124 => family::session_of(a),
             115 => { if a as u32 > 0 { put(b, system::USER); } 1 }
             118 | 120 => { for to in [a, b, d] { put(to, system::USER); } 0 }
             127 => { put(a, signals::pending()); 0 }
             128 => match events::after_span(d) { Ok(end) => signals::wait_for(a, b, end), Err(error) => error },
-            129 if a as u32 == std::process::id() => signals::raise_with(b, d, None),
+            129 if a as u32 == family::number() => signals::raise_with(b, d, None),
             130 => signals::with_mask(c, a, b, signals::pause),
             131 => signals::set_stack(c, a, b),
             132 | 235 | 261 => old_times(call, a, b, d),
@@ -179,6 +192,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             232 => events::epoll_wait(a, b, d, events::after(e as i32 as i64)),
             281 => signals::with_mask(c, f, g, || events::epoll_wait(a, b, d, events::after(e as i32 as i64))),
             233 => events::epoll_control(a, b, d, e),
+            247 => family::wait_for(a, b, d, e, f),
             257 => files::open(a, b, d),
             258 => files::make_folder(a, b),
             262 => files::stat_at(a, b, d, e),
@@ -209,7 +223,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             291 => events::make_epoll(a),
             292 => if a as u32 == b as u32 || d & !0o200_0000 != 0 { -22 } else { files::copy_to(a, b, d != 0) },
             293 => events::make_pipe(a, b),
-            297 if a as u32 == std::process::id() => signals::raise_with(d, e, Some(b as u32)),
+            297 if a as u32 == family::number() => signals::raise_with(d, e, Some(b as u32)),
             302 if d != 0 => -1,
             302 => { if e != 0 { put(e, limit(b)); } 0 }
             295 => files::parts_at(a, b, d, e, files::read_at),
@@ -219,6 +233,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             316 => files::rename(a, b, d, e, f),
             318 => if b == 0 { 0 } else { system::random(std::slice::from_raw_parts_mut(a as *mut u8, b.min(1 << 31) as usize)) },
             319 => files::memory_file(b),
+            322 => family::execute(c, a, b, d, e, f & 0x1000 != 0),
             326 => files::copy_range(a, b, d, e, f, g),
             327 if e as i64 == -1 => files::read_parts(a, b, d),
             327 => files::parts_at(a, b, d, e, files::read_at),
@@ -237,12 +252,12 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
 
 /// The first thread has the number of the process.
 fn thread() -> u32 {
-    let (own, process) = (unsafe { GetCurrentThreadId() }, std::process::id());
+    let (own, process) = (unsafe { GetCurrentThreadId() }, family::number());
     if crate::FIRST_THREAD.get() == Some(&own) { process } else { own }
 }
 
 /// The permissions that new files would lack on Linux. Here it's only remembered.
-static UMASK: AtomicU32 = AtomicU32::new(0o022);
+pub static UMASK: AtomicU32 = AtomicU32::new(0o022);
 
 /// `select` takes microseconds and tells how much time was left. `pselect6` takes nanoseconds.
 unsafe fn select(count: u64, sets: [u64; 3], timeout: u64, is_old: bool) -> i64 {

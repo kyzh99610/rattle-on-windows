@@ -1,12 +1,15 @@
 //! Loading a program, and aiming its system calls at our stubs.
 
-use crate::{context, rewrite, win::*};
+use crate::shared::pass;
+use crate::{context, memory, rewrite, win::*};
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
 
 static START: AtomicU64 = AtomicU64::new(0);
 
 /// Where the stubs are, and the system call or the instruction that each stands for.
+#[derive(Clone, Default)]
 struct Stubs { start: u64, sites: Vec<u64>, patches: Vec<(u64, bool)> }
+pass!(Stubs { start, sites, patches });
 static STUBS: OnceLock<Stubs> = OnceLock::new();
 
 /// Whether a thread that stops there runs the program's code, and not ours or Windows' own.
@@ -34,6 +37,33 @@ pub fn shown_call(at: u64) -> u64 { in_stub(at).map_or(at - 2, |s| s.0) }
 
 /// How far into the program an address is, for messages.
 pub fn offset(at: u64) -> u64 { at.wrapping_sub(START.load(Relaxed)) }
+
+/// All memory that the program itself was put into.
+static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Where nothing of Windows ever is, so that a copy of the program can have the same place in its own process.
+const USUAL_PLACE: u64 = 0x1230_0000_0000;
+const USUAL_STACK: u64 = 0x1232_0000_0000;
+
+/// What a copy of this program needs to have it at the same place.
+pub struct Given { start: u64, whole: [u64; 2], stack: [u64; 2], stack_from: u64, stubs: Stubs, traps: Vec<u64> }
+pass!(Given { start, whole, stack, stack_from, stubs, traps });
+
+/// The stack has nothing of interest below `rsp`, if the thread is on that one.
+pub fn give(rsp: u64) -> Given {
+    let (whole, stack) = ([0, 1].map(|i| WHOLE[i].load(Relaxed)), [STACK_LOW.load(Relaxed), STACK_HIGH.load(Relaxed)]);
+    let stack_from = if (stack[0]..stack[1]).contains(&rsp) { (rsp - 4 * PAGE).max(stack[0]) & !(PAGE - 1) } else { stack[0] };
+    Given { start: START.load(Relaxed), whole, stack, stack_from, stubs: STUBS.get().cloned().unwrap_or_default(), traps: TRAPS.get().cloned().unwrap_or_default() }
+}
+
+pub fn receive(given: Given, from: Handle) -> bool {
+    for ([low, high], start) in [(given.whole, given.whole[0]), (given.stack, given.stack_from)] {
+        if !memory::reserve_at(low, high - low) || !memory::copy_from(from, low, high, start) { return false; }
+    }
+    unsafe { FlushInstructionCache(GetCurrentProcess(), given.whole[0] as *const _, (given.whole[1] - given.whole[0]) as usize) };
+    for (to, value) in [(&START, given.start), (&WHOLE[0], given.whole[0]), (&WHOLE[1], given.whole[1]), (&STACK_LOW, given.stack[0]), (&STACK_HIGH, given.stack[1])] { to.store(value, Relaxed); }
+    STUBS.set(given.stubs).is_ok() && TRAPS.set(given.traps).is_ok()
+}
 
 pub struct Image { pub base: u64, pub entry: u64, pub headers: u64, pub header_count: u64, pub summary: String }
 
@@ -95,7 +125,7 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
 
     let stubs = ((sites.len() * STUB + found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
     let total = size + stubs + align;
-    let space = unsafe { VirtualAlloc(std::ptr::null_mut(), total as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    let space = memory::somewhere(USUAL_PLACE, total, MEM_RESERVE | MEM_COMMIT);
     if space == 0 { return Err("Windows has no memory left for the program".into()); }
     let base = space.next_multiple_of(align);
     for s in &segments {
@@ -127,6 +157,8 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     set_rights(base + size, stubs, PAGE_EXECUTE_READ)?;
     unsafe { FlushInstructionCache(GetCurrentProcess(), base as *const _, (size + stubs) as usize) };
     START.store(base, Relaxed);
+    WHOLE[0].store(space, Relaxed);
+    WHOLE[1].store(space + total, Relaxed);
     let summary = if !functions.is_empty() {
         format!("{} system calls and {} uses of the thread pointer redirected, {} calls that trap, {unclear} look-alikes left alone", sites.len() + found.calls, found.accesses, found.traps.len())
     } else {
@@ -188,21 +220,25 @@ fn set_rights(at: u64, size: u64, protect: u32) -> Result<(), String> {
     Err("Windows refused to set the program's memory rights".into())
 }
 
+/// The variables that Windows gave to this process.
+pub fn variables() -> Vec<Vec<u8>> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| !k.starts_with('=')).map(|(k, v)| format!("{k}={v}").into_bytes()).collect()
+}
+
 /// Builds the stack that Linux gives a new program. Returns where `rsp` starts.
-pub fn make_stack(image: &Image, args: &[String], size: u64) -> Result<u64, String> {
+pub fn make_stack(image: &Image, args: &[Vec<u8>], env: &[Vec<u8>], size: u64) -> Result<u64, String> {
     let mut strings = Vec::new();
-    let mut put = |text: &str| { let at = strings.len() as u64; strings.extend(text.bytes().filter(|&b| b != 0)); strings.push(0); at };
+    let mut put = |text: &[u8]| { let at = strings.len() as u64; strings.extend(text.iter().filter(|&&b| b != 0)); strings.push(0); at };
     let args: Vec<u64> = args.iter().map(|a| put(a)).collect();
-    let env: Vec<u64> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| !k.starts_with('=')).map(|(k, v)| put(&format!("{k}={v}"))).collect();
-    let name = put("rattle-program");
+    let env: Vec<u64> = env.iter().map(|e| put(e)).collect();
+    let name = put(b"rattle-program");
     let random = strings.len() as u64;
     strings.resize(strings.len() + 16, 0);
     unsafe { BCryptGenRandom(0, strings[random as usize..].as_mut_ptr(), 16, 2) };
 
     const ABOVE: u64 = 1 << 16;
     let total = (size + strings.len() as u64 + (1 << 20)).next_multiple_of(1 << 16);
-    let low = unsafe { VirtualAlloc(std::ptr::null_mut(), total as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    let low = memory::somewhere(USUAL_STACK, total, MEM_RESERVE | MEM_COMMIT);
     if low == 0 { return Err("Windows has no memory left for the stack".into()); }
     let text = low + total - ABOVE - strings.len() as u64;
     unsafe { std::ptr::copy_nonoverlapping(strings.as_ptr(), text as *mut u8, strings.len()) };

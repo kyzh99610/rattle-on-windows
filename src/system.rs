@@ -1,7 +1,7 @@
 //! What programs ask Linux about the computer, about themselves and about the network, in files and in calls.
 
 use crate::events::{IN, OUT, Object, Turn};
-use crate::{calls::put, memory, win::*};
+use crate::{calls::put, memory, shared::Pass, win::*};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -100,6 +100,7 @@ fn name_servers(adapters: &[Adapter]) -> Vec<IpAddr> {
 }
 
 /// The files in `/dev` that only Linux has.
+#[derive(Clone, Copy)]
 enum Device { Zero, Full, Random }
 
 pub fn device(name: &str) -> Option<Box<dyn Object>> {
@@ -123,6 +124,11 @@ impl Object for Device {
     fn turn(&self) -> &Turn { static NEVER: Turn = Turn::new(); &NEVER }
     fn news(&self) -> [u32; 2] { [0; 2] }
     fn mode(&self) -> u32 { 0o020666 }
+    fn give(&self, _to: &crate::files::Receiver) -> Option<(u8, Vec<u8>)> {
+        let mut rest = vec![];
+        ["/dev/zero", "/dev/full", "/dev/random"][*self as usize].to_string().put(&mut rest);
+        Some((crate::events::DEVICE, rest))
+    }
 }
 
 pub unsafe fn name(to: u64) -> i64 {

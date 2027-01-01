@@ -15,6 +15,8 @@
 //! something is written. Windows itself fills in their pages, so nothing is written below `rsp`. Other programs don't get
 //! them, as one that never stops taking memory would fill the disk.
 
+use crate::files::{self, Giving, Open};
+use crate::shared::pass;
 use crate::win::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
@@ -49,13 +51,116 @@ struct Arena { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, plac
 
 /// A part of a file in memory. Only the first `there` bytes are in the file, and `left` has what the program didn't
 /// give back yet. What Windows put into memory starts at `base`. The file stays open as long, and keeps its locks.
-struct FileView { base: u64, at: u64, size: u64, there: u64, left: Vec<(u64, u64)>, is_private: bool, open: crate::files::Open }
+///
+/// Memory that a program shares with those that it starts is the same, but has a section of Windows and no file.
+struct FileView { base: u64, at: u64, size: u64, there: u64, left: Vec<(u64, u64)>, is_private: bool, open: Option<Open>, section: Handle, offset: u64, shown: u64 }
+
+impl FileView {
+    fn can_write(&self) -> bool { self.open.as_ref().is_none_or(|open| open.writes()) }
+    fn kind(&self) -> u32 { if self.is_private { PAGE_WRITECOPY } else if self.can_write() { PAGE_READWRITE } else { PAGE_READONLY } }
+}
+
+impl Drop for FileView { fn drop(&mut self) { if self.section != 0 { unsafe { CloseHandle(self.section) }; } } }
+
+/// A copy of a program gets its memory from that one.
+static RECEIVED: Mutex<Option<Arena>> = Mutex::new(None);
 
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
-    let start = unsafe { VirtualAlloc(std::ptr::null_mut(), SPACE as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
+    if let Some(arena) = RECEIVED.lock().unwrap().take() { return Mutex::new(arena); }
+    // Nothing of Windows ever is here, so that a copy of the program can have the same range in its own process.
+    const USUAL_PLACE: u64 = 0x1234_0000_0000;
+    let start = somewhere(USUAL_PLACE, SPACE, MEM_RESERVE);
     assert!(start != 0, "Windows refused the address space");
     Mutex::new(Arena { start, next: start, taken: 0, used: BTreeMap::new(), placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
 });
+
+/// New memory at this address, or at another one if that is taken.
+pub fn somewhere(wanted: u64, size: u64, kind: u32) -> u64 {
+    [wanted, 0].into_iter().map(|at| unsafe { VirtualAlloc(at as *mut _, size as usize, kind, PAGE_READWRITE) } as u64).find(|&at| at != 0).unwrap_or(0)
+}
+
+pub fn reserve_at(at: u64, size: u64) -> bool { unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_RESERVE, PAGE_READWRITE) as u64 == at } }
+
+/// Goes through another process's memory, piece by piece.
+fn pieces(process: Handle, low: u64, high: u64, mut each: impl FnMut(u64, u64, &MemoryInfo) -> bool) -> bool {
+    let mut at = low;
+    while at < high {
+        let mut info = MemoryInfo::default();
+        if unsafe { VirtualQueryEx(process, at as *const _, &mut info, size_of::<MemoryInfo>()) } == 0 { return false; }
+        let end = (info.at + info.size).min(high);
+        if !each(at, end - at, &info) { return false; }
+        at = end;
+    }
+    true
+}
+
+unsafe fn read_from(process: Handle, at: u64, size: u64, rights: u32) -> bool {
+    const GUARDED: u32 = 0x100;
+    let (is_closed, mut old) = (rights == PAGE_NOACCESS || rights & GUARDED != 0, 0);
+    unsafe {
+        if is_closed { VirtualProtectEx(process, at as *mut _, size as usize, PAGE_READONLY, &mut old); }
+        let is_read = ReadProcessMemory(process, at as *const _, at as *mut _, size as usize, &mut 0) != 0;
+        if is_closed { VirtualProtectEx(process, at as *mut _, size as usize, old, &mut 0); }
+        is_read
+    }
+}
+
+/// Makes reserved memory here the same as in another process, at the same address. What lies below `from` stays empty.
+pub fn copy_from(process: Handle, low: u64, high: u64, from: u64) -> bool {
+    pieces(process, low, high, |at, size, info| {
+        if info.state != MEM_COMMIT { return true; }
+        let start = from.clamp(at, at + size);
+        commit(at, size) && (start == at + size || unsafe { read_from(process, start, at + size - start, info.rights) })
+            && (info.rights == PAGE_READWRITE || unsafe { VirtualProtect(at as *mut _, size as usize, info.rights, &mut 0) } != 0)
+    })
+}
+
+/// What a copy of this program needs to have the same memory.
+pub struct Given { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
+pass!(Given { start, next, taken, used, placed, files });
+struct GivenView { numbers: [u64; 7], left: Vec<(u64, u64)>, is_private: bool, open: Option<u32> }
+pass!(GivenView { numbers, left, is_private, open });
+
+/// Keeps the program's memory as it is while another process copies it.
+pub struct Held(std::sync::MutexGuard<'static, Arena>);
+pub fn hold() -> Held { Held(ARENA.lock().unwrap()) }
+
+pub fn give(held: &Held, to: &mut Giving) -> Result<Given, i64> {
+    let arena = &*held.0;
+    // Only Rattle's own compiler has these, and it starts nothing.
+    if !arena.views.is_empty() { return Err(ENOMEM); }
+    let mut all = vec![];
+    for file in &arena.files {
+        let section = if file.section != 0 { to.handle(file.section) } else { 0 };
+        let open = file.open.as_ref().map(|open| to.index(open)).transpose()?;
+        all.push(GivenView { numbers: [file.base, file.at, file.size, file.there, section as u64, file.offset, file.shown], left: file.left.clone(), is_private: file.is_private, open });
+    }
+    Ok(Given { start: arena.start, next: arena.next, taken: arena.taken, used: arena.used.clone(), placed: arena.placed.clone(), files: all })
+}
+
+pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
+    let Given { start, next, taken, used, placed, files: views } = given;
+    if !reserve_at(start, SPACE) || !copy_from(from, start, start + SPACE, 0) { return false; }
+    for (&at, &size) in &placed { if !reserve_at(at, size) || !copy_from(from, at, at + size, 0) { return false; } }
+    let mut files = vec![];
+    for GivenView { numbers: [base, at, size, there, section, offset, shown], left, is_private, open } in views {
+        let file = FileView { base, at, size, there, left, is_private, open: open.map(|i| opens[i as usize].clone()), section: section as Handle, offset, shown };
+        if show(base, &file).is_none() { return false; }
+        // What the program wrote into a file's private memory has other rights than the rest.
+        let is_same = pieces(from, base, at + there, |at, size, info| {
+            let is_changed = is_private && matches!(info.rights, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+            if is_changed { return unsafe { read_from(from, at, size, info.rights) }; }
+            info.state != MEM_COMMIT || info.rights == file.kind() || unsafe { VirtualProtect(at as *mut _, size as usize, info.rights, &mut 0) } != 0
+        });
+        if !is_same { return false; }
+        files.push(file);
+    }
+    *RECEIVED.lock().unwrap() = Some(Arena { start, next, taken, used, placed, views: BTreeSet::new(), may_view: false, files });
+    true
+}
+
+/// Whether other processes can see what a program writes there.
+pub fn is_shared(at: u64) -> bool { ARENA.lock().unwrap().file_at(at).is_some_and(|f| !f.is_private) }
 
 fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0 && s <= SPACE) }
 
@@ -274,7 +379,7 @@ pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
     if at % PAGE != 0 { return EINVAL; }
     let arena = ARENA.lock().unwrap();
     if let Some(file) = arena.file_at(at) {
-        let wanted = match rights(protection) { PAGE_READWRITE if file.is_private => PAGE_WRITECOPY, PAGE_READWRITE if !file.open.writes() => return -13, other => other };
+        let wanted = match rights(protection) { PAGE_READWRITE if file.is_private => PAGE_WRITECOPY, PAGE_READWRITE if !file.can_write() => return -13, other => other };
         if !file.left.iter().any(|&(start, end)| start <= at && at + size <= end) { return ENOMEM; }
         let there = (file.at + file.there).saturating_sub(at).min(size);
         return if there != 0 && unsafe { VirtualProtect(at as *mut _, there as usize, wanted, &mut 0) } == 0 { ENOMEM } else { 0 };
@@ -304,37 +409,59 @@ pub fn map_file(size: u64, protection: u64, flags: u64, number: u64, offset: u64
     const SHARED: u64 = 1;
     const FIXED: u64 = 0x10;
     let is_private = flags & SHARED == 0;
-    let (open, handle, length) = match crate::files::for_mapping(number, !is_private && protection & 2 != 0) { Ok(found) => found, Err(error) => return error };
+    let (open, length) = match files::for_mapping(number, !is_private && protection & 2 != 0) { Ok(found) => found, Err(error) => return error };
     let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
     if offset % PAGE != 0 || flags & 3 == 0 || flags & FIXED != 0 { return EINVAL; }
     // The program may map more than the file has, and then can't touch the rest. Linux shows what the file grows by.
     let there = ((length as u64).saturating_sub(offset).div_ceil(PAGE) * PAGE).min(size);
     // Windows wants to start at a whole step of the file.
     let before = if there == 0 { 0 } else { offset % STEP };
-    let (all, part) = (before + size, before + there);
-    let kind = if is_private { PAGE_WRITECOPY } else if open.writes() { PAGE_READWRITE } else { PAGE_READONLY };
-    let process = unsafe { GetCurrentProcess() };
-    let at = unsafe {
-        let base = VirtualAlloc2(process, std::ptr::null_mut(), all as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null(), 0);
-        if base.is_null() { return ENOMEM; }
-        if there != 0 {
+    let part = before + there;
+    // The size mustn't pass the file's end. Windows fills the last page up by itself.
+    let shown = if there == 0 { 0 } else { part.min(length as u64 - (offset - before)) };
+    add_view(FileView { base: 0, at: before, size, there, left: vec![], is_private, open: Some(open), section: 0, offset: offset - before, shown }, protection)
+}
+
+/// Memory that stays the same for this program and for those that it starts with `fork`.
+pub fn map_shared(size: u64, protection: u64) -> i64 {
+    let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
+    if !ARENA.lock().unwrap().has_room(size) { return ENOMEM; }
+    let section = unsafe { CreateFileMappingW(INVALID, std::ptr::null(), PAGE_READWRITE, (size >> 32) as u32, size as u32, std::ptr::null()) };
+    if section == 0 { return ENOMEM; }
+    add_view(FileView { base: 0, at: 0, size, there: size, left: vec![], is_private: false, open: None, section, offset: 0, shown: size }, protection)
+}
+
+/// `at` says at first how far into it the program's part begins.
+fn add_view(mut file: FileView, protection: u64) -> i64 {
+    let Some(base) = show(0, &file) else { return ENOMEM };
+    let (at, size) = (base + file.at, file.size);
+    (file.base, file.at, file.left) = (base, at, vec![(at, at + size)]);
+    ARENA.lock().unwrap().files.push(file);
+    if protection & 3 != 3 || protection & 4 != 0 { protect(at, size, protection); }
+    at as i64
+}
+
+/// Puts a part of a file into memory, at this address or anywhere. Returns where it starts.
+fn show(wanted: u64, file: &FileView) -> Option<u64> {
+    let before = if wanted == 0 { file.at } else { file.at - wanted };
+    let (all, part, kind, process) = (before + file.size, before + file.there, file.kind(), unsafe { GetCurrentProcess() });
+    unsafe {
+        let base = VirtualAlloc2(process, wanted as *mut _, all as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null(), 0);
+        if base.is_null() { return None; }
+        if file.there != 0 {
             if part < all { VirtualFree(base, part as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); }
-            let section = CreateFileMappingW(handle, std::ptr::null(), kind, 0, 0, std::ptr::null());
-            // The size mustn't pass the file's end. Windows fills the last page up by itself.
-            let shown = part.min(length as u64 - (offset - before));
-            let view = if section == 0 { std::ptr::null_mut() } else { MapViewOfFile3(section, process, base, offset - before, shown as usize, MEM_REPLACE_PLACEHOLDER, kind, std::ptr::null(), 0) };
-            if section != 0 { CloseHandle(section); }
+            let own = match &file.open { Some(open) => CreateFileMappingW(files::handle_of(open), std::ptr::null(), kind, 0, 0, std::ptr::null()), None => 0 };
+            let section = if own != 0 { own } else { file.section };
+            let view = if section == 0 { std::ptr::null_mut() } else { MapViewOfFile3(section, process, base, file.offset, file.shown as usize, MEM_REPLACE_PLACEHOLDER, kind, std::ptr::null(), 0) };
+            if own != 0 { CloseHandle(own); }
             if view.is_null() {
                 VirtualFree(base, 0, MEM_RELEASE);
                 if part < all { VirtualFree(base.byte_add(part as usize), 0, MEM_RELEASE); }
-                return ENOMEM;
+                return None;
             }
         }
-        base as u64 + before
-    };
-    ARENA.lock().unwrap().files.push(FileView { base: at - before, at, size, there, left: vec![(at, at + size)], is_private, open });
-    if protection & 3 != 3 || protection & 4 != 0 { protect(at, size, protection); }
-    at as i64
+        Some(base as u64)
+    }
 }
 
 /// `msync`.

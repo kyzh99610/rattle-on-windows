@@ -9,9 +9,10 @@
 use crate::calls::{get, put};
 use crate::context::{self, Context};
 use crate::events::{self, EINVAL, IN, Object, Turn, when};
-use crate::{files, image, system, win::*};
+use crate::shared::pass;
+use crate::{family, files, image, system, win::*};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -57,10 +58,11 @@ pub enum Sender { Kernel = 0x80, Process = 0, OtherProcess = 1, Thread = -6 }
 /// A signal and what Linux tells about it. `more` is what starts at byte 16 of a `siginfo_t`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Info { pub signal: u32, pub code: i32, pub more: [u64; 4] }
+pass!(Info { signal, code, more });
 
 impl Info {
     pub fn new(signal: u32, sender: Sender) -> Info {
-        let own = std::process::id() as u64 | (system::USER as u64) << 32;
+        let own = family::number() as u64 | (system::USER as u64) << 32;
         let (code, by) = match sender { Sender::Kernel => (0x80, 0), Sender::OtherProcess => (0, 0), own_one => (own_one as i32, own) };
         Info { signal, code, more: [by, 0, 0, 0] }
     }
@@ -68,7 +70,7 @@ impl Info {
     /// What a program gives to `sigqueue`.
     pub unsafe fn read(signal: u32, from: u64) -> Info { unsafe { Info { signal, code: get(from + 8), more: get(from + 16) } } }
 
-    unsafe fn write(&self, to: u64) {
+    pub unsafe fn write(&self, to: u64) {
         unsafe {
             put(to, [0u8; 128]);
             put(to, [self.signal as i32, 0, self.code]);
@@ -181,6 +183,7 @@ pub fn is_thread(number: u32) -> bool { THREADS.lock().unwrap().iter().any(|t| t
 /// Ends the process. Windows first ends all other threads, and if one of them had just stopped this one to tell it of a
 /// signal, nobody would let it go on. So none may begin with that any more.
 pub fn exit(status: u32) -> ! {
+    family::ends(status << 8);
     for _ in 0..1000 {
         match THREADS.try_lock() {
             Err(std::sync::TryLockError::WouldBlock) => unsafe { Sleep(1) },
@@ -191,12 +194,13 @@ pub fn exit(status: u32) -> ! {
 }
 
 /// Ends the process as this signal does.
-pub fn end(signal: u32) -> ! { exit(128 + signal) }
+pub fn end(signal: u32) -> ! { family::ends(signal); exit(128 + signal) }
 
 /// Sends a signal to a thread of this process, or to whichever of them lets it through.
 pub fn post(info: Info, to: Option<u32>) -> i64 {
     let this = bit(info.signal);
     if info.signal == KILL { end(KILL); }
+    if family::forward(info).is_some() { return 0; }
     let threads = THREADS.lock().unwrap();
     let target = match to { Some(number) => match threads.iter().find(|t| t.number == number) { None => return -3, found => found }, None => None };
     let hears = |t: &&Arc<Thread>| t.mask() & this == 0;
@@ -257,6 +261,7 @@ pub fn waiting_for_windows() -> Option<Waiting> { waiting(IO) }
 /// Whether the calling thread has to run a handler now, and so has to end its call. That signal is then its own.
 pub fn interrupts() -> bool {
     let Some(thread) = me() else { return false };
+    if STOPPED.load(SeqCst) { thread.attention().store(1, SeqCst); return true; }
     if thread.attention().swap(0, SeqCst) == 0 { return false; }
     let found = claim(thread);
     if found { thread.attention().store(1, SeqCst); }
@@ -286,11 +291,54 @@ fn claim(thread: &Thread) -> bool {
     }
 }
 
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// No other thread of the program goes on, as another program runs in its place.
+pub fn stop_others() {
+    STOPPED.store(true, SeqCst);
+    for thread in THREADS.lock().unwrap().iter() { unsafe { nudge(thread) }; }
+}
+
+pub fn is_ignored(signal: u32) -> bool { IGNORED.load(SeqCst) & bit(signal) != 0 }
+
+/// Whether it does nothing to a program that doesn't ask for it.
+pub fn is_quiet(signal: u32) -> bool { QUIET & bit(signal) != 0 }
+
+/// Whether the program never wants to hear how those ended that it started.
+pub fn forgets_children() -> bool {
+    const NO_WAITING: u64 = 2;
+    is_ignored(CHILD) || ACTIONS.lock().unwrap()[CHILD as usize].flags & NO_WAITING != 0
+}
+
 // What the program asks for
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct Action { handler: u64, flags: u64, restorer: u64, mask: u64 }
+pub struct Action { handler: u64, flags: u64, restorer: u64, mask: u64 }
+pass!(Action { handler, flags, restorer, mask });
+pub type Actions = [Action; 65];
+
+pub fn actions() -> Actions { *ACTIONS.lock().unwrap() }
+
+/// What a program hands on to one that it starts.
+pub struct Given { actions: Actions, mask: u64 }
+pass!(Given { actions, mask });
+
+/// Another program doesn't have the handlers of this one, be it in its place or in that of the child that it plays.
+pub fn give(another: Option<Option<&family::Newborn>>) -> Given {
+    let (mut actions, mask) = match another.flatten() {
+        Some(child) => (*child.actions.lock().unwrap(), child.mask.load(SeqCst)),
+        None => (actions(), me().map_or(0, Thread::mask)),
+    };
+    if another.is_some() { for action in &mut actions { if action.handler > 1 { *action = Action::default(); } } }
+    Given { actions, mask }
+}
+
+/// Returns the mask for the first thread.
+pub fn receive(given: Given) -> u64 {
+    for (signal, &action) in given.actions.iter().enumerate() { if action.handler != 0 || action.flags != 0 { change_action(signal as u32, action); } }
+    given.mask
+}
 
 static ACTIONS: Mutex<[Action; 65]> = Mutex::new([Action { handler: 0, flags: 0, restorer: 0, mask: 0 }; 65]);
 
@@ -310,12 +358,17 @@ fn change_action(signal: u32, action: Action) {
 
 pub unsafe fn set_action(signal: u64, new: u64, old: u64, size: u64) -> i64 {
     if size != 8 || !(1..=64).contains(&signal) || new != 0 && matches!(signal as u32, KILL | STOP) { return EINVAL; }
-    let before = ACTIONS.lock().unwrap()[signal as usize];
-    if new != 0 {
-        let mut action = unsafe { get::<Action>(new) };
-        action.mask &= !NEVER_BLOCKED;
-        change_action(signal as u32, action);
-    }
+    let change = (new != 0).then(|| { let action = unsafe { get::<Action>(new) }; Action { mask: action.mask & !NEVER_BLOCKED, ..action } });
+    let before = if let Some(child) = family::acting() {
+        let mut own = child.actions.lock().unwrap();
+        let before = own[signal as usize];
+        if let Some(action) = change { own[signal as usize] = action; }
+        before
+    } else {
+        let before = ACTIONS.lock().unwrap()[signal as usize];
+        if let Some(action) = change { change_action(signal as u32, action); }
+        before
+    };
     if old != 0 { unsafe { put(old, before) }; }
     0
 }
@@ -324,10 +377,12 @@ pub unsafe fn set_action(signal: u64, new: u64, old: u64, size: u64) -> i64 {
 pub unsafe fn set_mask(how: u64, from: u64, old: u64, size: u64) -> i64 {
     if size != 8 { return EINVAL; }
     let Some(thread) = me() else { return EINVAL };
-    let before = thread.mask();
+    let child = family::acting();
+    let before = child.map_or_else(|| thread.mask(), |child| child.mask.load(SeqCst));
     if from != 0 {
         let set = unsafe { get::<u64>(from) };
-        thread.set_mask(match how { 0 => before | set, 1 => before & !set, 2 => set, _ => return EINVAL });
+        let mask = match how { 0 => before | set, 1 => before & !set, 2 => set, _ => return EINVAL };
+        match child { Some(child) => child.mask.store(mask & !NEVER_BLOCKED, SeqCst), None => thread.set_mask(mask) }
     }
     if old != 0 { unsafe { put(old, before) }; }
     0
@@ -466,6 +521,7 @@ unsafe extern "C" fn rw_deliver(context: *mut Context) { unsafe { deliver(&mut *
 /// number. Returns whether there was any.
 pub unsafe fn deliver(c: &mut Context, mut call: Option<u64>) -> bool {
     let Some(thread) = me() else { return false };
+    while STOPPED.load(SeqCst) { unsafe { Sleep(u32::MAX) }; }
     let mut any = false;
     c.attention.store(0, SeqCst);
     if let Some(fault) = c.fault.take() {
@@ -583,6 +639,20 @@ pub fn listen_to_console() { unsafe { SetConsoleCtrlHandler(Some(on_console), 1)
 /// Windows has no signals between programs, so each one that a program waits for gets an event with this name.
 pub fn event_name(process: u32, signal: u32) -> Vec<u16> { format!("Local\\rattle-win-{process}-{signal}\0").encode_utf16().collect() }
 
+/// Sends a signal to a program that this one knows nothing of.
+pub fn send_outside(to: u32, signal: u32) -> i64 {
+    const MAY_SET: u32 = 2;
+    const MAY_LOOK: u32 = 0x1000;
+    unsafe {
+        let event = if signal == 0 { 0 } else { OpenEventW(MAY_SET, 0, event_name(to, signal).as_ptr()) };
+        if event != 0 { SetEvent(event); CloseHandle(event); return 0; }
+        let process = OpenProcess(MAY_LOOK, 0, to);
+        if process == 0 { return -3; }
+        CloseHandle(process);
+        if signal == 0 { 0 } else { -1 }
+    }
+}
+
 /// Lets `rattle-win kill` reach this program with these signals.
 pub fn listen_to_others(signals: u64) {
     static HEARD: AtomicU64 = AtomicU64::new(0);
@@ -590,7 +660,7 @@ pub fn listen_to_others(signals: u64) {
     let new = signals & !HEARD.fetch_or(signals, SeqCst);
     for signal in bits(new).filter(|&s| s < 32 && s != WINDOW) {
         unsafe {
-            let (event, mut wait) = (CreateEventW(std::ptr::null(), 0, 0, event_name(std::process::id(), signal).as_ptr()), 0);
+            let (event, mut wait) = (CreateEventW(std::ptr::null(), 0, 0, event_name(family::number(), signal).as_ptr()), 0);
             if event != 0 { RegisterWaitForSingleObject(&mut wait, event, arrives, signal as usize as *mut c_void, u32::MAX, 0); }
         }
     }
@@ -645,6 +715,7 @@ impl Object for Signals {
     fn turn(&self) -> &Turn { &ARRIVAL }
     fn news(&self) -> [u32; 2] { [ARRIVED.load(SeqCst), 0] }
     fn signals(&self) -> Option<&Signals> { Some(self) }
+    fn give(&self, _to: &files::Receiver) -> Option<(u8, Vec<u8>)> { Some((events::SIGNALS, self.0.load(SeqCst).to_le_bytes().to_vec())) }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ mod bundle;
 mod calls;
 mod context;
 mod events;
+mod family;
 mod files;
 mod foreign;
 mod image;
@@ -18,6 +19,7 @@ mod pipes;
 mod project;
 mod rewrite;
 mod setup;
+mod shared;
 mod signals;
 mod steps;
 mod system;
@@ -27,6 +29,7 @@ mod win;
 pub const STACK_BYTES: u64 = 8 << 20;
 
 fn main() {
+    family::born();
     let args: Vec<String> = std::env::args().collect();
     let (name, outcome) = if let Some(program) = bundle::own() {
         (args[0].clone(), run(program, &args).map(|()| 0))
@@ -58,13 +61,19 @@ fn run(file: Vec<u8>, args: &[String]) -> Result<(), String> {
     if calls::is_traced() {
         eprintln!("[loaded at {:#x}: {}]", image.base, image.summary);
     }
+    let args: Vec<Vec<u8>> = args.iter().map(|a| a.clone().into_bytes()).collect();
+    let stack = image::make_stack(&image, &args, &image::variables(), STACK_BYTES)?;
+    prepare();
+    context::Context::new(image.entry, stack).start(0)
+}
+
+/// What the process needs before the program can run in it.
+pub fn prepare() {
     let _ = FIRST_THREAD.set(unsafe { win::GetCurrentThreadId() });
-    let stack = image::make_stack(&image, args, STACK_BYTES)?;
     unsafe {
         win::SetConsoleOutputCP(65001);
         win::SetConsoleCP(65001);
         win::AddVectoredExceptionHandler(1, context::on_exception);
         signals::listen_to_console();
     }
-    context::Context::new(image.entry, stack).start(0)
 }
