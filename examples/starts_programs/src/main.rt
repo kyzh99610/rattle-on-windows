@@ -1,0 +1,15 @@
+//! Starts other programs: one of Windows' own, and one that isn't there.
+
+use commands::Command;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut find = Command::new("where.exe");
+    find.arg("cmd.exe");
+    let found = find.output();
+    println!("where.exe ended with {} and printed {} bytes", found.status, found.text.len());
+
+    let missing = Command::new("no-such-program").status();
+    println!("no-such-program: {}", missing);
+    if found.status == 0 && missing == -2 { 0 } else { 1 }
+}

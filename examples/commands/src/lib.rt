@@ -1,0 +1,63 @@
+//! Starts other programs, which Rattle's own library can't do. C code does that here, and only through safe functions, so
+//! the rest is proved as usual.
+
+unsafe extern "C" {
+    safe fn command_add(byte: u8);
+    safe fn command_run(keeps_output: bool) -> i32;
+    safe fn command_output(at: u64) -> i32
+        ensures { result ≤ℤ pos 255 };
+}
+
+/// A program and its arguments.
+#[derive(Drop)]
+pub struct Command {
+    words: Vec<u8>,
+}
+
+/// How a program ended, and what it printed.
+#[derive(Drop)]
+pub struct Output {
+    /// What the program returned, 128 and the number of the signal that ended it, or an error of Linux below 0.
+    pub status: i32,
+    pub text: Vec<u8>,
+}
+
+impl Command {
+    /// A program in `PATH`, or the path of one.
+    pub fn new(program: &str) -> Command {
+        let mut command = Command { words: Vec::new() };
+        command.arg(program);
+        command
+    }
+
+    pub fn arg(&mut self, argument: &str) {
+        self.words.extend_from_slice(argument.as_bytes());
+        self.words.push(0);
+    }
+
+    /// Runs it, and waits until it has ended. What it prints goes where this program's output does.
+    pub fn status(&self) -> i32 {
+        self.start(false)
+    }
+
+    /// Runs it, and keeps what it prints.
+    pub fn output(&self) -> Output {
+        let status = self.start(true);
+        let mut text = Vec::new();
+        loop {
+            let byte = command_output(text.len() as u64);
+            if byte < 0 {
+                break;
+            }
+            text.push(byte as u8);
+        }
+        Output { status, text }
+    }
+
+    fn start(&self, keeps_output: bool) -> i32 {
+        for byte in &self.words {
+            command_add(*byte);
+        }
+        command_run(keeps_output)
+    }
+}

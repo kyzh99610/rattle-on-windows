@@ -1,0 +1,2 @@
+# No proof can cover C code, so this program takes what `commands` says about it for true.
+commands
