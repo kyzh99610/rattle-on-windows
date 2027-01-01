@@ -141,6 +141,24 @@ jobs:
           $said
           if ($LASTEXITCODE -or $said[-1] -ne "no-such-program: -2") { throw "the program should start where.exe, and say that there is no other" }
 
+      - name: Install and run programs of Alpine Linux and Ubuntu
+        run: |
+          Set-Location "$env:RUNNER_TEMP\try"
+          [IO.File]::WriteAllText("$PWD\six.cpp", "#include <iostream>`nint main() { std::cout << 6 * 7 << std::endl; }`n")
+          .\rattle-win setup alpine
+          .\rattle-win alpine apk add python3 g++
+          if ($LASTEXITCODE) { throw "Alpine's packages can't be installed" }
+          $said = .\rattle-win alpine sh -c "g++ six.cpp -o six && ./six && python3 -c 'print(sum(range(10)))'"
+          "$said"
+          if ($LASTEXITCODE -or "$said" -ne "42 45") { throw "the programs should print 42 and 45" }
+          .\rattle-win setup ubuntu
+          .\rattle-win ubuntu apt-get update
+          .\rattle-win ubuntu apt-get install -y ripgrep
+          if ($LASTEXITCODE) { throw "Ubuntu's package can't be installed" }
+          $said = .\rattle-win ubuntu rg --count main six.cpp
+          "$said"
+          if ($LASTEXITCODE -or "$said" -ne "1") { throw "ripgrep should find one line" }
+
       - name: Refuse a program that breaks its promise
         run: |
           Set-Location "$env:RUNNER_TEMP\try"
