@@ -167,7 +167,7 @@ pub fn is_shared(at: u64) -> bool { ANY_SHARED.load(Ordering::Relaxed) && ARENA.
 
 fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0 && s <= SPACE) }
 
-fn commit(at: u64, size: u64) -> bool {
+pub fn commit(at: u64, size: u64) -> bool {
     !unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
 }
 

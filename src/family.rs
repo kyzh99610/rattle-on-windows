@@ -548,7 +548,8 @@ fn find(name: &str, path: Result<PathBuf, i64>, args: Vec<Vec<u8>>, depth: u32) 
     const SHELLS: [&str; 6] = ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/dash", "/usr/bin/env"];
     let last = name.rsplit('/').next().unwrap_or(name);
     if SHELLS.contains(&name) && !name.ends_with("env") && args.len() > 2 && args[1] == b"-c" {
-        return Ok(Target::Shell(String::from_utf8_lossy(&args[2]).into_owned()));
+        let text = if args[2] == b"--" { args.get(3) } else { args.get(2) };
+        return Ok(Target::Shell(text.map_or(String::new(), |t| String::from_utf8_lossy(t).into_owned())));
     }
     if name.ends_with("/env") && SHELLS.contains(&name) && args.len() > 1 {
         let (program, args) = (String::from_utf8_lossy(&args[1]).into_owned(), args[1..].to_vec());

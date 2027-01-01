@@ -10,14 +10,20 @@ use iced_x86::{
     InstructionInfoFactory, MemoryOperand, Mnemonic, OpKind, Register,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 /// Where a thread's slots are, seen from `gs`.
 pub struct Slots { pub context: u32, pub pointer: u32, pub spare: u32 }
 
-pub enum What { Access(Instruction), Call { before: Vec<Instruction>, after: Vec<Instruction> } }
+/// What happens there: a system call, or an instruction that uses the thread pointer.
+pub enum What { Access(Instruction), Call }
 
-/// Bytes `at..at + length` of the program become a jump to a stub.
-pub struct Patch { pub at: u64, pub length: usize, pub what: What }
+/// Bytes `at..at + length` of the program become a jump to a stub, which also does what stood before and after.
+///
+/// If there is no room for a jump, something that the processor refuses takes its place, and our handler then goes to
+/// the stub.
+pub struct Patch { pub at: u64, pub length: usize, pub what: What, pub before: Vec<Instruction>, pub after: Vec<Instruction>, pub has_room: bool }
 
 #[derive(Default)]
 pub struct Found { pub patches: Vec<Patch>, pub traps: Vec<u64>, pub accesses: usize, pub calls: usize }
@@ -66,37 +72,107 @@ pub fn read_function(code: &[u8], start: u64, has_size: bool, found: &mut Found)
     if !is_worth_reading(code) { return Ok(()); }
     let list = if has_size { Decoder::with_ip(64, code, start, DecoderOptions::NONE).into_iter().collect() } else { reachable(code, start) };
     let targets: HashSet<u64> = list.iter().filter(|i| matches!(i.op0_kind(), OpKind::NearBranch64)).map(|i| i.near_branch_target()).collect();
-    for (n, i) in list.iter().enumerate() {
-        if touches_pointer(i) {
-            if i.len() < JUMP || i.flow_control() != FlowControl::Next {
-                return Err(format!("the instruction at {:#x} uses the thread pointer in a way that isn't supported", i.ip()));
-            }
-            found.accesses += 1;
-            found.patches.push(Patch { at: i.ip(), length: i.len(), what: What::Access(*i) });
-        } else if i.mnemonic() == Mnemonic::Syscall {
-            found.calls += 1;
-            match around(&list, n, &targets) {
-                Some((first, last)) => {
-                    let end = list[last].next_ip();
-                    found.patches.push(Patch {
-                        at: list[first].ip(), length: (end - list[first].ip()) as usize,
-                        what: What::Call { before: list[first..n].to_vec(), after: list[n + 1..=last].to_vec() },
-                    });
+    let mut taken = 0;
+    for (n, i) in list.iter().enumerate() { if is_ours(i) { add_patch(&list, n, &|at| targets.contains(&at), &mut taken, found)?; } }
+    Ok(())
+}
+
+fn is_ours(i: &Instruction) -> bool { touches_pointer(i) || i.mnemonic() == Mnemonic::Syscall }
+
+/// Decides what happens to one instruction. `taken` is where the last patch ended.
+fn add_patch(list: &[Instruction], n: usize, is_target: &dyn Fn(u64) -> bool, taken: &mut u64, found: &mut Found) -> Result<(), String> {
+    let i = &list[n];
+    let is_call = !touches_pointer(i);
+    if !is_call && i.flow_control() != FlowControl::Next {
+        return Err(format!("the instruction at {:#x} uses the thread pointer in a way that isn't supported", i.ip()));
+    }
+    if is_call { found.calls += 1; } else { found.accesses += 1; }
+    let (first, last) = match around(list, n, is_target, *taken) {
+        Some(all) => all,
+        None if is_call => { found.traps.push(i.ip()); return Ok(()); }
+        None => (n, n),
+    };
+    let (at, end) = (list[first].ip(), list[last].next_ip());
+    let length = (end - at) as usize;
+    let what = if is_call { What::Call } else { What::Access(*i) };
+    found.patches.push(Patch { at, length, what, before: list[first..n].to_vec(), after: list[n + 1..=last].to_vec(), has_room: length >= JUMP });
+    *taken = end;
+    Ok(())
+}
+
+/// Reads code that has nothing but instructions from its start to its end, several parts at a time.
+pub fn read_plain(code: &[u8], address: u64, found: &mut Found) -> Result<(), String> {
+    const PART: usize = 1 << 17;
+    /// As many neighbours as `around` could ever want.
+    const NEAR: usize = 5;
+    let decode = |at: usize| Decoder::with_ip(64, &code[at..], address + at as u64, DecoderOptions::NONE);
+    let starts: Vec<usize> = (0..code.len().div_ceil(PART)).filter_map(|n| if n == 0 { Some(0) } else { start_near(code, n * PART) }).collect();
+    let targets: Vec<AtomicU64> = (0..code.len() / 64 + 1).map(|_| AtomicU64::new(0)).collect();
+    let (next, parts) = (AtomicUsize::new(0), Mutex::new(vec![]));
+    std::thread::scope(|scope| {
+        let read = || while let n = next.fetch_add(1, SeqCst) && n < starts.len() {
+            let end = address + starts.get(n + 1).copied().unwrap_or(code.len()) as u64;
+            // A few more, for those at the edge.
+            let mut list: Vec<Instruction> = Vec::with_capacity(PART / 3);
+            let mut beyond = 0;
+            for i in &mut decode(starts[n]) {
+                if i.op0_kind() == OpKind::NearBranch64 && let Some(to) = i.near_branch_target().checked_sub(address).filter(|&to| to < code.len() as u64) {
+                    targets[to as usize / 64].fetch_or(1 << (to % 64), SeqCst);
                 }
-                None => found.traps.push(i.ip()),
+                if i.ip() >= end { beyond += 1; }
+                list.push(i);
+                if beyond == NEAR { break; }
             }
+            let ours = list.iter().enumerate().filter(|(_, i)| i.ip() < end && is_ours(i));
+            let windows: Vec<(Vec<Instruction>, usize)> = ours.map(|(n, _)| { let first = n.saturating_sub(NEAR); (list[first..list.len().min(n + NEAR + 1)].to_vec(), n - first) }).collect();
+            let rest = list[list.len().saturating_sub(beyond + NEAR)..list.len() - beyond].to_vec();
+            parts.lock().unwrap().push((n, windows, rest));
+        };
+        for _ in 1..workers().min(starts.len()) { scope.spawn(read); }
+        read();
+    });
+    let mut parts = parts.into_inner().unwrap();
+    parts.sort_unstable_by_key(|p| p.0);
+    let is_target = |at: u64| at.checked_sub(address).is_some_and(|to| targets.get(to as usize / 64).is_some_and(|t| t.load(SeqCst) >> (to % 64) & 1 != 0));
+    let mut taken = 0;
+    let mut before = vec![];
+    for (_, windows, rest) in parts {
+        for (list, n) in windows {
+            // The first few have neighbours in the part before.
+            let (list, n) = if n < NEAR { ([&before[..], &list].concat(), n + before.len()) } else { (list, n) };
+            add_patch(&list, n, &is_target, &mut taken, found)?;
         }
+        before = rest;
     }
     Ok(())
 }
+
+/// Where an instruction starts at `at` or soon after it. None is longer than 15 bytes, so one of 15 places in a row is
+/// a true start. Reading from each of them soon leads to the same places, and those are true starts too. If it doesn't,
+/// this part is read along with the one before.
+fn start_near(code: &[u8], at: usize) -> Option<usize> {
+    const LONGEST: usize = 15;
+    for back in [256, 4096, 1 << 16] {
+        let from = at.saturating_sub(back);
+        let end = (at + 64).min(code.len());
+        let reads: Vec<Vec<usize>> = (from..from + LONGEST).map(|start| {
+            let mut all: Vec<usize> = Decoder::with_ip(64, &code[start..end], start as u64, DecoderOptions::NONE).into_iter().map(|i| i.ip() as usize).collect();
+            all.retain(|&ip| ip >= at);
+            all
+        }).collect();
+        if let Some(&found) = reads[0].iter().find(|ip| reads.iter().all(|r| r.binary_search(ip).is_ok())) { return Some(found); }
+    }
+    None
+}
+
+pub fn workers() -> usize { std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) }
 
 /// Reads all functions in one part of the program, several at a time.
 pub fn read_code(code: &[u8], address: u64, functions: &[Function]) -> Result<Found, String> {
     let end = address + code.len() as u64;
     let functions: Vec<Function> = functions.iter().copied().filter(|f| f.start >= address && f.end <= end).collect();
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let parts = std::thread::scope(|scope| {
-        let threads: Vec<_> = functions.chunks(functions.len().div_ceil(workers)).map(|part| scope.spawn(move || {
+        let threads: Vec<_> = functions.chunks(functions.len().div_ceil(workers())).map(|part| scope.spawn(move || {
             let mut found = Found::default();
             for f in part { read_function(&code[(f.start - address) as usize..(f.end - address) as usize], f.start, f.has_size, &mut found)?; }
             Ok::<Found, String>(found)
@@ -108,20 +184,21 @@ pub fn read_code(code: &[u8], address: u64, functions: &[Function]) -> Result<Fo
     Ok(found)
 }
 
-/// The instructions that have to move along with a system call, so that there is room for a jump. Nothing may jump
-/// into the middle of them.
-fn around(list: &[Instruction], n: usize, targets: &HashSet<u64>) -> Option<(usize, usize)> {
+/// The instructions that have to move along with one, so that there is room for a jump. Nothing may jump into the
+/// middle of them, and what comes before `taken` has moved already.
+fn around(list: &[Instruction], n: usize, is_target: &dyn Fn(u64) -> bool, taken: u64) -> Option<(usize, usize)> {
     let size = |first: usize, last: usize| (list[last].next_ip() - list[first].ip()) as usize;
     let mut first = n;
-    while size(first, n) < JUMP && first > 0 && !targets.contains(&list[first].ip()) && is_movable(&list[first - 1]) && list[first - 1].next_ip() == list[first].ip() { first -= 1; }
+    while size(first, n) < JUMP && first > 0 && !is_target(list[first].ip()) && is_movable(&list[first - 1]) && list[first - 1].ip() >= taken && list[first - 1].next_ip() == list[first].ip() { first -= 1; }
     if size(first, n) >= JUMP { return Some((first, n)); }
+    // What already moves along may not be enough, and then the rest comes from behind.
     let mut last = n;
-    while size(n, last) < JUMP {
+    while size(first, last) < JUMP {
         let next = list.get(last + 1)?;
-        if next.ip() != list[last].next_ip() || targets.contains(&next.ip()) || !(is_movable(next) || next.flow_control() == FlowControl::Return) { return None; }
+        if next.ip() != list[last].next_ip() || is_target(next.ip()) || !(is_movable(next) || next.flow_control() == FlowControl::Return) { return None; }
         last += 1;
     }
-    Some((n, last))
+    Some((first, last))
 }
 
 /// The code of a stub at `stub`. `base` is where the program was loaded, and `entry` is where system calls go.
@@ -138,6 +215,8 @@ pub fn assemble(patch: &Patch, base: u64, stub: u64, slots: &Slots, entry: u64) 
         i.set_ip(0);
         i
     };
+    code.extend(patch.before.iter().map(move_to_base));
+    let after = &patch.after;
     match &patch.what {
         What::Access(old) => {
             let used: HashSet<Register> = InstructionInfoFactory::new().info(old).used_registers().iter().map(|r| r.register().full_register()).collect();
@@ -157,10 +236,12 @@ pub fn assemble(patch: &Patch, base: u64, stub: u64, slots: &Slots, entry: u64) 
             new.set_ip(0);
             code.push(new);
             code.push(Instruction::with2(Code::Mov_r64_rm64, free, slot(slots.spare)).map_err(wrap)?);
-            code.push(Instruction::with_branch(Code::Jmp_rel32_64, back).map_err(wrap)?);
+            code.extend(after.iter().map(move_to_base));
+            if after.last().is_none_or(|i| i.flow_control() == FlowControl::Next) {
+                code.push(Instruction::with_branch(Code::Jmp_rel32_64, back).map_err(wrap)?);
+            }
         }
-        What::Call { before, after } => {
-            code.extend(before.iter().map(move_to_base));
+        What::Call => {
             code.push(Instruction::with2(Code::Mov_r64_rm64, Register::R11, slot(slots.context)).map_err(wrap)?);
             if after.is_empty() {
                 code.push(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, back).map_err(wrap)?);
@@ -214,6 +295,27 @@ fn encode(code: &[Instruction], at: u64) -> Result<Vec<u8>, String> {
 /// A stretch of code. If its size isn't known, `end` is only where the next one starts, and there may be data before.
 #[derive(Clone, Copy)]
 pub struct Function { pub start: u64, pub end: u64, has_size: bool }
+
+/// All code of a program that Rattle didn't make, as its sections tell. Nobody can say from outside where a function
+/// starts in there, but common compilers put only instructions in it, one after the other.
+pub fn plain_code(file: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let word = |at: usize, size: usize| -> Option<u64> {
+        let mut w = [0; 8];
+        w[..size].copy_from_slice(file.get(at..at.checked_add(size)?)?);
+        Some(u64::from_le_bytes(w))
+    };
+    let (table, size, count) = (word(40, 8)? as usize, word(58, 2)? as usize, word(60, 2)? as usize);
+    let names = word(table.checked_add(word(62, 2)? as usize * size)? + 24, 8)?;
+    let mut all = Vec::new();
+    for n in 0..count {
+        let at = table.checked_add(n * size)?;
+        if file.get(names.checked_add(word(at, 4)?)? as usize..)?.starts_with(b".rattle") { return None; }
+        let (kind, flags, start, length) = (word(at + 4, 4)?, word(at + 8, 8)?, word(at + 16, 8)?, word(at + 32, 8)?);
+        const HAS_NO_BYTES: u64 = 8;
+        if flags & 4 != 0 && kind != HAS_NO_BYTES { all.push((start, start.checked_add(length)?)); }
+    }
+    if all.is_empty() { None } else { Some(all) }
+}
 
 /// The program's functions in order, from its symbol table. This leaves out the section with Rattle's own code, which
 /// has tables between its functions and makes every system call in the same way.
@@ -282,6 +384,22 @@ mod tests {
         // jmp to the syscall; mov r10, rcx; syscall; jmp: there is no room on either side
         let found = read(&[0xeb, 0x03, 0x49, 0x89, 0xca, 0x0f, 0x05, 0xeb, 0xfe]);
         assert_eq!((found.patches.len(), found.traps), (0, vec![0x1005]));
+    }
+
+    #[test]
+    fn plain_code_is_read_the_same_in_parts_as_in_one() {
+        // Instructions of many lengths: some use the thread pointer, and some make calls.
+        let pieces: [&[u8]; 9] = [
+            &[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0], &[0x0f, 0x05], &[0xb8, 0x0f, 0x05, 0x64, 0], &[0x64, 0x89, 0x02], &[0x90], &[0x48, 0x89, 0xc7],
+            &[0x48, 0xb9, 0x0f, 0x05, 0x64, 0x89, 0x02, 0, 0, 1], &[0xeb, 0x03], &[0x66, 0x0f, 0x1f, 0x84, 0, 0x64, 0x89, 0x02, 0],
+        ];
+        let (mut code, mut random) = (vec![], 7u32);
+        while code.len() < 1 << 20 { random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); code.extend(pieces[(random >> 16) as usize % 9]); }
+        let (mut parts, mut whole) = (Found::default(), Found::default());
+        read_plain(&code, 0x40_0000, &mut parts).unwrap();
+        read_function(&code, 0x40_0000, true, &mut whole).unwrap();
+        let all = |found: &Found| found.patches.iter().map(|p| (p.at, p.length, p.before.len(), p.after.len())).collect::<Vec<_>>();
+        assert!(all(&parts) == all(&whole) && parts.traps == whole.traps && parts.patches.len() > 1000);
     }
 
     #[test]

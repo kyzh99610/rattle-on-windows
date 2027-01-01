@@ -151,6 +151,12 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             99 => system_information(a),
             100 => system::times(a),
             102 | 104 | 107 | 108 => system::USER as i64,
+            // There is only one user, whom everything belongs to already.
+            105 | 106 => own_user(&[a]),
+            113 | 114 => own_user(&[a, b]),
+            117 | 119 => own_user(&[a, b, d]),
+            116 => -1,
+            122 | 123 => system::USER as i64,
             109 => family::set_group(a, b),
             110 => family::parent(),
             111 => family::group_of(0),
@@ -209,6 +215,8 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
                 signals::with_mask(c, mask, size, || select(a, [b, d, e], f, false))
             }
             271 => match events::after_span(d) { Ok(end) => signals::with_mask(c, e, f, || events::poll(a, b, end)), Err(error) => error },
+            // Locks that a thread holds when it ends. What ends here, ends as a whole.
+            273 => 0,
             275 => files::splice(a, b, d, e, f, g),
             276 => events::copy_between(a, b, d, e),
             280 => files::set_times(a, b, if d == 0 { None } else { Some(get(d)) }),
@@ -250,6 +258,9 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
         }
     }
 }
+
+/// Whether a program may become each of these, where -1 means no change.
+fn own_user(all: &[u64]) -> i64 { if all.iter().all(|&a| matches!(a as u32, system::USER | u32::MAX)) { 0 } else { -1 } }
 
 /// The first thread has the number of the process.
 fn thread() -> u32 {

@@ -46,14 +46,14 @@ const USUAL_PLACE: u64 = 0x1230_0000_0000;
 const USUAL_STACK: u64 = 0x1232_0000_0000;
 
 /// What a copy of this program needs to have it at the same place.
-pub struct Given { start: u64, whole: [u64; 2], stack: [u64; 2], stack_from: u64, stubs: Stubs, traps: Vec<u64> }
-pass!(Given { start, whole, stack, stack_from, stubs, traps });
+pub struct Given { start: u64, whole: [u64; 2], stack: [u64; 2], stack_from: u64, stubs: Stubs, traps: Vec<u64>, without_room: Vec<(u64, u64)> }
+pass!(Given { start, whole, stack, stack_from, stubs, traps, without_room });
 
 /// The stack has nothing of interest below `rsp`, if the thread is on that one.
 pub fn give(rsp: u64) -> Given {
     let (whole, stack) = ([0, 1].map(|i| WHOLE[i].load(Relaxed)), [STACK_LOW.load(Relaxed), STACK_HIGH.load(Relaxed)]);
     let stack_from = if (stack[0]..stack[1]).contains(&rsp) { (rsp - 4 * PAGE).max(stack[0]) & !(PAGE - 1) } else { stack[0] };
-    Given { start: START.load(Relaxed), whole, stack, stack_from, stubs: STUBS.get().cloned().unwrap_or_default(), traps: TRAPS.get().cloned().unwrap_or_default() }
+    Given { start: START.load(Relaxed), whole, stack, stack_from, stubs: STUBS.get().cloned().unwrap_or_default(), traps: TRAPS.get().cloned().unwrap_or_default(), without_room: WITHOUT_ROOM.get().cloned().unwrap_or_default() }
 }
 
 pub fn receive(given: Given, from: Handle) -> bool {
@@ -62,12 +62,14 @@ pub fn receive(given: Given, from: Handle) -> bool {
     }
     unsafe { FlushInstructionCache(GetCurrentProcess(), given.whole[0] as *const _, (given.whole[1] - given.whole[0]) as usize) };
     for (to, value) in [(&START, given.start), (&WHOLE[0], given.whole[0]), (&WHOLE[1], given.whole[1]), (&STACK_LOW, given.stack[0]), (&STACK_HIGH, given.stack[1])] { to.store(value, Relaxed); }
-    STUBS.set(given.stubs).is_ok() && TRAPS.set(given.traps).is_ok()
+    STUBS.set(given.stubs).is_ok() && TRAPS.set(given.traps).is_ok() && WITHOUT_ROOM.set(given.without_room).is_ok()
 }
 
 pub struct Image { pub base: u64, pub entry: u64, pub headers: u64, pub header_count: u64, pub summary: String }
 
 const PAGE: u64 = 4096;
+/// Windows gives out addresses in steps of this.
+const STEP: u64 = 1 << 16;
 const STUB: usize = 48;
 
 struct Segment { flags: u32, offset: u64, address: u64, in_file: u64, in_memory: u64, align: u64 }
@@ -81,7 +83,7 @@ fn number(file: &[u8], at: u64, size: usize) -> Result<u64, String> {
 
 pub fn load(file: &[u8]) -> Result<Image, String> {
     if file.get(..6) != Some(b"\x7fELF\x02\x01") || number(file, 18, 2)? != 62 { return Err("this isn't an x86-64 Linux program".into()); }
-    if number(file, 16, 2)? != 3 { return Err("only position-independent programs are supported, which is what Rattle makes".into()); }
+    let is_fixed = match number(file, 16, 2)? { 2 => true, 3 => false, _ => return Err("this is a part of a program, and not a whole one".into()) };
     let (entry, headers, count) = (number(file, 24, 8)?, number(file, 32, 8)?, number(file, 56, 2)?);
 
     let (mut segments, mut links_c) = (Vec::new(), false);
@@ -99,6 +101,7 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     }
 
     let size = segments.iter().map(|s| s.address.saturating_add(s.in_memory)).max().ok_or("the program is empty")?;
+    let lowest = segments.iter().map(|s| s.address).min().unwrap_or(0) & !(STEP - 1);
     if size >= 1 << 31 || segments.iter().any(|s| s.in_file > s.in_memory) { return Err("the program is malformed or over 2 GB".into()); }
     let size = size.next_multiple_of(PAGE);
     let align = segments.iter().map(|s| s.align).max().unwrap_or(PAGE).max(PAGE);
@@ -106,13 +109,21 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
 
     let (mut sites, mut unclear) = (Vec::new(), 0);
     let mut found = rewrite::Found::default();
-    let functions = match rewrite::functions(file) {
+    let plain = rewrite::plain_code(file);
+    let functions = match if plain.is_some() { None } else { rewrite::functions(file) } {
         Some(all) => all,
-        None if links_c => return Err("this program links C and has lost its symbol table, so its code can't be told from its data".into()),
+        None if plain.is_some() => Vec::new(),
+        None if links_c || is_fixed => return Err("this program lost the tables that say where its code is".into()),
         None => Vec::new(),
     };
     for s in segments.iter().filter(|s| s.flags & 1 != 0) {
         let code = usize::try_from(s.offset).ok().and_then(|at| file.get(at..at.checked_add(s.in_file as usize)?)).ok_or("the file is cut short")?;
+        if let Some(plain) = &plain {
+            for &(start, end) in plain.iter().filter(|p| p.0 >= s.address && p.1 <= s.address + s.in_file) {
+                rewrite::read_plain(&code[(start - s.address) as usize..(end - s.address) as usize], start, &mut found)?;
+            }
+            continue;
+        }
         // Rattle's own part makes all its calls in the one way that `find_calls` knows.
         if functions.iter().any(|f| (s.address..s.address + s.in_file).contains(&f.start)) {
             found.add(rewrite::read_code(code, s.address, &functions)?);
@@ -124,10 +135,12 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     }
 
     let stubs = ((sites.len() * STUB + found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
-    let total = size + stubs + align;
-    let space = memory::somewhere(USUAL_PLACE, total, MEM_RESERVE | MEM_COMMIT);
+    let total = if is_fixed { size + stubs - lowest } else { size + stubs + align };
+    let space = if is_fixed { memory::reserve_at(lowest, total) && memory::commit(lowest, total) } else { false };
+    if is_fixed && !space { return Err("the addresses that this program needs are taken. Try again, or build it position-independent".into()); }
+    let space = if is_fixed { lowest } else { memory::somewhere(USUAL_PLACE, total, MEM_RESERVE | MEM_COMMIT) };
     if space == 0 { return Err("Windows has no memory left for the program".into()); }
-    let base = space.next_multiple_of(align);
+    let base = if is_fixed { 0 } else { space.next_multiple_of(align) };
     for s in &segments {
         let bytes = file.get(s.offset as usize..(s.offset + s.in_file) as usize).ok_or("the file is cut short")?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + s.address) as *mut u8, bytes.len()) };
@@ -137,15 +150,23 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         let stub = base + size + (index * STUB) as u64;
         unsafe { aim(base + address, length, call, stub) };
     }
-    for (index, patch) in found.patches.iter().enumerate() {
-        let stub = base + size + (sites.len() * STUB + index * rewrite::STUB) as u64;
-        let code = rewrite::assemble(patch, base, stub, &context::slots(), context::entry_address())?;
-        unsafe { put_jump(base + patch.at, patch.length, stub, &code) };
-    }
-    let call = |p: &rewrite::Patch| match &p.what {
-        rewrite::What::Call { before, .. } => (base + p.at + before.iter().map(|i| i.len() as u64).sum::<u64>(), true),
-        rewrite::What::Access(_) => (base + p.at, false),
-    };
+    let mut without_room = vec![];
+    let stub_at = |index: usize| base + size + (sites.len() * STUB + index * rewrite::STUB) as u64;
+    let numbered: Vec<(usize, &rewrite::Patch)> = found.patches.iter().enumerate().collect();
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = numbered.chunks(numbered.len().div_ceil(rewrite::workers()).max(256)).map(|part| scope.spawn(move || {
+            for &(index, patch) in part {
+                let stub = stub_at(index);
+                let code = rewrite::assemble(patch, base, stub, &context::slots(), context::entry_address())?;
+                unsafe { put_jump(base + patch.at, patch.length, stub, &code) };
+            }
+            Ok::<(), String>(())
+        })).collect();
+        threads.into_iter().try_for_each(|t| t.join().unwrap())
+    })?;
+    for (index, patch) in numbered { if !patch.has_room { without_room.push((base + patch.at, stub_at(index))); } }
+    without_room.sort_unstable();
+    let call = |p: &rewrite::Patch| (base + p.at + p.before.iter().map(|i| i.len() as u64).sum::<u64>(), matches!(p.what, rewrite::What::Call));
     let _ = STUBS.set(Stubs { start: base + size, sites: sites.iter().map(|s| base + s.0 + s.1 as u64 - 2).collect(), patches: found.patches.iter().map(call).collect() });
     for &at in &found.traps { unsafe { ((base + at) as *mut [u8; 2]).write_unaligned([0x0f, 0x0b]) }; }
     found.traps.sort_unstable();
@@ -159,16 +180,26 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     START.store(base, Relaxed);
     WHOLE[0].store(space, Relaxed);
     WHOLE[1].store(space + total, Relaxed);
-    let summary = if !functions.is_empty() {
-        format!("{} system calls and {} uses of the thread pointer redirected, {} calls that trap, {unclear} look-alikes left alone", sites.len() + found.calls, found.accesses, found.traps.len())
+    let summary = if !functions.is_empty() || plain.is_some() {
+        format!("{} system calls and {} uses of the thread pointer redirected, {} calls that trap, {unclear} look-alikes left alone", sites.len() + found.calls, found.accesses, found.traps.len() + without_room.len())
     } else {
         format!("{} system calls redirected, {unclear} look-alikes left alone", sites.len())
     };
     let _ = TRAPS.set(found.traps);
+    let _ = WITHOUT_ROOM.set(without_room);
+    let headers = segments.iter().find(|s| (s.offset..s.offset + s.in_file).contains(&headers)).map_or(headers, |s| s.address + headers - s.offset);
     Ok(Image { base, entry: base + entry, headers: base + headers, header_count: count, summary })
 }
 
 static TRAPS: OnceLock<Vec<u64>> = OnceLock::new();
+/// Instructions that had no room for a jump to their stub, and the stub.
+static WITHOUT_ROOM: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+
+/// Where the thread goes on if the instruction at `at` stands for one that had no room for a jump.
+pub fn stub_of(at: u64) -> Option<u64> {
+    let all = WITHOUT_ROOM.get()?;
+    all.binary_search_by_key(&at, |one| one.0).ok().map(|n| all[n].1)
+}
 
 /// Whether the invalid instruction at `at` stands for a system call that had no room for a jump.
 pub fn is_trap(at: u64) -> bool { TRAPS.get().is_some_and(|t| t.binary_search(&offset(at)).is_ok()) }
@@ -207,6 +238,7 @@ unsafe fn aim(site: u64, length: usize, call: u32, stub: u64) {
 unsafe fn put_jump(site: u64, length: usize, stub: u64, code: &[u8]) {
     let mut jump = vec![0xe9];
     jump.extend((stub.wrapping_sub(site + 5) as i32).to_le_bytes());
+    if length < jump.len() { jump = vec![0x0f, 0x0b]; }
     jump.resize(length, 0x90);
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
@@ -231,7 +263,7 @@ pub fn make_stack(image: &Image, args: &[Vec<u8>], env: &[Vec<u8>], size: u64) -
     let mut put = |text: &[u8]| { let at = strings.len() as u64; strings.extend(text.iter().filter(|&&b| b != 0)); strings.push(0); at };
     let args: Vec<u64> = args.iter().map(|a| put(a)).collect();
     let env: Vec<u64> = env.iter().map(|e| put(e)).collect();
-    let name = put(b"rattle-program");
+    let (name, platform) = (args.first().copied().unwrap_or_else(|| put(b"")), put(b"x86_64"));
     let random = strings.len() as u64;
     strings.resize(strings.len() + 16, 0);
     unsafe { BCryptGenRandom(0, strings[random as usize..].as_mut_ptr(), 16, 2) };
@@ -245,7 +277,7 @@ pub fn make_stack(image: &Image, args: &[Vec<u8>], env: &[Vec<u8>], size: u64) -
 
     let mut words = vec![args.len() as u64];
     words.extend(args.iter().map(|a| text + a).chain([0]).chain(env.iter().map(|e| text + e)).chain([0]));
-    for (tag, value) in [(3, image.headers), (4, 56), (5, image.header_count), (6, PAGE), (7, 0), (9, image.entry), (25, text + random), (31, text + name), (0, 0)] {
+    for (tag, value) in [(3, image.headers), (4, 56), (5, image.header_count), (6, PAGE), (7, 0), (8, 0), (9, image.entry), (11, 1000), (12, 1000), (13, 1000), (14, 1000), (15, text + platform), (17, 100), (23, 0), (25, text + random), (31, text + name), (0, 0)] {
         words.extend([tag, value]);
     }
     let rsp = (text - 8 * words.len() as u64) & !15;

@@ -354,6 +354,10 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
             }
             return 0;
         }
+        if code == 0xc000_001d && let Some(stub) = image::stub_of(*rip) {
+            rip.write(stub);
+            return -1;
+        }
         if code == 0xc000_001d && image::is_trap(*rip) {
             registers.add(0x80).cast::<u64>().write(*rip + 2);
             registers.add(0xd0).cast::<u64>().write(context as u64);
