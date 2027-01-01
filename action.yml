@@ -1,0 +1,41 @@
+name: Rattle on Windows
+description: Checks the proofs of Rattle crates on a Windows runner, in about a minute. Nothing has to be built first.
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  run:
+    description: What to do, as you would type it after `rattle-win`. Each line is a command of its own.
+    default: check .
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        COMMANDS: ${{ inputs.run }}
+        PROGRAM: https://github.com/kyzh99610/rattle-on-windows/releases/download/v0.2.0/rattle-win.exe
+        # Of the program that GitHub built for that release. The program knows the hash of the toolchain itself.
+        SHA256: 11886a7871d9b7681721c38ff590a41011d25c2292a31f61cf4a090a710c837b
+      run: |
+        if (-not $IsWindows) { throw "this action needs a Windows runner, such as windows-latest" }
+        $folder = Join-Path $env:RUNNER_TEMP "rattle-win"
+        $program = Join-Path $folder "rattle-win.exe"
+        if (-not (Test-Path $program)) {
+          New-Item -ItemType Directory $folder -Force | Out-Null
+          curl.exe -sSfL --retry 3 -o "$program.part" $env:PROGRAM
+          if ($LASTEXITCODE) { throw "rattle-win can't be downloaded" }
+          if ((Get-FileHash "$program.part").Hash -ne $env:SHA256) { throw "the download isn't the rattle-win that this action was made for" }
+          Move-Item "$program.part" $program
+        }
+        & $program setup | Out-Null
+        if ($LASTEXITCODE) { throw "Rattle can't be set up" }
+        $folder >> $env:GITHUB_PATH
+        foreach ($line in $env:COMMANDS -split "`n") {
+          $words = @(-split $line)
+          if (-not $words) { continue }
+          "> rattle-win $words"
+          & $program @words
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        }

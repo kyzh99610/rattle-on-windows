@@ -1,5 +1,5 @@
 # Builds rattle-win, and then proves, builds and runs a program with it, as the README describes.
-# With a release's name as `tag`, it also puts the program that it built into that release, with an attestation.
+# It tests the action in action.yml as well. With a release's name as `tag`, it also puts the program that it built into that release, with an attestation.
 name: Check
 
 on:
@@ -85,6 +85,38 @@ jobs:
         with:
           name: rattle-win
           path: target/release/rattle-win.exe
+
+  # The action that others use in their repositories. It takes rattle-win from the release that it names, not from here.
+  action:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./
+        with:
+          run: |
+            new hello
+            check hello
+
+      - name: Break the program's promise
+        shell: pwsh
+        run: |
+          $file = "$PWD\hello\src\main.rt"
+          [IO.File]::WriteAllText($file, [IO.File]::ReadAllText($file).Replace("if a < b", "if a > b"))
+
+      - uses: ./
+        id: wrong
+        continue-on-error: true
+        with:
+          run: check hello
+
+      - name: It has to fail now
+        if: steps.wrong.outcome != 'failure'
+        shell: pwsh
+        run: throw "the action accepted a wrong program"
 
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
