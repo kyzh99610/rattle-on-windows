@@ -6,7 +6,7 @@
 //! Linux's symbolic links are kept as WSL and Cygwin do it, because everybody may make those. Windows doesn't follow
 //! them, so this does. It also keeps what Linux lets a file's name and its permissions be and Windows doesn't.
 
-use crate::{setup, win::*};
+use crate::{files, setup, win::*};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -124,6 +124,9 @@ pub fn link_of(place: &str) -> Option<String> {
     }
 }
 
+/// What one of Windows' own links says, in Linux's form.
+fn native_link(place: &str) -> Option<String> { std::fs::read_link(place).ok().map(|target| files::linux_name(&target.to_string_lossy())) }
+
 /// Makes such a link. Returns Windows' error, if there is one.
 pub fn make_link(target: &str, place: &str) -> Result<(), u32> {
     const SET: u32 = 0x9_00a4;
@@ -150,7 +153,7 @@ pub fn make_link(target: &str, place: &str) -> Result<(), u32> {
 pub fn follow(place: String, follows_last: bool) -> Result<String, i64> {
     const GOES_THROUGH_A_LINK: u32 = 1920;
     // Linux goes up from where a link leads to, and Windows from where it is.
-    let goes_up = || place.contains("\\..") && has(&place);
+    let goes_up = || place.contains("\\..") && place.split('\\').any(|part| part == "..");
     match attributes(&place) {
         Err(GOES_THROUGH_A_LINK) => walk(&place, follows_last),
         Ok(found) if follows_last && found & IS_SPECIAL != 0 && link_of(&place).is_some() => walk(&place, true),
@@ -188,7 +191,7 @@ fn walk(place: &str, follows_last: bool) -> Result<String, i64> {
         }
         let next = format!("{at}\\{part}");
         let found = attributes(&next);
-        if (!left.is_empty() || follows_last) && found.is_ok_and(|a| a & IS_SPECIAL != 0) && let Some(target) = link_of(&next) {
+        if (!left.is_empty() || follows_last) && found.is_ok_and(|a| a & IS_SPECIAL != 0) && let Some(target) = link_of(&next).or_else(|| native_link(&next)) {
             links += 1;
             if links > MOST_LINKS { return Err(ELOOP); }
             if target.starts_with('/') {

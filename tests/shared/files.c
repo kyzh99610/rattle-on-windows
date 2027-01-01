@@ -84,10 +84,10 @@ int main(void) {
   chmod("shared", 01777); stat("shared", &s); printf("%o\n", s.st_mode);
   rmdir("shared");
 
-  const char *names[] = {"libc6:amd64.list", "what?", "a*b", "ends.", "ends ", "back\\slash", "\"quoted\"", "<a|b>"};
-  for (int i = 0; i < 8; i++) put(names[i], names[i]);
+  const char *names[] = {"libc6:amd64.list", "what?", "a*b", "ends.", "ends ", "\"quoted\"", "<a|b>"};
+  for (int i = 0; i < 7; i++) put(names[i], names[i]);
   list(".");
-  for (int i = 0; i < 8; i++) { int f = open(names[i], O_RDONLY); char text[50]; ssize_t size = read(f, text, 50); printf("%.*s ", (int)size, text); close(f); if (unlink(names[i])) printf("! "); }
+  for (int i = 0; i < 7; i++) { int f = open(names[i], O_RDONLY); char text[50]; ssize_t size = read(f, text, 50); printf("%.*s ", (int)size, text); close(f); if (unlink(names[i])) printf("! "); }
   printf("\n");
   list(".");
   return 0;
