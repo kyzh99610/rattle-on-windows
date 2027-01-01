@@ -486,8 +486,9 @@ mod tests {
     #[test]
     fn a_side_is_closed_once_the_last_process_lets_go() {
         let one = Shared::new(Both { text: vec![], closed: [false; 2] }, [1, 1]);
-        // Nobody can have this number, as Windows' own are multiples of 4.
-        let other = Process { id: 5, started: 1 };
+        // It waits for a key that never comes.
+        let mut child = std::process::Command::new("cmd.exe").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let other = Process::of(std::os::windows::io::AsRawHandle::as_raw_handle(&child) as Handle, child.id());
         assert!(one.give(other, [1, 0]));
         // This one reads what the first one wrote, as another process would.
         let place = Place::open(one.id, Both::MOST).unwrap();
@@ -500,8 +501,11 @@ mod tests {
         one.leave(1);
         assert_eq!(one.lock().closed, [false, true]);
         one.leave(0);
-        // That process never was there, so its side closes too.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(one.lock().closed, [false, true]);
+        assert!(one.holders(0) == [other]);
+        child.kill().unwrap();
         for _ in 0..200 { if one.lock().closed == [true; 2] { return; } std::thread::sleep(std::time::Duration::from_millis(5)); }
-        panic!("nobody noticed that the other process is gone");
+        panic!("nobody noticed that the other process ended");
     }
 }

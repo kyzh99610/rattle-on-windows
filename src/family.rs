@@ -76,6 +76,8 @@ struct Child {
     group: u32,
     killed: Option<u32>,
     status: Option<u32>,
+    /// Whether the signal about its end was sent.
+    is_told: bool,
     /// The signal that halted it, as far as this one knows, and what `wait` still has to say of that.
     halted: u32,
     news: Option<u32>,
@@ -104,7 +106,7 @@ fn update(children: &mut Vec<Child>, gone: &[Process]) -> Vec<(u32, u32)> {
 fn add_child(number: u32, from: Receiver, seat: Option<Arc<Shared<Seat>>>, group: u32) {
     shared::watch(from.process);
     shared::listen();
-    children().lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None, halted: 0, news: None });
+    children().lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None, is_told: false, halted: 0, news: None });
     // It may have ended before it was in the list.
     look(&[]);
 }
@@ -246,10 +248,7 @@ pub fn look(gone: &[Process]) {
         if !ended.is_empty() && signals::forgets_children() { children.retain(|c| c.status.is_none()); }
         ended
     };
-    for (number, status) in ended {
-        CHANGED.next();
-        signals::post(about_end(number, status), None);
-    }
+    for (number, status) in ended { tell(&CHILDREN, number, status); }
     let Some(seat) = SEAT.get() else { return };
     let mail = {
         let mut own = seat.lock();
@@ -262,6 +261,13 @@ pub fn look(gone: &[Process]) {
         if own.process == Process::own() && !own.mail.is_empty() { std::mem::take(&mut own.mail) } else { vec![] }
     };
     for info in mail { signals::post(info, None); }
+}
+
+/// Sends the signal about the end of a child. Only then may `wait` tell of it, as on Linux the signal never comes later.
+fn tell(children: &Mutex<Vec<Child>>, number: u32, status: u32) {
+    signals::post(about_end(number, status), None);
+    if let Some(child) = children.lock().unwrap().iter_mut().find(|c| c.number == number) { child.is_told = true; }
+    CHANGED.next();
 }
 
 /// What comes with `SIGCHLD`.
@@ -291,11 +297,14 @@ fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool, also: u6
     let has_news = |c: &Child| c.status.is_none() && c.news.is_some_and(|news| also & if news == WENT_ON { 8 } else { 2 } != 0);
     loop {
         let seen = CHANGED.now();
+        // One that has just ended, whose signal is on its way. That takes no time, so even who doesn't wait gets it.
+        let is_coming;
         {
             let mut children = children().lock().unwrap();
             if acting().is_some() { update(&mut children, &[]); }
+            is_coming = acting().is_none() && children.iter().any(|c| wants(c) && has_ended(c) && !c.is_told);
             if acting().is_some() { update_halted(&mut children); }
-            if let Some(at) = children.iter().position(|c| wants(c) && (has_ended(c) || has_news(c))) {
+            if let Some(at) = children.iter().position(|c| wants(c) && (has_ended(c) && (c.is_told || acting().is_some()) || has_news(c))) {
                 let child = &mut children[at];
                 if child.status.is_none() {
                     let news = if keeps { child.news } else { child.news.take() };
@@ -310,8 +319,8 @@ fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool, also: u6
             }
             if !children.iter().any(&wants) { return Err(ECHILD); }
         }
-        if !waits { return Ok(None); }
-        if signals::interrupts() { return Err(signals::RESTARTS); }
+        if !waits && !is_coming { return Ok(None); }
+        if signals::interrupts() && !is_coming { return Err(signals::RESTARTS); }
         // Nobody else looks after the children of a child.
         CHANGED.wait(seen, acting().map(|_| Instant::now() + Duration::from_millis(5)));
     }
@@ -535,10 +544,9 @@ pub fn child_ends(c: &mut Context, code: u32) -> i64 {
     let (number, status) = (NUMBERS.fetch_add(4, SeqCst), (code & 0xff) << 8);
     let result = become_parent(c, number);
     if !signals::forgets_children() {
-        children().lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status), halted: 0, news: None });
+        children().lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status), is_told: false, halted: 0, news: None });
     }
-    CHANGED.next();
-    signals::post(about_end(number, status), None);
+    tell(children(), number, status);
     result
 }
 

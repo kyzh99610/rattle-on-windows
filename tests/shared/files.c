@@ -76,7 +76,7 @@ int main(void) {
 
   put("tool", "#!/bin/sh\n");
   const int modes[] = {0755, 0644, 0400, 04755, 01777, 0, 0600};
-  for (int i = 0; i < 7; i++) { chmod("tool", modes[i]); stat("tool", &s); printf("%o ", s.st_mode); }
+  for (int i = 0; i < 7; i++) { chmod("tool", modes[i]); stat("tool", &s); printf("%o%s ", s.st_mode, access("tool", X_OK) ? "" : " runs"); }
   close(open("secret", O_CREAT | O_WRONLY, 0600)); stat("secret", &s); printf("%o ", s.st_mode);
   umask(077);
   close(open("umask", O_CREAT | O_WRONLY, 0666)); stat("umask", &s); printf("%o ", s.st_mode);

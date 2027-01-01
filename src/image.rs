@@ -507,7 +507,8 @@ mod tests {
         let size = (code.len() as u64).next_multiple_of(PAGE);
         let stubs = ((read().patches.len() * rewrite::STUB) as u64).next_multiple_of(PAGE);
         let key = Key::new(&[0; 64], &[&code], &[random as u64]);
-        let fresh = || { let at = memory::map(size + stubs, 7) as u64; unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) }; at };
+        // Right from Windows, as other tests count what the program has.
+        let fresh = || { let at = unsafe { VirtualAlloc(std::ptr::null_mut(), (size + stubs) as usize, 0x3000, 0x40) } as u64; unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) }; at };
         let all = |at: u64| unsafe { std::slice::from_raw_parts(at as *const u8, (size + stubs) as usize) }.to_vec();
         let (one, other, last) = (fresh(), fresh(), fresh());
         place(one, (one, one + size), &[], read(), one + size, (0, 0), "", key).unwrap();

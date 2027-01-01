@@ -903,6 +903,9 @@ fn program_of_windows(name: &[u16]) -> Option<PathBuf> {
     found
 }
 
+/// Whether Windows can run a file with this name. Shells only start what has the permission for it.
+fn is_for_windows(name: &[u16]) -> bool { as_path(name).extension().is_some_and(|ending| ["exe", "cmd", "bat", "com"].iter().any(|e| ending.eq_ignore_ascii_case(e))) }
+
 /// What WSL puts on a file that stands for a pipe with a name, or for a socket. Windows refuses to open such a file in
 /// the usual way.
 const NAMED_PIPE: u32 = 0x8000_0024;
@@ -1097,7 +1100,7 @@ pub unsafe fn fstat(number: u64, to: u64) -> i64 {
     let open = any!(number);
     let mode = match &open.what {
         What::File(handle) => unsafe {
-            let result = describe(*handle, to, None);
+            let result = describe(*handle, to, None, 0o644);
             if open.options.load(SeqCst) & HAS_NO_NAME != 0 && result == 0 { put(to + 16, 0u64); }
             return result;
         },
@@ -1142,18 +1145,18 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
             if let Some(program) = program_of_windows(&name) {
                 let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
                 let handle = CreateFileW(program.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0);
-                let result = describe(handle, to, None);
+                let result = describe(handle, to, None, 0o755);
                 CloseHandle(handle);
                 return result;
             }
             let Some(Special { mode, .. }) = special(&name) else { return name_error(&name) };
             let handle = CreateFileW(name.as_ptr(), MAY_SEE_ALL, 7, std::ptr::null(), 3, ITSELF, 0);
-            let result = describe(handle, to, None);
+            let result = describe(handle, to, None, mode);
             CloseHandle(handle);
             put(to + 24, mode);
             return result;
         }
-        let result = describe(handle, to, link);
+        let result = describe(handle, to, link, if is_for_windows(&name) { 0o755 } else { 0o644 });
         CloseHandle(handle);
         result
     }
@@ -1164,7 +1167,8 @@ pub unsafe fn stat_at(folder: u64, name: u64, to: u64, flags: u64) -> i64 {
     unsafe { if flags & 0x1000 != 0 && (name == 0 || get::<u8>(name) == 0) { fstat(folder, to) } else { stat(folder, name, to, flags & 0x100 == 0) } }
 }
 
-unsafe fn describe(handle: Handle, to: u64, link: Option<String>) -> i64 {
+/// `usual` are the permissions of a file that nobody gave any.
+unsafe fn describe(handle: Handle, to: u64, link: Option<String>, usual: u32) -> i64 {
     unsafe {
         put(to, [0u8; 144]);
         put(to + 28, system::owner());
@@ -1186,7 +1190,7 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<String>) -> i64 {
         let kind = if info.attributes & 0x10 != 0 { 0o040000 } else { 0o100000 };
         let (mode, owner) = tree::about(handle);
         if tree::root().is_some() { put(to + 28, [0, 1].map(|n| owner[n].unwrap_or(system::owner()[n]))); }
-        put(to + 24, if link.is_some() { 0o120777 } else { kind | mode.unwrap_or(if info.attributes & 0x10 != 0 { 0o755u32 } else { 0o644 }) & writable });
+        put(to + 24, if link.is_some() { 0o120777 } else { kind | mode.unwrap_or(if info.attributes & 0x10 != 0 { 0o755 } else { usual }) & writable });
         put(to + 48, size);
         put(to + 64, size.div_ceil(512));
         for (at, [low, high]) in [(72, info.accessed), (88, info.written), (104, info.written)] {
@@ -1568,9 +1572,12 @@ pub unsafe fn symbolic_link(target: u64, folder: u64, name: u64) -> i64 {
     }
 }
 
-/// Whether a file exists, and for a program that wants to write, whether it isn't read-only.
+/// Whether a file exists, and for a program that wants to write, whether it isn't read-only. Everybody is root here, who
+/// can only run what somebody may run. Files that come from Windows don't say, and then the answer is yes.
 pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
     const WRITES: u64 = 2;
+    const RUNS: u64 = 1;
+    const MAY_SEE_ALL: u32 = 0x88;
     if mode & !7 != 0 { return EINVAL; }
     unsafe {
         let whole = in_own_folder(folder, name);
@@ -1581,7 +1588,15 @@ pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
         let name = path!(folder, name);
         let attributes = GetFileAttributesW(name.as_ptr());
         if attributes == u32::MAX { return if mode & WRITES == 0 && program_of_windows(&name).is_some() { 0 } else { name_error(&name) }; }
-        if mode & WRITES != 0 && attributes & 0x11 == 1 { -13 } else { 0 }
+        if mode & WRITES != 0 && attributes & 0x11 == 1 { return -13; }
+        if mode & RUNS != 0 && attributes & 0x10 == 0 {
+            let handle = CreateFileW(name.as_ptr(), MAY_SEE_ALL, 7, std::ptr::null(), 3, 0, 0);
+            let given = if handle == INVALID { None } else { tree::about(handle).0 };
+            CloseHandle(handle);
+            let may_run = given.map_or_else(|| is_for_windows(&name) || !tree::has(&as_path(&name).to_string_lossy()), |mode| mode & 0o111 != 0);
+            if !may_run { return -13; }
+        }
+        0
     }
 }
 
