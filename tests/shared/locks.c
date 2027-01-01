@@ -33,6 +33,8 @@ int main(int count, char **args) {
   pid_t child = fork();
   if (!child) { say("the child locks", flock(mine, LOCK_EX)); _exit(0); }
   wait_for(child);
+  // Long enough for the last traces of it to be gone.
+  usleep(300000);
   other("after it ended", LOCK_EX);
   other("to share", LOCK_SH);
   say("the parent has it already", flock(mine, LOCK_EX | LOCK_NB));

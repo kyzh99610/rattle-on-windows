@@ -164,7 +164,8 @@ static void about(void) {
   printf("same name %d, %d %d\n", !strcmp(name, ttyname(runs)), isatty(shows), isatty(runs));
   fstat(runs, &a);
   SAY("stat", stat(name, &b));
-  printf("same %d, %o, %d %d\n", a.st_ino == b.st_ino && a.st_rdev == b.st_rdev, b.st_mode, major(b.st_rdev), (int)minor(b.st_rdev) == number);
+  // Whether others may write to a terminal is up to how the system set up /dev/pts.
+  printf("same %d, %o, %d %d\n", a.st_ino == b.st_ino && a.st_rdev == b.st_rdev, b.st_mode & ~020, major(b.st_rdev), (int)minor(b.st_rdev) == number);
   snprintf(path, sizeof path, "/proc/self/fd/%d", runs);
   long size = readlink(path, link, sizeof link - 1);
   link[size] = 0;

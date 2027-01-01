@@ -68,7 +68,11 @@ fn name_of(owner: u64) -> Vec<u16> { crate::shared::name(&format!("open-{owner:x
 
 /// Shows other processes that this one has the opened file, until the handle is closed. Windows closes those of a
 /// process that ends, however that happens, so nobody has to count.
-pub fn hold(owner: u64) -> Handle { unsafe { CreateEventW(std::ptr::null(), 1, 0, name_of(owner).as_ptr()) } }
+pub fn hold(owner: u64) -> Handle {
+    // The table ends with the last process that has it. That may not be one that locks the file and ends before this one.
+    LazyLock::force(&SHARED);
+    unsafe { CreateEventW(std::ptr::null(), 1, 0, name_of(owner).as_ptr()) }
+}
 
 fn is_held(owner: u64) -> bool {
     const MAY_WAIT: u32 = 0x10_0000;
