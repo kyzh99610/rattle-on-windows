@@ -28,9 +28,11 @@ pub struct Content {
     has_reader: bool,
     has_writer: bool,
     news: [u32; 2],
+    /// How often each side of a pipe with a name was opened.
+    opened: [u32; 2],
 }
 
-pass!(Content { pages, limit, keeps_packets, has_reader, has_writer, news });
+pass!(Content { pages, limit, keeps_packets, has_reader, has_writer, news, opened });
 pub type Pipe = Shared<Content>;
 
 impl State for Content {
@@ -38,6 +40,8 @@ impl State for Content {
     fn closed(&mut self, side: usize) {
         if side == WRITER { self.has_writer = false } else { self.has_reader = false }
         self.news[1 - side] += 1;
+        // Nobody can read the rest any more.
+        if !self.has_reader && !self.has_writer { self.pages.clear(); }
     }
 }
 
@@ -47,9 +51,38 @@ const WRITER: usize = 1;
 pub struct End { pub pipe: Arc<Pipe>, pub writes: bool }
 
 pub fn pipe(keeps_packets: bool) -> (End, End) {
-    let content = Content { pages: VecDeque::new(), limit: 16, keeps_packets, has_reader: true, has_writer: true, news: [0; 2] };
+    let content = Content { pages: VecDeque::new(), limit: 16, keeps_packets, has_reader: true, has_writer: true, news: [0; 2], opened: [0; 2] };
     let pipe = Shared::new(content, [1, 1]);
     (End { pipe: pipe.clone(), writes: false }, End { pipe, writes: true })
+}
+
+/// A pipe with a name, which is in a folder like a file. `id` tells it from others in all processes. Whoever opens one
+/// side waits until somebody opens the other, unless it `waits` for nothing.
+pub fn open_named(id: u64, reads: bool, writes: bool, waits: bool) -> Result<(Option<End>, Option<End>), i64> {
+    const NOBODY_READS: i64 = -6;
+    let fresh = Content { pages: VecDeque::new(), limit: 16, keeps_packets: false, has_reader: false, has_writer: false, news: [0; 2], opened: [0; 2] };
+    let sides = [reads as u32, writes as u32];
+    let mut before = [0; 2];
+    let pipe = Shared::join(id, fresh, sides, |content| {
+        before = content.opened;
+        (content.has_reader, content.has_writer) = (content.has_reader || reads, content.has_writer || writes);
+        for side in 0..2 { content.opened[side] += sides[side]; }
+    }).ok_or(-12)?;
+    pipe.turn.next();
+    let ends = (reads.then(|| End { pipe: pipe.clone(), writes: false }), writes.then(|| End { pipe: pipe.clone(), writes: true }));
+    if reads && writes { return Ok(ends); }
+    loop {
+        let seen = pipe.turn.now();
+        {
+            let content = pipe.lock();
+            let other = if reads { content.has_writer } else { content.has_reader };
+            // It counts, too, if somebody came and has gone again.
+            if other || content.opened[reads as usize] != before[reads as usize] { return Ok(ends); }
+        }
+        if !waits { return if writes { Err(NOBODY_READS) } else { Ok(ends) }; }
+        if signals::interrupts() { return Err(RESTARTS); }
+        pipe.turn.wait(seen, None);
+    }
 }
 
 impl Content {
@@ -197,6 +230,20 @@ impl Object for End {
         (self.pipe.id, self.writes).put(&mut rest);
         Some((events::PIPE, rest))
     }
+}
+
+/// A pipe with a name that was opened for both at once.
+pub struct BothEnds(pub End, pub End);
+
+impl Object for BothEnds {
+    fn read(&self, to: &mut [u8]) -> Option<i64> { self.0.read(to) }
+    fn write(&self, from: &[u8]) -> Option<i64> { self.1.write(from) }
+    fn ready(&self) -> u32 { self.0.ready() | self.1.ready() }
+    fn turn(&self) -> &Turn { self.0.turn() }
+    fn news(&self) -> [u32; 2] { self.0.news() }
+    fn mode(&self) -> u32 { 0o010600 }
+
+    fn give(&self, to: &Receiver) -> Option<(u8, Vec<u8>)> { self.0.pipe.give(to.process, [1, 1]).then(|| (events::BOTH_ENDS, self.0.pipe.id.to_le_bytes().to_vec())) }
 }
 
 /// Copies from one pipe to another, and takes it out of the first if this `moves` it. Whole pages go over as they are.

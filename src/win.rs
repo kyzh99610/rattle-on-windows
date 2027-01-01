@@ -93,6 +93,7 @@ unsafe extern "system" {
     pub fn GetFileType(h: Handle) -> u32;
     pub fn GetFileInformationByHandle(h: Handle, info: *mut FileInfo) -> i32;
     pub fn DeleteFileW(name: *const u16) -> i32;
+    pub fn GetFileInformationByHandleEx(h: Handle, what: i32, to: *mut c_void, size: u32) -> i32;
     pub fn RemoveDirectoryW(name: *const u16) -> i32;
     pub fn CreateDirectoryW(name: *const u16, sec: *const c_void) -> i32;
     pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;

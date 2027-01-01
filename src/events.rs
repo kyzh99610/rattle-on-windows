@@ -5,7 +5,7 @@
 
 use crate::calls::{get, put};
 use crate::files::{self, Description, Giving, Open, Receiver, What};
-use crate::pipes::{self, End, Kind, Paired};
+use crate::pipes::{BothEnds, self, End, Kind, Paired};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
 use crate::win::*;
@@ -93,6 +93,7 @@ const COUNTER: u8 = 5;
 const TIMER: u8 = 6;
 pub const SIGNALS: u8 = 7;
 pub const DEVICE: u8 = 8;
+pub const BOTH_ENDS: u8 = 9;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -103,6 +104,7 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         TIMER => Box::new(Timer::receive(from)),
         SIGNALS => Box::new(Signals::new(u64::take(from))),
         DEVICE => crate::system::device(&String::take(from))?,
+        BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End { pipe: Shared::open(id)?, writes: false }, End { pipe: Shared::open(id)?, writes: true })) }
         _ => return None,
     })
 }

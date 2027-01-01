@@ -677,6 +677,16 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
         let how = match (creates, fresh, empties) { _ if is_device(at) || wants_folder => 3, (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
         let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, ALLOW_FOLDERS, 0);
         if handle == INVALID {
+            if let Some(id) = named_pipe(&name) {
+                if creates && fresh { return EEXIST; }
+                if wants_folder { return ENOTDIR; }
+                let (reads, writes) = (flags & 3 != 1, flags & 3 != 0);
+                return match pipes::open_named(id, reads, writes, status & NONBLOCKING == 0) {
+                    Ok((Some(reader), Some(writer))) => add(What::Object(Box::new(pipes::BothEnds(reader, writer))), status, closes),
+                    Ok((one, other)) => one.or(other).map_or(EINVAL, |end| add(What::Object(Box::new(end)), status, closes)),
+                    Err(error) => error,
+                };
+            }
             let error = name_error(&name);
             let is_written = creates || flags & 3 != 0 || empties;
             return if !(creates && fresh) && is_written && exists(&name) == Some(true) { EISDIR } else { error };
@@ -689,6 +699,45 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
             }
         }
         add(What::File(handle), status, closes)
+    }
+}
+
+/// What WSL puts on a file that stands for a pipe with a name. Windows refuses to open such a file in the usual way.
+const NAMED_PIPE: u32 = 0x8000_0024;
+const ITSELF: u32 = 0x0220_0000;
+
+/// A number for the pipe with this name that is the same in all processes, if it is one.
+fn named_pipe(name: &[u16]) -> Option<u64> {
+    const CANT_ACCESS: u32 = 1920;
+    if unsafe { GetLastError() } != CANT_ACCESS { return None; }
+    unsafe {
+        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, ITSELF, 0);
+        let (mut tag, mut info) = ([0u32; 2], FileInfo::default());
+        const ATTRIBUTES_AND_TAG: i32 = 9;
+        let is_one = GetFileInformationByHandleEx(handle, ATTRIBUTES_AND_TAG, tag.as_mut_ptr().cast(), 8) != 0 && tag[1] == NAMED_PIPE && GetFileInformationByHandle(handle, &mut info) != 0;
+        CloseHandle(handle);
+        SetLastError(CANT_ACCESS);
+        // The numbers of processes, which other names start with, are smaller.
+        is_one.then(|| 1 << 63 | ((info.volume as u64) << 48 ^ (info.index_high as u64) << 32 ^ info.index_low as u64) & !(1 << 63))
+    }
+}
+
+/// `mknod`, for files and for pipes with a name. Devices need special rights.
+pub unsafe fn make_node(folder: u64, name: u64, mode: u64) -> i64 {
+    const SET_REPARSE_POINT: u32 = 0x9_00a4;
+    match mode >> 12 & 15 {
+        0 | 8 => { let number = unsafe { open(folder, name, 0o301) }; if number < 0 { number } else { close(number as u64); 0 } }
+        1 => unsafe {
+            let (at, name) = (name, plain_path!(folder, name));
+            if ending(at).1 { return if exists(&name).is_some() { EEXIST } else { ENOENT }; }
+            let handle = CreateFileW(name.as_ptr(), 0x4001_0000, 7, std::ptr::null(), 1, ITSELF, 0);
+            if handle == INVALID { return name_error(&name); }
+            let result = result(DeviceIoControl(handle, SET_REPARSE_POINT, [NAMED_PIPE, 0].as_ptr().cast(), 8, std::ptr::null_mut(), 0, &mut 0, std::ptr::null_mut()));
+            CloseHandle(handle);
+            if result < 0 { DeleteFileW(name.as_ptr()); }
+            result
+        },
+        _ => -1,
     }
 }
 
@@ -831,7 +880,11 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
         let name = path!(folder, name);
         let link = if follows { None } else { std::fs::read_link(as_path(&name)).ok() };
         let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, if link.is_some() { 0x0220_0000 } else { 0x0200_0000 }, 0);
-        if handle == INVALID { return name_error(&name); }
+        if handle == INVALID {
+            let Some(id) = named_pipe(&name) else { return name_error(&name) };
+            describe_as(0o010644, id, 0, to);
+            return 0;
+        }
         let result = describe(handle, to, link);
         CloseHandle(handle);
         result

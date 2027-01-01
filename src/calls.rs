@@ -171,6 +171,8 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             130 => signals::with_mask(c, a, b, signals::pause),
             131 => signals::set_stack(c, a, b),
             132 | 235 | 261 => old_times(call, a, b, d),
+            133 => files::make_node(HERE, a, b),
+            259 => files::make_node(a, b, d),
             137 => files::disk_of_path(a, b),
             138 => files::disk_of_open(a, b),
             140 => 20,

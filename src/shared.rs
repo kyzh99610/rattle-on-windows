@@ -361,6 +361,26 @@ impl<S: State> Shared<S> {
         true
     }
 
+    /// Takes sides of what has this number, which starts out as `fresh` if nobody has it yet.
+    pub fn join(id: u64, fresh: S, sides: [u32; 2], changes: impl FnOnce(&mut S)) -> Option<Arc<Shared<S>>> {
+        // Only one thread at a time may find out that nobody has it.
+        static JOINS: Mutex<()> = Mutex::new(());
+        let _alone = JOINS.lock().unwrap();
+        let first = Place::open(id, S::MOST)?;
+        unsafe { WaitForSingleObject(first.turn, u32::MAX) };
+        let shared = if first.version() == 0 {
+            let new = Shared::with_id(id, fresh, [0; 2]);
+            new.publish();
+            Some(new)
+        } else { Shared::open(id) };
+        if let Some(shared) = &shared {
+            shared.give(Process::own(), sides);
+            changes(&mut shared.lock());
+        }
+        unsafe { ReleaseMutex(first.turn) };
+        shared
+    }
+
     /// What another process gave to this one, or what has this number.
     pub fn open(id: u64) -> Option<Arc<Shared<S>>> {
         let known = ALL.lock().unwrap().get(&id).and_then(Weak::upgrade);
