@@ -630,6 +630,8 @@ pub fn forward(info: Info) -> Option<()> {
     Some(())
 }
 
+pub fn is_replaced() -> bool { IN_PLACE.get().is_some() }
+
 /// Waits for the program that runs in this one's place, and ends like it.
 fn stand_in(process: Handle, pumps: Vec<std::thread::JoinHandle<()>>, is_ours: bool) -> ! {
     let _ = IN_PLACE.set((process, is_ours));

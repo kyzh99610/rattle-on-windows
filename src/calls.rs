@@ -73,6 +73,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             7 => events::poll(a, b, events::after(d as i32 as i64)),
             8 => files::seek(a, b as i64, d as u32),
             9 if e & 0x10_0020 == 0x10_0020 && a != 0 => memory::map_at(a, b, d),
+            9 if e & 0x31 == 0x21 => memory::map_shared(b, d),
             9 if e & 0x20 != 0 && e & 0x10 == 0 => memory::map(b, d),
             9 if e & 0x20 != 0 => memory::map_over(a, b, d),
             9 => memory::map_file(b, d, e, f, g),
@@ -181,7 +182,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             201 => { let mut now = [0u64; 2]; clock(0, now.as_mut_ptr() as u64); if a != 0 { put(a, now[0]); } now[0] as i64 }
             222..=226 => alarms::control(call, [a, b, d, e]),
             234 => signals::raise(d, Sender::Thread, Some(b as u32)),
-            202 => futex(a, b & 127, d as u32, e, b & 256 != 0),
+            202 => futex(a, b & 127, d as u32, e, b & 256 != 0, b & 128 == 0 && memory::is_shared(a)),
             204 => affinity(b, d),
             213 => if a as i32 > 0 { events::make_epoll(0) } else { -22 },
             217 => files::read_folder(a, b, d),
@@ -348,7 +349,7 @@ unsafe fn milliseconds(at: u64) -> Option<u32> {
     Some(seconds.saturating_mul(1000).saturating_add(nanoseconds.div_ceil(1_000_000)).min(u32::MAX as u64 - 1) as u32)
 }
 
-unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: bool) -> i64 {
+unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: bool, is_shared: bool) -> i64 {
     const WAIT: u64 = 0;
     const WAKE: u64 = 1;
     const REQUEUE: u64 = 3;
@@ -360,6 +361,7 @@ unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: b
                 let word = word as *const u32;
                 if std::ptr::read_volatile(word) != value { return -11; }
                 let limit = if operation == WAIT { milliseconds(timeout) } else { until(timeout, realtime) };
+                if is_shared { return wait_for_others(word, value, limit); }
                 let Some(limit) = limit else {
                     if signals::interrupts() { return RESTARTS; }
                     if let Some(_waits) = signals::waiting_at(word) { WaitOnAddress(word, &value, 4, u32::MAX); }
@@ -383,6 +385,22 @@ unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: b
             _ => -38,
         }
     }
+}
+
+/// Windows can't tell another process about an address, so a thread looks again and again if several have it.
+unsafe fn wait_for_others(word: *const u32, value: u32, limit: Option<u32>) -> i64 {
+    let start = Instant::now();
+    let end = limit.map(|ms| start + Duration::from_millis(ms as u64));
+    for turn in 0u32.. {
+        let now = Instant::now();
+        if unsafe { std::ptr::read_volatile(word) } != value { return 0; }
+        if end.is_some_and(|e| e <= now) { return -110; }
+        // Somebody may have changed it and changed it back. Everyone who waits has to look again what for anyway.
+        if end.is_none() && now - start > Duration::from_millis(50) { return 0; }
+        if turn < 100 { unsafe { SwitchToThread() }; if signals::interrupts() { return if end.is_some() { EINTR } else { RESTARTS }; } }
+        else if !events::sleep_until(now + Duration::from_millis(1)) { return if end.is_some() { EINTR } else { RESTARTS }; }
+    }
+    0
 }
 
 /// How long it is until a moment, on the clock that runs since the start or on that of the day.

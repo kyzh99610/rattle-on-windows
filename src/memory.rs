@@ -20,7 +20,7 @@ use crate::shared::pass;
 use crate::win::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 const PAGE: u64 = 4096;
@@ -153,14 +153,17 @@ pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
             info.state != MEM_COMMIT || info.rights == file.kind() || unsafe { VirtualProtect(at as *mut _, size as usize, info.rights, &mut 0) } != 0
         });
         if !is_same { return false; }
+        if !is_private { ANY_SHARED.store(true, Ordering::Relaxed); }
         files.push(file);
     }
     *RECEIVED.lock().unwrap() = Some(Arena { start, next, taken, used, placed, views: BTreeSet::new(), may_view: false, files });
     true
 }
 
+static ANY_SHARED: AtomicBool = AtomicBool::new(false);
+
 /// Whether other processes can see what a program writes there.
-pub fn is_shared(at: u64) -> bool { ARENA.lock().unwrap().file_at(at).is_some_and(|f| !f.is_private) }
+pub fn is_shared(at: u64) -> bool { ANY_SHARED.load(Ordering::Relaxed) && ARENA.lock().unwrap().file_at(at).is_some_and(|f| !f.is_private) }
 
 fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0 && s <= SPACE) }
 
@@ -435,6 +438,7 @@ pub fn map_shared(size: u64, protection: u64) -> i64 {
 fn add_view(mut file: FileView, protection: u64) -> i64 {
     let Some(base) = show(0, &file) else { return ENOMEM };
     let (at, size) = (base + file.at, file.size);
+    if !file.is_private { ANY_SHARED.store(true, Ordering::Relaxed); }
     (file.base, file.at, file.left) = (base, at, vec![(at, at + size)]);
     ARENA.lock().unwrap().files.push(file);
     if protection & 3 != 3 || protection & 4 != 0 { protect(at, size, protection); }

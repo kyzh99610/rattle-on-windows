@@ -623,6 +623,9 @@ unsafe extern "system" fn on_console(what: u32) -> i32 {
     // Whether something else happens than that the process ends.
     let hears = |signal: u32| (HANDLED.load(SeqCst) | IGNORED.load(SeqCst)) & bit(signal) != 0 || THREADS.lock().unwrap().iter().all(|t| t.mask() & bit(signal) != 0);
     match what {
+        // The program in its place hears of it by itself.
+        0 | 1 if family::is_replaced() => {}
+        _ if family::is_replaced() => unsafe { Sleep(u32::MAX) },
         0 | 1 => { post(Info::new(INTERRUPT, Sender::Kernel), None); }
         _ => {
             // Closing the window, logging off or shutting down. Windows ends the process once this returns, or after
