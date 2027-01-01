@@ -16,6 +16,8 @@ pub const MEM_PRESERVE_PLACEHOLDER: u32 = 2;
 pub const PAGE_NOACCESS: u32 = 1;
 pub const PAGE_READONLY: u32 = 2;
 pub const PAGE_READWRITE: u32 = 4;
+/// A process that writes there gets a copy of its own.
+pub const PAGE_WRITECOPY: u32 = 8;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
@@ -43,8 +45,12 @@ pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub no
 pub struct WsaBuf { pub len: u32, pub buf: *mut u8 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WsaPollFd { pub socket: usize, pub events: i16, pub revents: i16 }
+pub struct UnicodeString { pub length: u16, pub room: u16, pub text: *const u16 }
+
+#[repr(C)]
+pub struct ObjectAttributes { pub length: u32, pub root: Handle, pub name: *const UnicodeString, pub attributes: u32, pub security: [usize; 2] }
+
+pub type OnWait = unsafe extern "system" fn(*mut c_void, u8);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -57,9 +63,13 @@ unsafe extern "system" {
     pub fn FlushInstructionCache(process: Handle, at: *const c_void, size: usize) -> i32;
     pub fn GetCurrentProcess() -> Handle;
     pub fn GetLastError() -> u32;
+    pub fn SetLastError(code: u32);
     pub fn GetStdHandle(which: u32) -> Handle;
     pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
     pub fn SetConsoleOutputCP(page: u32) -> i32;
+    pub fn ReadConsoleW(h: Handle, to: *mut u16, count: u32, done: *mut u32, control: *const c_void) -> i32;
+    pub fn GetConsoleScreenBufferInfo(h: Handle, to: *mut u16) -> i32;
+    pub fn SetConsoleCtrlHandler(run: Option<unsafe extern "system" fn(u32) -> i32>, adds: i32) -> i32;
     pub fn SetConsoleCP(page: u32) -> i32;
     pub fn ReadFile(h: Handle, buf: *mut u8, len: u32, done: *mut u32, o: *mut Overlapped) -> i32;
     pub fn WriteFile(h: Handle, buf: *const u8, len: u32, done: *mut u32, o: *mut Overlapped) -> i32;
@@ -81,6 +91,13 @@ unsafe extern "system" {
     pub fn QueryPerformanceCounter(t: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(t: *mut i64) -> i32;
     pub fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    pub fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
+    pub fn RegisterWaitForSingleObject(new: *mut Handle, h: Handle, run: OnWait, with: *mut c_void, ms: u32, flags: u32) -> i32;
+    pub fn CreateEventW(sec: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
+    pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn SetEvent(h: Handle) -> i32;
+    pub fn CreateWaitableTimerExW(sec: *const c_void, name: *const u16, flags: u32, access: u32) -> Handle;
+    pub fn SetWaitableTimer(h: Handle, due: *const i64, period: i32, run: *const c_void, with: *const c_void, resume: i32) -> i32;
     pub fn CreateMutexW(sec: *const c_void, owned: i32, name: *const u16) -> Handle;
     pub fn ReleaseMutex(h: Handle) -> i32;
     pub fn Sleep(ms: u32);
@@ -90,10 +107,22 @@ unsafe extern "system" {
     pub fn ResumeThread(thread: Handle) -> u32;
     pub fn GetFullPathNameW(name: *const u16, size: u32, to: *mut u16, file: *mut *mut u16) -> u32;
     pub fn GetFinalPathNameByHandleW(h: Handle, to: *mut u16, size: u32, flags: u32) -> u32;
-    pub fn DuplicateHandle(from: Handle, h: Handle, into: Handle, new: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
+    pub fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    pub fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
+    pub fn SetFileTime(h: Handle, created: *const u64, read: *const u64, written: *const u64) -> i32;
+    pub fn GetDiskFreeSpaceExW(folder: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    pub fn CreateSymbolicLinkW(name: *const u16, target: *const u16, flags: u32) -> i32;
+    pub fn MapViewOfFile(section: Handle, rights: u32, from_high: u32, from: u32, size: usize) -> *mut c_void;
+    pub fn FlushViewOfFile(at: *const c_void, size: usize) -> i32;
+    pub fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
+    pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
+    pub fn GetProcessTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    pub fn GetCurrentProcessorNumber() -> u32;
+    pub fn GetTickCount64() -> u64;
     pub fn ExitProcess(code: u32) -> !;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn GetModuleHandleW(name: *const u16) -> Handle;
     pub fn TlsAlloc() -> u32;
     pub fn TlsSetValue(i: u32, v: *mut c_void) -> i32;
     pub fn TlsGetValue(i: u32) -> *mut c_void;
@@ -141,5 +170,17 @@ unsafe extern "system" {
     pub fn ioctlsocket(s: usize, command: i32, value: *mut u32) -> i32;
     pub fn WSASendTo(s: usize, bufs: *const WsaBuf, n: u32, sent: *mut u32, flags: u32, to: *const u8, len: i32, o: *const c_void, f: *const c_void) -> i32;
     pub fn WSARecvFrom(s: usize, bufs: *const WsaBuf, n: u32, got: *mut u32, flags: *mut u32, from: *mut u8, len: *mut i32, o: *const c_void, f: *const c_void) -> i32;
-    pub fn WSAPoll(fds: *mut WsaPollFd, n: u32, ms: i32) -> i32;
+    pub fn WSAIoctl(s: usize, what: u32, from: *const c_void, size: u32, to: *mut c_void, room: u32, done: *mut u32, o: *const c_void, f: *const c_void) -> i32;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn NtCreateFile(h: *mut Handle, access: u32, about: *const ObjectAttributes, status: *mut [usize; 2], size: *const i64, attributes: u32, share: u32, how: u32, options: u32, more: *const c_void, count: u32) -> i32;
+    pub fn NtDeviceIoControlFile(h: Handle, event: Handle, run: usize, with: usize, status: *mut [usize; 2], what: u32, from: *const c_void, size: u32, to: *mut c_void, room: u32) -> i32;
+    pub fn NtCancelIoFileEx(h: Handle, which: *const [usize; 2], status: *mut [usize; 2]) -> i32;
+}
+
+#[link(name = "iphlpapi", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn GetAdaptersAddresses(family: u32, flags: u32, zero: *const c_void, to: *mut c_void, size: *mut u32) -> u32;
 }

@@ -1,7 +1,9 @@
 //! What each Linux system call does on Windows. A negative result is a Linux error number.
 
-use crate::{context::Context, files, image, memory, net, win::*};
+use crate::files::{self, HERE};
+use crate::{context::Context, events, image, memory, net, system, win::*};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 pub fn is_traced() -> bool {
@@ -26,46 +28,61 @@ unsafe extern "C" fn rw_syscall(context: *mut Context) {
     if call == 60 {
         unsafe { Context::exit_thread(context) };
     }
-    if is_traced() && matches!(call, 7 | 35 | 202) { eprintln!("[{} call {call} {args:x?} … at {:#x}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::offset(c.rip), c.rsp); }
+    if is_traced() && matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441) { eprintln!("[{} call {call} {args:x?} … at {:#x}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::offset(c.rip), c.rsp); }
     let result = unsafe { answer(c, call, args) };
+    if result == events::EPIPE {
+        const NO_SIGNAL: u64 = 0x4000;
+        let (target, flags) = match call { 1 | 18 | 20 | 40 | 296 | 328 => (args[0], 0), 44 => (args[0], args[3]), 46 => (args[0], args[2]), 275 => (args[2], 0), 276 => (args[1], 0), _ => (0, NO_SIGNAL) };
+        if flags & NO_SIGNAL == 0 && files::signals_end(target) { events::pipe_broke(c.mask); }
+    }
     if is_traced() {
-        let name = match call { 2 | 4 | 6 | 82 | 83 | 84 | 87 | 89 => args[0], 257 | 258 | 262 | 263 | 264 | 267 | 316 | 332 => args[1], _ => 0 };
+        let name = match call { 2 | 4 | 6 | 21 | 76 | 80 | 82..=90 | 137 => args[0], 257 | 258 | 262..=269 | 280 | 316 | 332 | 439 | 452 => args[1], _ => 0 };
         let name = if name == 0 { String::new() } else { format!(" {:?}", unsafe { std::ffi::CStr::from_ptr(name as *const _) }) };
         eprintln!("[{} call {call} {args:x?}{name} = {result}]", unsafe { GetCurrentThreadId() });
     }
     c.rax = result as u64;
 }
 
-unsafe fn answer(c: &Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i64 {
+unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i64 {
     unsafe {
         match call {
             0 => files::read(a, b, d),
             1 => files::write(a, b, d),
-            2 => files::open(a, b),
+            2 => files::open(HERE, a, b),
             3 => files::close(a),
-            4 | 6 => files::stat(a, b),
+            4 => files::stat(HERE, a, b, true),
+            6 => files::stat(HERE, a, b, false),
             5 => files::fstat(a, b),
-            7 => net::poll(a, b, d as i32),
+            7 => events::poll(a, b, events::after(d as i32 as i64)),
             8 => files::seek(a, b as i64, d as u32),
             9 if e & 0x10_0020 == 0x10_0020 && a != 0 => memory::map_at(a, b, d),
             9 if e & 0x20 != 0 && e & 0x10 == 0 => memory::map(b, d),
+            9 if e & 0x20 != 0 => memory::map_over(a, b, d),
+            9 => memory::map_file(b, d, e, f, g),
             10 => memory::protect(a, b, d),
             11 => memory::unmap(a, b),
             12 => 0x1_0000, // Never what was asked for, and then C takes its memory from `mmap`.
-            13 => { if d != 0 { put(d, [0u8; 32]); } 0 } // No signal ever comes. A write to a closed pipe is already an error.
-            14 if a <= 2 => { if d != 0 { put(d, 0u64); } 0 }
+            13 => events::set_action(a, b, d),
+            14 if a <= 2 => events::set_mask(&mut c.mask, a, b, d, e),
             14 => if b == 0 || image::on_main_stack(b) { -22 } else { -14 },
-            16 if b == 0x5421 => net::set_blocking(a, d),
-            16 => files::terminal(a, b),
+            16 => files::device_control(a, b, d),
             17 => files::read_at(a, b, d, e),
             18 => files::write_at(a, b, d, e),
-            19 => files::vectored(b, d, |at, size| files::read(a, at, size)),
-            20 => files::vectored(b, d, |at, size| files::write(a, at, size)),
+            19 => files::read_parts(a, b, d),
+            20 => files::write_parts(a, b, d),
+            21 => files::access(HERE, a, b),
+            22 => events::make_pipe(a, 0),
+            23 => select(a, [b, d, e], f, true),
             24 => { SwitchToThread(); 0 }
             25 => memory::remap(a, b, d, e & 1 != 0),
+            26 => memory::sync(a, b),
             28 => memory::advise(a, b, d),
-            35 => { Sleep(milliseconds(a).unwrap_or(0)); 0 }
+            32 => files::copy_from(a, 0, false),
+            33 => files::copy_to(a, b, false),
+            34 => { loop { Sleep(u32::MAX); } }
+            35 => sleep(1, 0, a),
             39 => std::process::id() as i64,
+            40 => files::send_file(a, b, d, e),
             41 => net::socket(a as i32, b as i32, d as i32),
             42 => net::connect(a, b, d as i32),
             43 => net::accept(a, b, d, 0),
@@ -78,51 +95,207 @@ unsafe fn answer(c: &Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i64 {
             50 => net::listen(a, b as i32),
             51 => net::name(a, b, d, getsockname),
             52 => net::name(a, b, d, getpeername),
+            53 => events::make_pair(a, b, e),
             54 => net::set_option(a, b, d, e, f as i32),
             55 => net::get_option(a, b, d, e, f),
             56 if a & 0x1_0100 == 0x1_0100 => c.spawn(a, b, d, e, f).map_or(-11, i64::from),
+            62 if a as u32 == std::process::id() || a == 0 => events::raise(b, events::Sender::Process),
+            63 => system::name(a),
             72 => files::control(a, b, d),
+            73 => files::lock(a, b),
             74 | 75 => files::sync(a),
+            76 => files::truncate_path(a, b),
             77 => files::truncate(a, b),
             79 => files::current_folder(a, b),
-            82 => files::rename(a, b, false),
-            83 => files::make_folder(a),
-            84 => files::remove(a, true),
-            87 => files::remove(a, false),
-            89 => files::read_link(a),
+            80 => files::enter_folder(a),
+            81 => files::enter_open_folder(a),
+            82 => files::rename(HERE, a, HERE, b, 0),
+            83 => files::make_folder(HERE, a),
+            84 => files::remove(HERE, a, true),
+            86 => files::link(HERE, a, HERE, b),
+            87 => files::remove(HERE, a, false),
+            88 => files::symbolic_link(a, HERE, b),
+            89 => files::read_link(HERE, a, b, d),
+            90 => files::set_mode(HERE, a, b),
+            91 => files::set_open_mode(a, b),
+            95 => UMASK.swap(a as u32 & 0o777, SeqCst) as i64,
+            96 => time_of_day(a, b),
             97 => { put(b, limit(a)); 0 }
+            98 => system::usage(b),
             99 => system_information(a),
-            131 | 157 => 0, // A stack for signals, and a thread's name.
+            100 => system::times(a),
+            102 | 104 | 107 | 108 => system::USER as i64,
+            110 => 1,
+            111 | 121 | 124 => std::process::id() as i64,
+            115 => { if a as u32 > 0 { put(b, system::USER); } 1 }
+            118 | 120 => { for to in [a, b, d] { put(to, system::USER); } 0 }
+            127 => { put(a, events::pending(c.mask)); 0 }
+            128 => match events::after_span(d) { Ok(end) => events::wait_for_signal(a, b, end), Err(error) => error },
+            131 => 0, // A stack for signals.
+            132 | 235 | 261 => old_times(call, a, b, d),
+            137 => files::disk_of_path(a, b),
+            138 => files::disk_of_open(a, b),
+            140 => 20,
+            143 => { put(b, 0u32); 0 }
+            145 => 0,
+            146 | 147 if matches!(a, 1 | 2) => if call == 146 { 99 } else { 1 },
+            146 | 147 => if matches!(a, 0 | 3 | 5) { 0 } else { -22 },
+            157 => own_settings(c, a, b),
             158 if a == 0x1002 => 0,
             158 if a == 0x1003 => { put(b, c.pointer); 0 }
-            186 | 218 => GetCurrentThreadId() as i64,
-            200 | 234 => ExitProcess(128 + if call == 200 { b } else { d } as u32),
+            162 => 0,
+            187 | 221 | 277 => if files::find(a).is_some() { 0 } else { -9 },
+            186 | 218 => thread() as i64,
+            200 => events::raise(b, events::Sender::Thread),
+            201 => { let mut now = [0u64; 2]; clock(0, now.as_mut_ptr() as u64); if a != 0 { put(a, now[0]); } now[0] as i64 }
+            234 => events::raise(d, events::Sender::Thread),
             202 => futex(a, b & 127, d as u32, e, b & 256 != 0),
             204 => affinity(b, d),
+            213 => if a as i32 > 0 { events::make_epoll(0) } else { -22 },
             217 => files::read_folder(a, b, d),
             228 => clock(a, b),
+            229 => match a { 0..=1 | 4..=7 => { if b != 0 { put(b, [0u64, 100]); } 0 } _ => -22 },
+            230 => sleep(a, b, d),
             231 => ExitProcess(a as u32 & 0xff),
-            257 => files::open(b, d),
-            258 => files::make_folder(b),
-            262 => files::stat(b, d),
-            263 => files::remove(b, d & 0x200 != 0),
-            264 | 316 => files::rename(b, e, f & 1 != 0),
-            267 => files::read_link(b),
+            232 | 281 => events::epoll_wait(a, b, d, events::after(e as i32 as i64)),
+            233 => events::epoll_control(a, b, d, e),
+            257 => files::open(a, b, d),
+            258 => files::make_folder(a, b),
+            262 => files::stat_at(a, b, d, e),
+            263 => files::remove(a, b, d & 0x200 != 0),
+            264 => files::rename(a, b, d, e, 0),
+            265 => files::link(a, b, d, e),
+            266 => files::symbolic_link(a, b, d),
+            267 => files::read_link(a, b, d, e),
+            268 | 452 => files::set_mode(a, b, d),
+            269 | 439 => files::access(a, b, d),
+            270 => select(a, [b, d, e], f, false),
+            271 => match events::after_span(d) { Ok(end) => events::poll(a, b, end), Err(error) => error },
+            275 => files::splice(a, b, d, e, f, g),
+            276 => events::copy_between(a, b, d, e),
+            280 => files::set_times(a, b, if d == 0 { None } else { Some(get(d)) }),
+            282 => events::make_signals(a, b, d, 0),
+            283 => events::make_timer(a, b),
+            284 => events::make_counter(a, 0),
+            285 => files::allocate(a, b, d, e),
+            286 => events::set_timer(a, b, d, e),
+            287 => events::tell_timer(a, b),
             288 => net::accept(a, b, d, e as i32),
+            289 => events::make_signals(a, b, d, e),
+            290 => events::make_counter(a, b),
+            291 => events::make_epoll(a),
+            292 => if a as u32 == b as u32 || d & !0o200_0000 != 0 { -22 } else { files::copy_to(a, b, d != 0) },
+            293 => events::make_pipe(a, b),
             302 if d != 0 => -1,
             302 => { if e != 0 { put(e, limit(b)); } 0 }
-            295 => files::vectored_at(b, d, e, |at, size, from| files::read_at(a, at, size, from)),
-            296 => files::vectored_at(b, d, e, |at, size, to| files::write_at(a, at, size, to)),
-            318 => if BCryptGenRandom(0, a as *mut u8, b as u32, 2) == 0 { b as i64 } else { -5 },
-            327 if e as i64 == -1 => files::vectored(b, d, |at, size| files::read(a, at, size)),
-            327 => files::vectored_at(b, d, e, |at, size, from| files::read_at(a, at, size, from)),
-            328 if e as i64 == -1 => files::vectored(b, d, |at, size| files::write(a, at, size)),
-            328 => files::vectored_at(b, d, e, |at, size, to| files::write_at(a, at, size, to)),
+            295 => files::parts_at(a, b, d, e, files::read_at),
+            296 => files::parts_at(a, b, d, e, files::write_at),
+            306 => if files::find(a).is_some() { 0 } else { -9 },
+            309 => { if a != 0 { put(a, GetCurrentProcessorNumber()); } if b != 0 { put(b, 0u32); } 0 }
+            316 => files::rename(a, b, d, e, f),
+            318 => if b == 0 { 0 } else { system::random(std::slice::from_raw_parts_mut(a as *mut u8, b.min(1 << 31) as usize)) },
+            319 => files::memory_file(b),
+            326 => files::copy_range(a, b, d, e, f, g),
+            327 if e as i64 == -1 => files::read_parts(a, b, d),
+            327 => files::parts_at(a, b, d, e, files::read_at),
+            328 if e as i64 == -1 => files::write_parts(a, b, d),
+            328 => files::parts_at(a, b, d, e, files::write_at),
             332 => files::statx(a, b, d, f),
+            436 => files::close_range(a, b, d),
+            441 => match events::after_span(e) { Ok(end) => events::epoll_wait(a, b, d, end), Err(error) => error },
             _ => {
                 if is_traced() { eprintln!("[call {call} isn't supported]"); }
                 -38
             }
+        }
+    }
+}
+
+/// The first thread has the number of the process.
+fn thread() -> u32 {
+    let (own, process) = (unsafe { GetCurrentThreadId() }, std::process::id());
+    if crate::FIRST_THREAD.get() == Some(&own) { process } else { own }
+}
+
+/// The permissions that new files would lack on Linux. Here it's only remembered.
+static UMASK: AtomicU32 = AtomicU32::new(0o022);
+
+/// `select` takes microseconds and tells how much time was left. `pselect6` takes nanoseconds.
+unsafe fn select(count: u64, sets: [u64; 3], timeout: u64, is_old: bool) -> i64 {
+    unsafe {
+        let Some([seconds, part]) = (timeout != 0).then(|| get::<[u64; 2]>(timeout)) else { return events::select(count, sets, None) };
+        let nanoseconds = if is_old { part.saturating_mul(1000) } else { part };
+        if seconds > 1 << 40 || nanoseconds >= 1_000_000_000 { return -22; }
+        let end = Instant::now().checked_add(Duration::new(seconds, nanoseconds as u32));
+        let result = events::select(count, sets, end);
+        if is_old && result >= 0 {
+            let left = end.map_or(Duration::ZERO, |e| e.saturating_duration_since(Instant::now()));
+            put(timeout, [left.as_secs(), left.subsec_micros() as u64]);
+        }
+        result
+    }
+}
+
+/// Nothing ever interrupts this.
+unsafe fn sleep(which: u64, flags: u64, at: u64) -> i64 {
+    const ABSOLUTE: u64 = 1;
+    let mut now = [0u64; 2];
+    unsafe {
+        if at == 0 { return -14; }
+        if clock(which, now.as_mut_ptr() as u64) != 0 { return -22; }
+        match events::after_span(at) {
+            Err(error) => return error,
+            Ok(_) if flags & ABSOLUTE != 0 => {
+                let span = |[s, n]: [u64; 2]| Duration::new(s, n as u32);
+                events::sleep_until(Instant::now() + span(get(at)).saturating_sub(span(now)));
+            }
+            Ok(Some(end)) => events::sleep_until(end),
+            Ok(None) => events::sleep_until(Instant::now() + Duration::from_secs(1 << 40)),
+        }
+    }
+    0
+}
+
+unsafe fn time_of_day(to: u64, zone: u64) -> i64 {
+    let mut now = [0u64; 2];
+    unsafe {
+        clock(0, now.as_mut_ptr() as u64);
+        if to != 0 { put(to, [now[0], now[1] / 1000]); }
+        if zone != 0 { put(zone, 0u64); }
+    }
+    0
+}
+
+/// `utime`, `utimes` and `futimesat`, which have whole seconds or microseconds.
+unsafe fn old_times(call: u64, a: u64, b: u64, d: u64) -> i64 {
+    unsafe {
+        let (folder, name, at) = if call == 261 { (a, b, d) } else { (HERE, a, b) };
+        let times = match (at, call) {
+            (0, _) => None,
+            (_, 132) => Some(get::<[i64; 2]>(at).map(|seconds| [seconds, 0])),
+            _ => Some(get::<[[i64; 2]; 2]>(at).map(|[seconds, micros]| [seconds, micros.saturating_mul(1000)])),
+        };
+        files::set_times(folder, name, times)
+    }
+}
+
+/// The part of `prctl` that is about a thread's name and about what a program may become.
+unsafe fn own_settings(c: &mut Context, what: u64, value: u64) -> i64 {
+    static NO_NEW_RIGHTS: AtomicU32 = AtomicU32::new(0);
+    unsafe {
+        match what {
+            3 => 1,
+            4 => if value <= 1 { 0 } else { -22 },
+            15 => {
+                let text = std::ffi::CStr::from_ptr(value as *const _).to_bytes();
+                c.name = [0; 16];
+                c.name[..text.len().min(15)].copy_from_slice(&text[..text.len().min(15)]);
+                0
+            }
+            16 => { put(value, c.name); 0 }
+            38 => { NO_NEW_RIGHTS.store(1, SeqCst); 0 }
+            39 => NO_NEW_RIGHTS.load(SeqCst) as i64,
+            _ => -22,
         }
     }
 }
@@ -178,7 +351,7 @@ unsafe fn until(at: u64, realtime: bool) -> Option<u32> {
     Some(left.div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32)
 }
 
-unsafe fn clock(which: u64, to: u64) -> i64 {
+pub unsafe fn clock(which: u64, to: u64) -> i64 {
     unsafe {
         let time = match which {
             0 | 5 => {

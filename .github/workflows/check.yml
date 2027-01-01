@@ -20,7 +20,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What Linux answers to random system calls. The next job has to get the same.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make random system calls
+        run: |
+          mkdir answers
+          gcc -O1 -static-pie -fPIE -nostdlib -ffreestanding -fno-stack-protector -mno-red-zone -o answers/random_calls tests/random_calls.c
+          node tests/random_calls.mjs record answers
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: answers
+          path: answers
+
   check:
+    needs: linux
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -37,6 +58,14 @@ jobs:
       - name: Build
         shell: bash
         run: ./build.sh
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: answers
+          path: answers
+
+      - name: Answer random system calls as Linux does
+        run: node tests/random_calls.mjs compare answers
 
       - name: Get the toolchain, as a newcomer does
         run: |
@@ -69,6 +98,17 @@ jobs:
             $said = @(.\rattle-win test hello @option)
             $said
             if ($LASTEXITCODE -or $said[-1] -ne "2 passed, 0 failed") { throw "both tests should pass" }
+          }
+
+      - name: Prove and run a program that calls C
+        run: |
+          & "$env:RUNNER_TEMP\try\rattle-win.exe" setup zig
+          $said = & "$env:RUNNER_TEMP\try\rattle-win.exe" run examples\calls_c
+          $said
+          if ($LASTEXITCODE -or $said[-1] -ne "42") { throw "the program should print 42" }
+          $program = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PWD\examples\calls_c\target\calls_c.exe")).Replace("\", "/")
+          foreach ($folder in $PWD.Path, $env:RUNNER_TEMP, $env:USERPROFILE) {
+            if ($program.Contains($folder.Replace("\", "/"))) { throw "the program tells that it was made in $folder" }
           }
 
       - name: Refuse a program that breaks its promise
@@ -142,7 +182,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          gh release download "$TAG" --pattern SHA256SUMS --output old
-          { sha256sum rattle-win.exe | sed 's/ \*/  /'; grep -v ' rattle-win.exe$' old; } > SHA256SUMS
+          gh release download "$TAG" --pattern SHA256SUMS --output old || touch old
+          { sha256sum rattle-win.exe | sed 's/ \*/  /'; grep -v ' rattle-win.exe$' old || true; } > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" rattle-win.exe SHA256SUMS --clobber

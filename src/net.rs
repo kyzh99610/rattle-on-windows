@@ -1,11 +1,13 @@
 //! Sockets. Windows and Linux agree on most of this, but not on numbers.
 
 use crate::calls::{get, put};
-use crate::files::{self, Open};
+use crate::events;
+use crate::files::{self, NONBLOCKING, Open, What};
 use crate::win::*;
-use std::sync::Once;
+use std::sync::{Mutex, Once, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst}};
 
 const NONE: usize = usize::MAX;
+const LAST_ERROR: i32 = 0x1007;
 const PEEK_AND_WAIT_ALL: u32 = 2;
 
 fn error() -> i64 { -linux_error(unsafe { WSAGetLastError() }) }
@@ -19,11 +21,147 @@ fn linux_error(code: i32) -> i64 {
     }
 }
 
-fn socket_of(number: u64) -> Result<usize, i64> {
-    match files::find(number) { Some(Open::Socket(s)) => Ok(s), Some(_) => Err(-88), None => Err(-9) }
+/// How far a socket has come. Windows refuses many questions about one that isn't connected, and Linux answers them.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Phase { New, Bound, Connecting, Connected, Listening }
+
+pub struct Socket {
+    pub handle: usize,
+    /// Windows can put layers on a socket, and only this one can wait together with others.
+    pub base: usize,
+    pub is_datagram: bool,
+    phase: AtomicU8,
+    /// A connection was made, and no `connect` has said so yet.
+    has_news: AtomicBool,
+    /// The connection broke, and the program knows. Linux says it once, and Windows every time.
+    is_over: AtomicBool,
+    /// Nobody was there to get a datagram. Linux keeps one such error, and Windows puts each of them in the queue.
+    is_refused: AtomicBool,
+    /// 1 for a socket that the program doesn't want to read any more, 2 for one that it doesn't want to write.
+    shut: AtomicU8,
+    sent: AtomicU64,
 }
 
-macro_rules! socket { ($number:expr) => { match socket_of($number) { Ok(socket) => socket, Err(error) => return error } } }
+impl Socket {
+    fn enter(&self, phase: Phase) {
+        self.phase.store(phase as u8, SeqCst);
+        events::changed();
+    }
+
+    fn phase(&self) -> Phase {
+        use Phase::*;
+        let phase = [New, Bound, Connecting, Connected, Listening][self.phase.load(SeqCst) as usize];
+        if phase != Connecting || !self.has_connected() { return phase; }
+        self.has_news.store(true, SeqCst);
+        self.phase.store(Connected as u8, SeqCst);
+        Connected
+    }
+
+    /// Why there is no connection, if it's over. It's said once.
+    fn failure(&self) -> Option<i64> {
+        let (mut code, mut size) = (0, 4);
+        unsafe { getsockopt(self.handle, 0xffff, LAST_ERROR, (&raw mut code).cast(), &mut size) };
+        if code != 0 { self.is_over.store(true, SeqCst); }
+        (code != 0).then(|| -linux_error(code))
+    }
+
+    fn is_closed(&self) -> bool {
+        const CLOSED: u32 = 0;
+        const KEPT_FOR_A_WHILE: u32 = 10;
+        details(self.handle).is_ok_and(|found| matches!(found[0], CLOSED | KEPT_FOR_A_WHILE))
+    }
+
+    fn waiting(&self) -> Result<u32, i64> {
+        let mut count = 0;
+        let code = unsafe { ioctlsocket(self.handle, 0x4004_667f, &mut count) };
+        if code == 0 { Ok(count) } else { Err(error()) }
+    }
+
+    /// Takes the errors out of the queue of a datagram socket that has one receiver.
+    fn sort(&self) {
+        if !self.is_datagram || self.phase() != Phase::Connected { return; }
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock();
+        const PEEK: u32 = 2;
+        let is_error = |mut flags: u32| {
+            let (mut byte, mut got) = (0u8, 0);
+            let buffer = WsaBuf { len: 1, buf: &mut byte };
+            let code = unsafe { WSARecvFrom(self.handle, &buffer, 1, &mut got, &mut flags, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+            code != 0 && error() == -104
+        };
+        while self.waiting().is_ok_and(|count| count > 0) && is_error(PEEK) {
+            is_error(0);
+            self.is_refused.store(true, SeqCst);
+        }
+    }
+
+    /// Whether nobody was there, which is said once.
+    fn take_refusal(&self) -> bool {
+        self.sort();
+        self.is_refused.swap(false, SeqCst)
+    }
+
+    fn has_connected(&self) -> bool {
+        const SECONDS: i32 = 0x700c;
+        let (mut time, mut size) = (u32::MAX, 4);
+        unsafe { getsockopt(self.handle, 0xffff, SECONDS, (&raw mut time).cast(), &mut size) == 0 && time != u32::MAX }
+    }
+
+    /// What Linux says to somebody who waits for it without looking further, and whether to ask Windows too.
+    pub fn ready_by_itself(&self) -> (u32, bool) {
+        use events::{ERR, HUP, IN, OUT, RDHUP};
+        let (phase, shut) = (self.phase(), self.shut.load(SeqCst));
+        self.sort();
+        let (seen, asks_windows) = match shut {
+            _ if !self.is_datagram && self.is_over.load(SeqCst) => (IN | OUT | HUP | RDHUP, false),
+            _ if !self.is_datagram => if matches!(phase, Phase::New | Phase::Bound) { (OUT | HUP | if shut & 1 != 0 { IN | RDHUP } else { 0 }, false) } else if shut & 1 != 0 { (IN | RDHUP, true) } else { (0, true) },
+            3 => (IN | HUP | RDHUP, true),
+            1 => (IN | RDHUP, true),
+            _ if phase == Phase::New => (OUT, false),
+            _ => (0, true),
+        };
+        (seen | if self.is_refused.load(SeqCst) { ERR } else { 0 }, asks_windows)
+    }
+
+    /// Both sides are done with a connection once the other one has closed it and this one doesn't write any more.
+    pub fn stops_writing(&self) -> bool { !self.is_datagram && self.shut.load(SeqCst) & 2 != 0 }
+
+    /// Linux picks a port if the program didn't.
+    fn take_port(&self) {
+        let (address, size) = unnamed(self);
+        unsafe { crate::win::bind(self.handle, address.as_ptr(), size) };
+    }
+
+    /// How many bytes the other side hasn't got yet.
+    pub fn unsent(&self) -> u32 {
+        let Ok(found) = details(self.handle) else { return 0 };
+        let (left, on_the_way) = (found[12] as u64 | (found[13] as u64) << 32, found[7] as u64);
+        (self.sent.load(SeqCst).saturating_sub(left) + on_the_way) as u32
+    }
+
+    /// Sets one of Windows' own switches.
+    fn switch(&self, what: u32, value: &[u8]) { unsafe { WSAIoctl(self.handle, what, value.as_ptr().cast(), value.len() as u32, std::ptr::null_mut(), 0, &mut 0, std::ptr::null(), std::ptr::null()) }; }
+}
+
+/// A socket, and what keeps it open meanwhile.
+#[derive(Clone)]
+struct Found(Open);
+
+impl std::ops::Deref for Found {
+    type Target = Socket;
+    fn deref(&self) -> &Socket { match &self.0.what { What::Socket(socket) => socket, _ => unreachable!() } }
+}
+
+fn find(number: u64) -> Result<Found, i64> {
+    let open = files::find(number).ok_or(-9i64)?;
+    if let What::Socket(_) = open.what { Ok(Found(open)) } else { Err(-88) }
+}
+
+macro_rules! socket { ($number:expr) => { match find($number) { Ok(found) => found, Err(error) => return error } } }
+
+/// One of a pair that never leaves this process.
+fn paired(number: u64) -> Option<Open> { files::find(number).filter(|o| o.object().is_some_and(|o| o.pair().is_some())) }
 
 fn result(code: i32) -> i64 { if code == 0 { 0 } else { error() } }
 
@@ -46,9 +184,20 @@ unsafe fn give_address(mut bytes: [u8; 128], size: i32, to: u64, to_size: u64) {
     }
 }
 
-unsafe fn finish(socket: usize, kind: i32) -> i64 {
-    if kind & 0o4000 != 0 { unsafe { ioctlsocket(socket, 0x8004_667eu32 as i32, &mut 1) }; }
-    files::add(Open::Socket(socket))
+/// Whether an unreachable receiver counts as an error. On Linux it does once there is only one, and on Windows always.
+const TELLS_UNREACHABLE: u32 = 0x9800_000c;
+
+unsafe fn finish(handle: usize, kind: i32, phase: Phase) -> i64 {
+    const GET_BASE: u32 = 0x4800_0022;
+    const CLOSES_ON_EXEC: i32 = 0o200_0000;
+    let (mut base, mut size) = (handle, 0);
+    unsafe {
+        if kind as u32 & NONBLOCKING != 0 { ioctlsocket(handle, 0x8004_667eu32 as i32, &mut 1); }
+        WSAIoctl(handle, GET_BASE, std::ptr::null(), 0, (&raw mut base).cast(), 8, &mut size, std::ptr::null(), std::ptr::null());
+    }
+    let socket = Socket { handle, base, is_datagram: kind & 15 == 2, phase: AtomicU8::new(phase as u8), has_news: false.into(), is_over: false.into(), is_refused: false.into(), shut: 0.into(), sent: 0.into() };
+    if socket.is_datagram { socket.switch(TELLS_UNREACHABLE, &[0; 4]); }
+    files::add(What::Socket(socket), 2 | kind as u32 & NONBLOCKING, kind & CLOSES_ON_EXEC != 0)
 }
 
 pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
@@ -57,38 +206,140 @@ pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
     let family = match family { 2 => 2, 10 => 23, _ => return -97 };
     unsafe {
         let socket = WSASocketW(family, kind & 15, protocol, std::ptr::null(), 0, 0x81);
-        if socket == NONE { error() } else { finish(socket, kind) }
+        if socket == NONE { error() } else { finish(socket, kind, Phase::New) }
     }
 }
 
 pub unsafe fn connect(number: u64, to: u64, size: i32) -> i64 {
+    if paired(number).is_some() { return -22; }
     let (address, size) = unsafe { address(to, size) };
-    match result(unsafe { crate::win::connect(socket!(number), address.as_ptr(), size) }) { -11 => -115, other => other }
+    let socket = socket!(number);
+    let before = socket.phase();
+    match before {
+        // The first one to ask once it's there hears that it worked.
+        Phase::Connected if socket.has_news.swap(false, SeqCst) => return 0,
+        Phase::Connected | Phase::Listening if !socket.is_datagram => return -106,
+        Phase::Connecting => {
+            let failure = if socket.is_over.load(SeqCst) { Some(-103) } else { socket.failure() };
+            let Some(failure) = failure else { return -114 };
+            socket.is_over.store(false, SeqCst);
+            socket.enter(Phase::Bound);
+            return failure;
+        }
+        _ => {}
+    }
+    if socket.is_datagram {
+        socket.switch(TELLS_UNREACHABLE, &[1, 0, 0, 0]);
+    } else if matches!(address[..5], [2, 0, _, _, 127]) || address[0] == 23 && address[8..24] == std::net::Ipv6Addr::LOCALHOST.octets() {
+        // Windows tries a port of this computer that nobody listens at again and again for two seconds.
+        const FIRST_TRIES: u32 = 0x9800_0011;
+        const NO_MORE: [u8; 4] = [0xff, 0xff, 0xfe, 0];
+        socket.switch(FIRST_TRIES, &NO_MORE);
+    }
+    let result = result(unsafe { crate::win::connect(socket.handle, address.as_ptr(), size) });
+    socket.enter(match result { 0 => Phase::Connected, -11 | -114 | -115 => Phase::Connecting, _ => before });
+    (socket.0.tell(0), socket.0.tell(1));
+    if result == -11 { -115 } else { result }
 }
 
 pub unsafe fn bind(number: u64, to: u64, size: i32) -> i64 {
+    if paired(number).is_some() { return -22; }
     let (address, size) = unsafe { address(to, size) };
-    result(unsafe { crate::win::bind(socket!(number), address.as_ptr(), size) })
+    let socket = socket!(number);
+    let result = result(unsafe { crate::win::bind(socket.handle, address.as_ptr(), size) });
+    if result == 0 { socket.enter(Phase::Bound); }
+    result
 }
 
-pub unsafe fn listen(number: u64, backlog: i32) -> i64 { result(unsafe { crate::win::listen(socket!(number), backlog) }) }
+pub unsafe fn listen(number: u64, backlog: i32) -> i64 {
+    if let Some(error) = refused_by_pair(number) { return error; }
+    let socket = socket!(number);
+    if socket.is_datagram { return -95; }
+    match socket.phase() {
+        Phase::New => socket.take_port(),
+        Phase::Connecting | Phase::Connected => return -22,
+        _ => {}
+    }
+    let result = result(unsafe { crate::win::listen(socket.handle, backlog) });
+    if result == 0 { socket.enter(Phase::Listening); }
+    result
+}
 
-pub unsafe fn shutdown(number: u64, how: i32) -> i64 { result(unsafe { crate::win::shutdown(socket!(number), how) }) }
+/// The pairs are connected from the start, so these calls never work on them.
+fn refused_by_pair(number: u64) -> Option<i64> { Some(if paired(number)?.object()?.pair()?.kind() == crate::pipes::Kind::Datagram { -95 } else { -22 }) }
+
+pub unsafe fn shutdown(number: u64, how: i32) -> i64 {
+    if let Some(open) = paired(number) { return open.object().map_or(0, |o| o.shut_down(how as u32 as u64)); }
+    let socket = socket!(number);
+    if !(0..=2).contains(&how) { return -22; }
+    if socket.phase() == Phase::Listening {
+        // This is how a server tells a thread of its own that waits for the next connection to stop.
+        if how != 1 { socket.enter(Phase::Bound); }
+        return 0;
+    }
+    // Linux says that there is no connection, and still remembers this.
+    if socket.phase() != Phase::Connected { socket.shut.fetch_or(how as u8 + 1, SeqCst); events::changed(); }
+    if socket.phase() != Phase::Connected || !socket.is_datagram && (socket.is_over.load(SeqCst) || socket.is_closed()) { return -107; }
+    // Windows breaks the connection if more arrives after this, or drops it without a word, and Linux doesn't.
+    // Only a thread that waits for it right now needs Windows to wake it up.
+    let needs_windows = socket.0.status() & NONBLOCKING == 0;
+    let done = match how {
+        _ if needs_windows => result(unsafe { crate::win::shutdown(socket.handle, how) }),
+        1 | 2 if !socket.is_datagram => result(unsafe { crate::win::shutdown(socket.handle, 1) }),
+        _ => 0,
+    };
+    if done != 0 && !socket.is_datagram { return done; }
+    socket.has_news.store(false, SeqCst);
+    socket.shut.fetch_or(how as u8 + 1, SeqCst);
+    events::changed();
+    0
+}
 
 pub unsafe fn accept(number: u64, from: u64, from_size: u64, kind: i32) -> i64 {
+    if let Some(error) = refused_by_pair(number) { return error; }
     let (mut bytes, mut size) = ([0; 128], 128);
+    let listener = socket!(number);
+    if listener.is_datagram { return -95; }
+    if listener.0.status() & NONBLOCKING == 0 { while listener.phase() == Phase::Listening && !events::is_ready(&listener.0, events::IN) { events::wait_for(&listener.0, events::IN); } }
+    if listener.phase() != Phase::Listening { return -22; }
     unsafe {
-        let socket = crate::win::accept(socket!(number), bytes.as_mut_ptr(), &mut size);
+        let socket = crate::win::accept(listener.handle, bytes.as_mut_ptr(), &mut size);
+        listener.0.tell(0);
         if socket == NONE { return error(); }
+        // Windows lets the new socket inherit this, and Linux doesn't.
+        if listener.0.status() & NONBLOCKING != 0 && kind as u32 & NONBLOCKING == 0 { ioctlsocket(socket, 0x8004_667eu32 as i32, &mut 0); }
         give_address(bytes, size, from, from_size);
-        finish(socket, kind)
+        finish(socket, kind & !15 | 1, Phase::Connected)
     }
+}
+
+/// The address that stands for none.
+fn unnamed(socket: &Socket) -> ([u8; 128], i32) {
+    let (mut protocol, mut length, mut bytes) = ([0u8; 628], 628, [0; 128]);
+    const PROTOCOL: i32 = 0x2005;
+    const FAMILY: usize = 76;
+    unsafe { getsockopt(socket.handle, 0xffff, PROTOCOL, protocol.as_mut_ptr(), &mut length) };
+    bytes[..2].copy_from_slice(&protocol[FAMILY..FAMILY + 2]);
+    (bytes, if bytes[0] == 2 { 16 } else { 28 })
 }
 
 pub unsafe fn name(number: u64, to: u64, to_size: u64, ask: unsafe extern "system" fn(usize, *mut u8, *mut i32) -> i32) -> i64 {
     let (mut bytes, mut size) = ([0; 128], 128);
+    let asks_peer = ask as usize == getpeername as *const () as usize;
+    if let Some(open) = paired(number) {
+        if asks_peer && open.object().and_then(|o| o.pair()).is_some_and(|p| p.is_alone()) { return -107; }
+        bytes[0] = 1;
+        unsafe { give_address(bytes, 2, to, to_size) };
+        return 0;
+    }
+    let socket = socket!(number);
     unsafe {
-        if ask(socket!(number), bytes.as_mut_ptr(), &mut size) != 0 { return error(); }
+        if asks_peer && (socket.phase() != Phase::Connected || !socket.is_datagram && socket.is_closed()) { return -107; }
+        if ask(socket.handle, bytes.as_mut_ptr(), &mut size) != 0 {
+            // Without an address yet, Linux says that there is none.
+            if socket.phase() != Phase::New || asks_peer { return error(); }
+            (bytes, size) = unnamed(&socket);
+        }
         give_address(bytes, size, to, to_size);
     }
     0
@@ -99,25 +350,103 @@ pub unsafe fn send_to(number: u64, from: u64, size: u64, flags: u64, to: u64, to
     unsafe { send(number, &[buffer], flags, to, to_size) }
 }
 
-unsafe fn send(number: u64, buffers: &[WsaBuf], _flags: u64, to: u64, to_size: i32) -> i64 {
+/// Windows says this when a time limit that the program set is over. Linux says then what it says without waiting.
+const TIMED_OUT: i64 = -110;
+const AGAIN: i64 = -11;
+
+/// Windows has no flag for not waiting, so this asks first.
+const DONT_WAIT: u64 = 0x40;
+
+fn waits(open: &Open, flags: u64) -> bool { flags & DONT_WAIT == 0 && open.status() & NONBLOCKING == 0 }
+
+unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i32) -> i64 {
+    if let Some(open) = paired(number) {
+        let text: Vec<u8> = buffers.iter().filter(|b| b.len > 0).flat_map(|b| unsafe { std::slice::from_raw_parts(b.buf, b.len as usize) }).copied().collect();
+        return open.object().map_or(0, |o| events::write(o, &text, waits(&open, flags)));
+    }
     let (address, size) = unsafe { address(to, to_size) };
     let (to, mut sent) = (if to == 0 { std::ptr::null() } else { address.as_ptr() }, 0);
-    let code = unsafe { WSASendTo(socket!(number), buffers.as_ptr(), buffers.len() as u32, &mut sent, 0, to, if to.is_null() { 0 } else { size }, std::ptr::null(), std::ptr::null()) };
-    if code == 0 { sent as i64 } else { match error() { -103 | -104 => -32, other => other } }
+    let socket = socket!(number);
+    let is_waited_for = waits(&socket.0, flags);
+    let size_of_all: u64 = buffers.iter().map(|b| b.len as u64).sum();
+    if socket.is_datagram {
+        if socket.phase() == Phase::New { (socket.take_port(), socket.enter(Phase::Bound)); }
+        if size_of_all > 0xffff { return -90; }
+        if to.is_null() && socket.phase() != Phase::Connected { return -89; }
+        if socket.take_refusal() { return -111; }
+        if socket.shut.load(SeqCst) & 2 != 0 { return -32; }
+    } else {
+        if !matches!(socket.phase(), Phase::Connecting | Phase::Connected) { return -32; }
+        if socket.is_over.load(SeqCst) || socket.shut.load(SeqCst) & 2 != 0 { return socket.failure().unwrap_or(-32); }
+        if socket.phase() == Phase::Connecting && !is_waited_for { return socket.failure().unwrap_or(AGAIN); }
+    }
+    if flags & DONT_WAIT != 0 && !events::is_ready(&socket.0, events::OUT) { return AGAIN; }
+    let code = unsafe { WSASendTo(socket.handle, buffers.as_ptr(), buffers.len() as u32, &mut sent, 0, to, if to.is_null() { 0 } else { size }, std::ptr::null(), std::ptr::null()) };
+    if code != 0 || (sent as u64) < size_of_all { socket.0.tell(1); }
+    socket.sent.fetch_add(sent as u64, SeqCst);
+    if code == 0 { return sent as i64; }
+    match error() {
+        -104 if socket.is_datagram => -111,
+        -103 | -104 => { socket.is_over.store(true, SeqCst); -32 }
+        // Nobody to send to. Only a stream ends by that.
+        -107 => if socket.is_datagram { -89 } else { -32 },
+        TIMED_OUT => AGAIN,
+        other => other,
+    }
 }
 
 pub unsafe fn receive_from(number: u64, to: u64, size: u64, flags: u64, from: u64, from_size: u64) -> i64 {
     let buffer = WsaBuf { len: size.min(1 << 30) as u32, buf: to as *mut u8 };
-    unsafe { receive(number, &[buffer], flags, from, from_size) }
+    unsafe { receive(number, &[buffer], flags, from, from_size, &mut false) }
 }
 
-unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_size: u64) -> i64 {
+/// Says in `is_cut` whether there was more in a message than room for it.
+unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_size: u64, is_cut: &mut bool) -> i64 {
+    const PEEK: u64 = 2;
+    const WHOLE_SIZE: u64 = 0x20;
+    if let Some(open) = paired(number) {
+        let mut text = vec![0; buffers.iter().map(|b| b.len as usize).sum::<usize>().min(1 << 20)];
+        let Some(pair) = open.object().and_then(|o| o.pair()) else { return -88 };
+        let (size, whole) = match pair.receive(&mut text, flags & PEEK == 0, waits(&open, flags)) { Ok(got) => got, Err(error) => return error };
+        *is_cut = whole > size;
+        let mut left = &text[..size];
+        for buffer in buffers {
+            let (part, rest) = left.split_at(left.len().min(buffer.len as usize));
+            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), buffer.buf, part.len()) };
+            left = rest;
+        }
+        if from_size != 0 { unsafe { put(from_size, 0u32) }; }
+        return if flags & WHOLE_SIZE != 0 { whole as i64 } else { size as i64 };
+    }
     let (mut bytes, mut size, mut got) = ([0; 128], 128, 0);
+    let socket = socket!(number);
+    let is_waited_for = waits(&socket.0, flags);
+    let is_shut = socket.shut.load(SeqCst) & 1 != 0;
+    match socket.phase() {
+        // Nothing can arrive as long as it has no port, which another thread may still give it.
+        Phase::New if socket.is_datagram && is_shut => return if is_waited_for { 0 } else { AGAIN },
+        Phase::New if socket.is_datagram => loop { if !is_waited_for { return AGAIN; } if socket.phase() != Phase::New { break; } unsafe { Sleep(10) }; },
+        _ if !socket.is_datagram && socket.is_over.load(SeqCst) => return 0,
+        Phase::Connecting if !is_waited_for => return socket.failure().unwrap_or(AGAIN),
+        Phase::New | Phase::Bound | Phase::Listening if !socket.is_datagram => return if is_shut { 0 } else { -107 },
+        _ => {}
+    }
+    if socket.take_refusal() { return -111; }
+    if (flags & DONT_WAIT != 0 || is_shut && socket.is_datagram) && socket.waiting() == Ok(0) && (is_shut || !events::is_ready(&socket.0, events::IN)) {
+        return if is_shut && (is_waited_for || !socket.is_datagram) { 0 } else { AGAIN };
+    }
+    let room = buffers.iter().map(|b| b.len as i64).sum();
+    // Windows can't say how long a message is that doesn't fit, so this takes the rest too.
+    let mut rest = vec![0u8; if flags & WHOLE_SIZE != 0 { 1 << 16 } else { 0 }];
+    let all = [buffers, &[WsaBuf { len: rest.len() as u32, buf: rest.as_mut_ptr() }]].concat();
+    let buffers = if rest.is_empty() { buffers } else { &all };
     let mut flags = flags as u32 & PEEK_AND_WAIT_ALL | (flags as u32 & 0x100) >> 5;
-    let code = unsafe { WSARecvFrom(socket!(number), buffers.as_ptr(), buffers.len() as u32, &mut got, &mut flags, bytes.as_mut_ptr(), &mut size, std::ptr::null(), std::ptr::null()) };
-    if code != 0 { return match error() { -32 => 0, other => other }; }
+    let code = unsafe { WSARecvFrom(socket.handle, buffers.as_ptr(), buffers.len() as u32, &mut got, &mut flags, bytes.as_mut_ptr(), &mut size, std::ptr::null(), std::ptr::null()) };
+    socket.0.tell(0);
+    let result = if code == 0 { got as i64 } else { match error() { -32 => return if is_shut && socket.is_datagram && !is_waited_for { AGAIN } else { 0 }, -90 => room, TIMED_OUT => return AGAIN, AGAIN if is_shut && !socket.is_datagram => return 0, -104 if socket.is_datagram => { socket.sort(); socket.is_refused.store(false, SeqCst); return -111 }, other @ (-103 | -104) => { socket.is_over.store(true, SeqCst); return other }, other => return other } };
+    *is_cut = if code != 0 { true } else { result > room };
     unsafe { give_address(bytes, size, from, from_size) };
-    got as i64
+    result
 }
 
 unsafe fn buffers(message: u64) -> Vec<WsaBuf> {
@@ -134,88 +463,176 @@ pub unsafe fn send_message(number: u64, message: u64, flags: u64) -> i64 {
 pub unsafe fn receive_message(number: u64, message: u64, flags: u64) -> i64 {
     unsafe {
         let from = get::<u64>(message);
-        let got = receive(number, &buffers(message), flags, from, if from == 0 { 0 } else { message + 8 });
-        if got >= 0 { put(message + 40, 0u64); put(message + 48, 0u32); }
+        let mut is_cut = false;
+        let got = receive(number, &buffers(message), flags, from, if from == 0 { 0 } else { message + 8 }, &mut is_cut);
+        if got >= 0 { put(message + 40, 0u64); put(message + 48, if is_cut { 0x20u32 } else { 0 }); }
         got
     }
 }
 
 /// Linux's `FIONBIO`.
 pub unsafe fn set_blocking(number: u64, value: u64) -> i64 {
-    unsafe { result(ioctlsocket(socket!(number), 0x8004_667eu32 as i32, &mut (get::<u32>(value) != 0).into())) }
+    unsafe { result(ioctlsocket(socket!(number).handle, 0x8004_667eu32 as i32, &mut (get::<u32>(value) != 0).into())) }
 }
 
-/// Linux's number for a keep-alive setting of TCP, as Windows has it: idle time, interval and count.
-fn keep_alive(name: u64) -> i32 { match name { 4 => 3, 5 => 17, _ => 16 } }
+/// How many bytes wait to be read.
+pub unsafe fn unread(number: u64, to: u64) -> i64 {
+    let socket = socket!(number);
+    if socket.phase() == Phase::Listening { return -22; }
+    socket.sort();
+    match socket.waiting() {
+        // Windows counts all messages, and Linux the first one.
+        Ok(count) if socket.is_datagram && count > 0 => {
+            let (mut all, mut got, mut flags) = (vec![0u8; 1 << 16], 0, 2);
+            let buffer = WsaBuf { len: 1 << 16, buf: all.as_mut_ptr() };
+            let code = unsafe { WSARecvFrom(socket.handle, &buffer, 1, &mut got, &mut flags, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+            unsafe { put(to, if code == 0 { got } else { 0 }) };
+            0
+        }
+        Ok(count) => { unsafe { put(to, count) }; 0 }
+        Err(error) => error,
+    }
+}
+
+/// What Windows knows of a connection, as its `TCP_INFO_v0` has it.
+fn details(socket: usize) -> Result<[u32; 22], i64> {
+    const ASK: u32 = 0xd800_0027;
+    let (mut found, mut size) = ([0u32; 22], 0);
+    let code = unsafe { WSAIoctl(socket, ASK, (&raw const size).cast(), 4, found.as_mut_ptr().cast(), 88, &mut size, std::ptr::null(), std::ptr::null()) };
+    if code == 0 { Ok(found) } else { Err(error()) }
+}
+
+/// The part of Linux's `tcp_info` that Windows can answer.
+fn connection(socket: usize) -> Result<[u32; 62], i64> {
+    let (found, mut info) = (details(socket)?, [0u32; 62]);
+    const STATES: [u32; 11] = [7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6];
+    info[0] = STATES[found[0].min(10) as usize];
+    (info[4], info[5], info[6]) = (found[1], found[1], found[7] / found[1].max(1));
+    (info[17], info[20], info[25]) = (found[5], found[8] / found[1].max(1), found[17] / found[1].max(1));
+    (info[30], info[31]) = (found[12], found[13]);
+    (info[32], info[33]) = (found[14], found[15]);
+    Ok(info)
+}
+
+/// Where Windows has an option that is one number, if it means the same there.
+fn option(level: u64, name: u64) -> Option<(i32, i32)> {
+    const SOCKET: i32 = 0xffff;
+    Some(match (level, name) {
+        (1, 3) => (SOCKET, 0x1008),
+        (1, 6) => (SOCKET, 0x20),
+        (1, 7) => (SOCKET, 0x1001),
+        (1, 8) => (SOCKET, 0x1002),
+        (1, 9) => (SOCKET, 8),
+        (1, 30) => (SOCKET, 2),
+        (6, 1) => (6, 1),
+        (6, 4) => (6, 3),
+        (6, 5) => (6, 17),
+        (6, 6) => (6, 16),
+        (6, 18) => (6, 14),
+        (0, 1) => (0, 3),
+        (0, 2) => (0, 4),
+        (0, 32) => (0, 9),
+        (0, 33) => (0, 10),
+        (0, 34) => (0, 11),
+        (41, 16) => (41, 4),
+        (41, 17) => (41, 9),
+        (41, 18) => (41, 10),
+        (41, 19) => (41, 11),
+        (41, 26) => (41, 27),
+        _ => return None,
+    })
+}
+
+/// Windows already lets a server reuse its port, and its own option means something else. An acknowledgement that
+/// goes out at once isn't for the program to choose. Both are remembered only.
+fn is_remembered(level: u64, name: u64) -> bool { matches!((level, name), (1, 2 | 15) | (6, 12)) }
+
+const NO_SUCH_OPTION: i64 = -92;
+
+/// Linux acknowledges at once until a program says otherwise.
+fn starts_on(level: u64, name: u64) -> bool { (level, name) == (6, 12) }
 
 pub unsafe fn set_option(number: u64, level: u64, name: u64, value: u64, size: i32) -> i64 {
+    const ONE_PORT_FOR_MANY: u64 = 15;
+    if let Some(open) = paired(number) {
+        if level != 1 || name == ONE_PORT_FOR_MANY { return -95; }
+        if matches!(name, 2 | 6 | 9) && size >= 4 { open.remember(level, name, unsafe { get::<i32>(value) } != 0); }
+        return 0;
+    }
     let socket = socket!(number);
-    let set = |level, name, value: &[u8]| result(unsafe { setsockopt(socket, level, name, value.as_ptr(), value.len() as i32) });
+    let open = &socket.0;
+    let set = |(level, name): (i32, i32), value: &[u8]| result(unsafe { setsockopt(socket.handle, level, name, value.as_ptr(), value.len() as i32) });
     unsafe {
-        let word = || get::<i32>(value).to_le_bytes();
-        if size < 4 { return -22; }
+        if size < 4 && !(level == 0 && size > 0) { return -22; }
+        let word = if size < 4 { get::<u8>(value) as i32 } else { get::<i32>(value) };
         match (level, name) {
-            (1, 2) => 0, // Windows already lets a server reuse its port, and its own option means something else.
-            (1, 6) => set(0xffff, 0x20, &word()),
-            (1, 7) => set(0xffff, 0x1001, &word()),
-            (1, 8) => set(0xffff, 0x1002, &word()),
-            (1, 9) => set(0xffff, 8, &word()),
+            (6, _) if socket.is_datagram => NO_SUCH_OPTION,
+            _ if is_remembered(level, name) => { open.remember(level, name, (word != 0) != starts_on(level, name)); 0 }
+            (6, 18) if word < 0 => -22,
+            (1, 3 | 4 | 30) => -92,
+            (1, 13) if size >= 8 => set((0xffff, 0x80), &[word as u16, get::<i32>(value + 4).clamp(0, 65535) as u16].map(u16::to_le_bytes).concat()),
             (1, 20 | 21) if size >= 16 => {
                 let [seconds, micros] = get::<[u64; 2]>(value);
-                let time = (seconds * 1000 + micros.div_ceil(1000)).min(i32::MAX as u64) as i32;
-                set(0xffff, if name == 20 { 0x1006 } else { 0x1005 }, &time.to_le_bytes())
+                if micros >= 1_000_000 { return -33; }
+                let time = (seconds.saturating_mul(1000).saturating_add(micros.div_ceil(1000))).min(i32::MAX as u64) as i32;
+                set((0xffff, if name == 20 { 0x1006 } else { 0x1005 }), &time.to_le_bytes())
             }
-            (6, 1) => set(6, 1, &word()),
-            (6, 4..=6) => set(6, keep_alive(name), &word()),
-            (41, 26) => set(41, 27, &word()),
-            _ => -92,
+            // Joining and leaving a group of receivers.
+            (0, 35 | 36) if size >= 8 => set((0, name as i32 - 23), &get::<[u8; 8]>(value)),
+            (41, 20 | 21) if size >= 20 => set((41, name as i32 - 8), &get::<[u8; 20]>(value)),
+            _ => match option(level, name).map_or(NO_SUCH_OPTION, |to| set(to, &word.to_le_bytes())) {
+                // Linux takes some for every kind of socket, even where they do nothing.
+                NO_SUCH_OPTION if matches!((level, name), (1, 6 | 9)) => { open.remember(level, name, word != 0); 0 }
+                done => done,
+            },
         }
     }
 }
 
 pub unsafe fn get_option(number: u64, level: u64, name: u64, value: u64, size: u64) -> i64 {
-    let socket = socket!(number);
-    let (theirs, ours) = match (level, name) { (1, 3) => (0xffff, 0x1008), (1, 4) => (0xffff, 0x1007), (1, 7) => (0xffff, 0x1001), (1, 6) => (0xffff, 0x20), (1, 8) => (0xffff, 0x1002), (1, 9) => (0xffff, 8), (6, 1) => (6, 1), (6, 4..=6) => (6, keep_alive(name)), (41, 26) => (41, 27), _ => return -92 };
-    let (mut answer, mut length) = (0i32, 4);
+    let (mut answer, mut length) = ([0i32; 4], 4u32);
+    if (level, name) == (6, 11) {
+        return match connection(socket!(number).handle) {
+            Ok(info) => unsafe {
+                let room = get::<u32>(size).min(4 * info.len() as u32);
+                std::ptr::copy_nonoverlapping(info.as_ptr().cast::<u8>(), value as *mut u8, room as usize);
+                put(size, room);
+                0
+            },
+            Err(error) => error,
+        };
+    }
+    if let Some(open) = paired(number) {
+        let Some(pair) = open.object().and_then(|o| o.pair()) else { return -88 };
+        match (level, name) { (1, 3) => answer[0] = pair.kind() as i32, (1, 4) => answer[0] = pair.take_error(), (1, 7 | 8) => answer[0] = crate::pipes::BUFFER as i32, (1, _) => answer[0] = open.remembers(level, name) as i32, _ => return -95 }
+    } else {
+        let socket = socket!(number);
+        let open = &socket.0;
+        let ask = |(level, name): (i32, i32)| {
+            let (mut answer, mut length) = (0i32, 4);
+            let code = unsafe { getsockopt(socket.handle, level, name, (&raw mut answer).cast(), &mut length) };
+            if code == 0 { Ok(answer) } else { Err(error()) }
+        };
+        let found = match (level, name) {
+            (6, _) if socket.is_datagram => Err(-95),
+            _ if is_remembered(level, name) => Ok((open.remembers(level, name) != starts_on(level, name)) as i32),
+            (1, 4) if socket.take_refusal() => Ok(111),
+            (1, 4) => Ok(if socket.is_over.load(SeqCst) && !socket.is_datagram { 0 } else { -socket.failure().unwrap_or(0) as i32 }),
+            (1, 30) if socket.is_datagram => Ok(0),
+            (1, 13) => ask((0xffff, 0x80)).map(|both| { (answer[1], length) = (both >> 16, 8); both & 0xffff }),
+            (1, 20 | 21) => ask((0xffff, if name == 20 { 0x1006 } else { 0x1005 })).map(|ms| { (answer[2], length) = (ms % 1000 * 1000, 16); ms / 1000 }),
+            _ => match option(level, name).map_or(Err(NO_SUCH_OPTION), ask) {
+                Err(NO_SUCH_OPTION) if matches!((level, name), (1, 6 | 9)) => Ok(open.remembers(level, name) as i32),
+                Ok(on) if matches!((level, name), (1, 6 | 9) | (6, 1)) => Ok((on != 0) as i32),
+                other => other,
+            },
+        };
+        answer[0] = match found { Ok(first) => first, Err(error) => return error };
+    }
     unsafe {
-        if getsockopt(socket, theirs, ours, (&raw mut answer).cast(), &mut length) != 0 { return error(); }
-        if (level, name) == (1, 4) { answer = linux_error(answer) as i32; }
-        put(value, answer);
-        put(size, 4u32);
+        let room = get::<u32>(size).min(length);
+        std::ptr::copy_nonoverlapping(answer.as_ptr().cast::<u8>(), value as *mut u8, room as usize);
+        put(size, room);
     }
     0
-}
-
-pub unsafe fn poll(list: u64, count: u64, timeout: i32) -> i64 {
-    unsafe {
-        let mut sockets = Vec::new();
-        let mut ready = 0;
-        for index in 0..count {
-            let at = list + 8 * index;
-            let (number, events) = (get::<i32>(at), get::<i16>(at + 4));
-            put(at + 6, 0i16);
-            match files::find(number as u64) {
-                _ if number < 0 => {}
-                Some(Open::Socket(socket)) => {
-                    let wanted = (events & 1) * 0x100 | (events & 4) << 2;
-                    sockets.push((at, WsaPollFd { socket, events: wanted, revents: 0 }));
-                }
-                Some(_) => { put(at + 6, events & 5); ready += (events & 5 != 0) as i64; }
-                None => { put(at + 6, 0x20i16); ready += 1; }
-            }
-        }
-        if sockets.is_empty() {
-            if ready == 0 { Sleep(timeout as u32); }
-            return ready;
-        }
-        let mut fds: Vec<_> = sockets.iter().map(|s| s.1).collect();
-        if WSAPoll(fds.as_mut_ptr(), fds.len() as u32, if ready > 0 { 0 } else { timeout }) < 0 { return error(); }
-        for ((at, _), fd) in sockets.iter().zip(&fds) {
-            let r = fd.revents;
-            let seen = (r & 0x100 != 0) as i16 | ((r & 0x10 != 0) as i16) << 2 | (r & 1) << 3 | ((r & 2 != 0) as i16) << 4 | ((r & 4 != 0) as i16) << 5;
-            put(at + 6, seen);
-            ready += (seen != 0) as i64;
-        }
-        ready
-    }
 }

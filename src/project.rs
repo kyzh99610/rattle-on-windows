@@ -1,13 +1,14 @@
 //! The commands for a Rattle crate: making one, checking its proofs, and making an `.exe` of it or of its tests.
 
 use crate::steps::*;
-use crate::{setup, testing};
+use crate::{events, foreign, setup, testing, win::*};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 const HELP: &str = "\
 rattle-win setup                      download Rattle's compiler and library, once
+rattle-win setup zig                  download Zig, whose C compiler builds the C code of crates that have some
 rattle-win new FOLDER                 make a small crate to start from
 rattle-win check [FOLDER]             check every proof
 rattle-win build [FOLDER]             check every proof and write an .exe
@@ -16,6 +17,7 @@ rattle-win test [FOLDER] [-- WORD]    prove the #[test] functions and run them, 
 rattle-win watch [FOLDER]             check again each time that you save a file
 rattle-win rattle ARGS                run Rattle's compiler itself
 rattle-win PROGRAM [ARGS]             run a Linux program that Rattle's compiler made
+rattle-win kill PID [SIGNAL]          send TERM or another signal to a running program that waits for it
 
   --release     with build and run: optimize fully, which takes longer
   --unproved    with build, run, test and watch: only compile, in about a second. This checks no proof.
@@ -23,6 +25,9 @@ rattle-win PROGRAM [ARGS]             run a Linux program that Rattle's compiler
 A crate is a folder with src/main.rt, or src/lib.rt for a library, and with specs/, lemmas/ and proofs/ if
 it needs them. Its name is the folder's. If it uses other crates, list their folders in a file `deps.txt`, one on
 each line. Those that only its tests use go in `test-deps.txt`.
+
+C and C++ files go in a folder `c`, and options for them in `c/options.txt`. Rust crates go in `rust-deps.toml`, written
+like Cargo's dependencies. Proofs can't cover such code: a program lists in `axioms.txt` whose contracts it believes.
 
 The toolchain is the folder `toolchain` beside this program, or the one that RATTLE_TOOLCHAIN names. `setup` can
 also take it from a file that you downloaded another way: rattle-win setup FILE";
@@ -52,6 +57,7 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
     Some(match args.first()?.as_str() {
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(0) }
         "--version" | "-V" => { println!("rattle-win {}", env!("CARGO_PKG_VERSION")); Ok(0) }
+        "setup" if matches!(args.len(), 2 | 3) && args[1] == "zig" => setup::setup_zig(args.get(2).map(String::as_str)).map(|()| 0),
         "setup" if args.len() < 3 => setup::setup(args.get(1).map(String::as_str)).map(|()| 0),
         "new" if args.len() == 2 => new(Path::new(&args[1])).map(|()| 0),
         "setup" | "new" => Err(format!("too many or too few words\n\n{HELP}")),
@@ -64,8 +70,25 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
         "test" => request(args, "unproved", true).and_then(|r| test(&r)),
         "watch" => request(args, "unproved", false).and_then(|r| watch(&r)),
         "rattle" => toolchain().and_then(|t| compiler(&t, None).args(&args[1..]).status().map_err(|e| e.to_string())).map(|s| s.code().unwrap_or(1)),
+        "kill" if matches!(args.len(), 2 | 3) => kill(&args[1], args.get(2).map_or("TERM", String::as_str)).map(|()| 0),
         _ => return None,
     })
+}
+
+/// Only reaches programs that run on `rattle-win` and read this signal. Windows' own `taskkill` ends any.
+fn kill(process: &str, signal: &str) -> Result<()> {
+    const MAY_SET: u32 = 2;
+    let name = signal.trim_start_matches('-').to_uppercase();
+    let number = match name.strip_prefix("SIG").unwrap_or(&name) { "HUP" => 1, "INT" => 2, "QUIT" => 3, "USR1" => 10, "USR2" => 12, "TERM" => 15, other => other.parse().unwrap_or(0) };
+    let Ok(id) = process.parse::<u32>() else { return Err(format!("`{process}` isn't the number of a process")) };
+    if !(1..32).contains(&number) { return Err(format!("there is no signal {signal}. Known are HUP, INT, QUIT, USR1, USR2 and TERM")); }
+    unsafe {
+        let event = OpenEventW(MAY_SET, 0, events::event_name(id, number).as_ptr());
+        if event == 0 { return Err(format!("process {id} doesn't wait for this signal. `taskkill /F /PID {id}` ends a program without asking")); }
+        SetEvent(event);
+        CloseHandle(event);
+    }
+    Ok(())
 }
 
 pub fn help() -> &'static str { HELP }
@@ -159,11 +182,37 @@ fn check(folder: &Path) -> Result<()> {
     let crates = crates_of(folder, false)?;
     let build = start(&crates)?;
     prove(&build, &crates)?;
-    let (last, below) = crates.split_last().expect("there is a crate");
+    let last = crates.last().expect("there is a crate");
     if last.is_library { return Ok(()); }
-    build.verdict(last, below, &[], &last.made("verdict"))?;
+    verify(&build, &crates, &last.folder, &[], &last.made("verdict"))?;
     println!("the finished program is verified, after {:.1} s", build.seconds());
     Ok(())
+}
+
+/// Checks the last of these crates as a whole program, and writes it. If it calls foreign code, `listed_in` has the file
+/// that says what to believe about that.
+fn verify(build: &Build, crates: &[Crate], listed_in: &Path, options: &[String], output: &Path) -> Result<()> {
+    let ((last, below), foreign) = (crates.split_last().expect("there is a crate"), foreign::crates_with(crates)?);
+    if foreign.is_empty() { return build.verdict(last, below, options, None, output); }
+    let axioms = foreign::axioms(listed_in, &foreign)?;
+    let image = build.image(crates, &foreign, &build.objects(crates, &[])?)?;
+    build.verdict(last, below, &[options, &axioms].concat(), Some(&image), output)?;
+    let shown = |path: &Path| from(&build.here, path).replace('/', "\\");
+    println!("This proof believes the C and Rust functions that {} names. What they promise is in {}.axioms", shown(&listed_in.join(foreign::AXIOMS)), shown(output));
+    Ok(())
+}
+
+/// Compiles crates and links them, and checks no proof.
+fn compile(build: &Build, crates: &[Crate], release: bool, output: &Path) -> Result<()> {
+    let foreign = foreign::crates_with(crates)?;
+    if foreign.is_empty() { return build.compile_only(crates, &levels(release), output); }
+    link(build, crates, &foreign, &levels(release), output)
+}
+
+fn link(build: &Build, crates: &[Crate], foreign: &[&Crate], options: &[String], output: &Path) -> Result<()> {
+    let objects = build.objects(crates, options)?;
+    let image = if foreign.is_empty() { None } else { Some(build.image(crates, foreign, &objects)?) };
+    build.link(crates.last().expect("there is a crate"), &objects, image.as_deref(), output)
 }
 
 fn levels(release: bool) -> Vec<String> { if release { vec!["-O3".into(), "--whole-program".into()] } else { Vec::new() } }
@@ -171,7 +220,7 @@ fn levels(release: bool) -> Vec<String> { if release { vec!["-O3".into(), "--who
 /// The same, and writes an `.exe`. An unproved one goes in a folder of its own, so that nobody takes it for a proved one.
 fn make(of: &Request) -> Result<PathBuf> {
     let crates = crates_of(&of.folder, false)?;
-    let (last, below) = crates.split_last().expect("there is a crate");
+    let last = crates.last().expect("there is a crate");
     if last.is_library { return Err(format!("{} is a library, so there is no program to make. `check` and `test` are for those.", last.name)); }
     let out = match (of.release, of.unproved) {
         (false, false) => last.out.clone(),
@@ -182,12 +231,12 @@ fn make(of: &Request) -> Result<PathBuf> {
     let (build, program, exe) = (start(&crates)?, out.join(format!("{}.verdict", last.name)), out.join(format!("{}.exe", last.name)));
     if of.unproved {
         let program = out.join(format!("{}.linux", last.name));
-        build.compile_only(&crates, &levels(of.release), &program)?;
+        compile(&build, &crates, of.release, &program)?;
         crate::bundle::write(&program, &exe)?;
         return Ok(exe);
     }
     prove(&build, &crates)?;
-    build.verdict(last, below, &levels(of.release), &program)?;
+    verify(&build, &crates, &last.folder, &levels(of.release), &program)?;
     println!("the finished program is verified, after {:.1} s", build.seconds());
     crate::bundle::write(&program, &exe)?;
     Ok(exe)
@@ -220,17 +269,18 @@ fn test(of: &Request) -> Result<i32> {
         let harness = Crate { folder: sources.join(if has_proofs { "" } else { "none" }), ..harness };
         if of.unproved {
             let program = harness.made("unproved");
-            build.compile_and_link(&[&crates[..], &[harness]].concat(), &program)?;
+            link(&build, &[&crates[..], &[harness]].concat(), &foreign::crates_with(&crates)?, &[], &program)?;
             programs.push(program);
         } else {
             let program = harness.made("verdict");
             let options = if has_proofs { vec!["--if-io-tests".to_string(), from(&build.here, &tested.made("rti"))] } else { Vec::new() };
             build.check(&harness, &crates, &options)?;
-            build.verdict(&harness, &crates, &options, &program)?;
+            verify(&build, &[&crates[..], &[harness]].concat(), &tested.folder, &options, &program)?;
             programs.push(program);
         }
     }
     println!("{}, after {:.1} s", if of.unproved { "the tests are compiled, and nothing is proved" } else { "the programs that run the tests are verified" }, build.seconds());
+    drop(build);
     testing::run(&list, &programs, of.rest)
 }
 
@@ -238,8 +288,8 @@ fn test(of: &Request) -> Result<i32> {
 fn times(folder: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
     let folders = crates_of(folder, false).map_or_else(|_| vec![folder.to_path_buf()], |all| all.into_iter().map(|c| c.folder).collect());
     let files = folders.iter().flat_map(|f| {
-        let inside = ["src", "specs", "lemmas", "proofs"].into_iter().flat_map(|part| files_in(&f.join(part)).unwrap_or_default());
-        inside.map(|file| file.1).chain([f.join("deps.txt")]).collect::<Vec<_>>()
+        let inside = ["src", "specs", "lemmas", "proofs", "c"].into_iter().flat_map(|part| files_in(&f.join(part)).unwrap_or_default());
+        inside.map(|file| file.1).chain(["deps.txt", foreign::AXIOMS, foreign::RUST_DEPS].map(|list| f.join(list))).collect::<Vec<_>>()
     });
     files.map(|file| { let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok(); (file, time) }).collect()
 }
@@ -250,7 +300,7 @@ fn watch(of: &Request) -> Result<i32> {
         let (build, (last, below)) = (start(&crates)?, crates.split_last().expect("there is a crate"));
         if of.unproved {
             if last.is_library { return Err("with --unproved, `watch` is only for programs".into()); }
-            build.compile_only(&crates, &[], &last.out.join("unproved").join(format!("{}.linux", last.name)))?;
+            compile(&build, &crates, false, &last.out.join("unproved").join(format!("{}.linux", last.name)))?;
             println!("{} compiles, after {:.1} s. Nothing is proved.", last.name, build.seconds());
             return Ok(());
         }

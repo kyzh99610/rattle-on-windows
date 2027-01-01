@@ -49,7 +49,11 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
 
     let (mut sites, mut unclear) = (Vec::new(), 0);
     let mut found = rewrite::Found::default();
-    let functions = if links_c { rewrite::functions(file).ok_or("this program links C and has lost its symbol table, so its code can't be told from its data")? } else { Vec::new() };
+    let functions = match rewrite::functions(file) {
+        Some(all) => all,
+        None if links_c => return Err("this program links C and has lost its symbol table, so its code can't be told from its data".into()),
+        None => Vec::new(),
+    };
     for s in segments.iter().filter(|s| s.flags & 1 != 0) {
         let code = usize::try_from(s.offset).ok().and_then(|at| file.get(at..at.checked_add(s.in_file as usize)?)).ok_or("the file is cut short")?;
         // Rattle's own part makes all its calls in the one way that `find_calls` knows.
@@ -91,7 +95,7 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     set_rights(base + size, stubs, PAGE_EXECUTE_READ)?;
     unsafe { FlushInstructionCache(GetCurrentProcess(), base as *const _, (size + stubs) as usize) };
     START.store(base, Relaxed);
-    let summary = if links_c {
+    let summary = if !functions.is_empty() {
         format!("{} system calls and {} uses of the thread pointer redirected, {} calls that trap, {unclear} look-alikes left alone", sites.len() + found.calls, found.accesses, found.traps.len())
     } else {
         format!("{} system calls redirected, {unclear} look-alikes left alone", sites.len())

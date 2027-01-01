@@ -1,41 +1,194 @@
 //! Files, folders and the numbers that Linux programs know them by.
 
 use crate::calls::{get, put};
-use crate::{net, system, win::*};
-use std::collections::HashMap;
-use std::ffi::CStr;
+use crate::events::{self, Epoll, Object, OUT};
+use crate::pipes::{self, End};
+use crate::{locks, net, system, win::*};
+use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::sync::{LazyLock, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-#[derive(Clone, Copy)]
-pub enum Open { File { handle: Handle, appends: bool }, Socket(usize) }
+pub enum What {
+    File(Handle),
+    Socket(net::Socket),
+    Object(Box<dyn Object>),
+    Epoll(Epoll),
+}
 
-static TABLE: LazyLock<Mutex<Vec<Option<Open>>>> = LazyLock::new(|| {
-    Mutex::new((0..3).map(|i| Some(Open::File { handle: unsafe { GetStdHandle((-10i32 - i) as u32) }, appends: false })).collect())
-});
+/// What a number stands for. Several numbers can share it, with one position and one set of flags.
+pub struct Description {
+    pub what: What,
+    /// Whether it reads or writes, `O_APPEND` and `O_NONBLOCK`, as `F_GETFL` tells them.
+    status: AtomicU32,
+    /// Counts when a socket may have become ready again.
+    news: [AtomicU32; 2],
+    /// Takes over the reading of a console or a pipe of Windows once somebody waits for it.
+    pump: OnceLock<End>,
+    /// What is left to tell of a folder that is being listed.
+    list: Mutex<Option<Vec<Entry>>>,
+    /// Options of a socket that Windows doesn't keep.
+    options: AtomicU32,
+}
+
+pub type Open = Arc<Description>;
 
 const EBADF: i64 = -9;
+const EINVAL: i64 = -22;
 const ESPIPE: i64 = -29;
+const ENOENT: i64 = -2;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
+const EEXIST: i64 = -17;
+const WRITES_ONLY: u32 = 1;
+const APPENDS: u32 = 0o2000;
+pub const NONBLOCKING: u32 = 0o4000;
+const LARGE: u32 = 0o10_0000;
+/// For a number that only stands for a place, and that nothing can be read from or written to.
+const PLACE: u32 = 0o1000_0000;
+const CLOSES_ON_EXEC: u64 = 0o200_0000;
+/// Stands for the current folder where a call takes the number of one.
+pub const HERE: u64 = -100i64 as u64;
 
-pub fn find(number: u64) -> Option<Open> { *TABLE.lock().unwrap().get(number as u32 as usize)? }
+impl Description {
+    pub fn status(&self) -> u32 { self.status.load(SeqCst) }
+    fn pipe(&self) -> Option<&End> { self.object()?.pipe() }
+    pub fn object(&self) -> Option<&dyn Object> { match &self.what { What::Object(object) => Some(&**object), _ => None } }
 
-pub fn add(open: Open) -> i64 {
+    /// Something was read from a socket (0) or didn't fit into it (1), so its next event is a new one.
+    pub fn tell(&self, which: usize) { self.news[which].fetch_add(1, SeqCst); }
+    pub fn news(&self) -> [u32; 2] { [0, 1].map(|i| self.news[i].load(SeqCst)) }
+
+    pub fn remember(&self, level: u64, name: u64, is_on: bool) {
+        let bit = 1 << ((level * 5 + name) % 32);
+        if is_on { self.options.fetch_or(bit, SeqCst) } else { self.options.fetch_and(!bit, SeqCst) };
+    }
+    pub fn remembers(&self, level: u64, name: u64) -> bool { self.options.load(SeqCst) >> ((level * 5 + name) % 32) & 1 != 0 }
+
+    /// What it is ready for and how often that changed, where this process knows.
+    pub fn state(&self) -> Option<(u32, [u32; 2])> {
+        match &self.what {
+            What::Object(object) => Some((object.ready(), object.news())),
+            _ => self.pump.get().map(|pump| (pump.ready() | OUT, pump.news())),
+        }
+    }
+
+    /// Names this opened file among the owners of locks.
+    fn owner(&self) -> u64 { self as *const _ as u64 }
+
+    /// What a lock is on. Programs can lock a pipe or a socket too, if they like.
+    fn to_lock(&self) -> locks::File {
+        const OTHER: u32 = u32::MAX;
+        let of_this = |at: u64| [OTHER - std::process::id(), (at >> 32) as u32, at as u32];
+        match &self.what {
+            What::File(handle) => identity(*handle).unwrap_or(of_this(*handle as u64)),
+            What::Object(object) => match (object.pipe(), object.pair()) {
+                (Some(pipe), _) => of_this(pipe.place()),
+                (_, Some(pair)) => of_this(pair as *const _ as u64),
+                // Linux has only one file for all others.
+                _ => [OTHER, 0, 0],
+            },
+            What::Socket(_) => of_this(self.owner()),
+            What::Epoll(_) => [OTHER, 0, 0],
+        }
+    }
+
+    pub fn pump(&self, starts: bool) -> Option<&End> {
+        let What::File(handle) = self.what else { return None };
+        const PIPE: u32 = 3;
+        if !starts || self.pump.get().is_some() || unsafe { GetFileType(handle) } != PIPE && !is_console(handle) { return self.pump.get(); }
+        Some(self.pump.get_or_init(|| events::pump(handle)))
+    }
+}
+
+impl Drop for Description {
+    fn drop(&mut self) {
+        locks::forget(|| self.to_lock(), self.owner());
+        match self.what {
+            // The pump still reads from it, and closes it in the end.
+            What::File(_) if self.pump.get().is_some() => {}
+            What::File(handle) => unsafe { CloseHandle(handle); },
+            What::Socket(ref socket) => unsafe { closesocket(socket.handle); },
+            _ => {}
+        }
+    }
+}
+
+/// Each open number, and whether a new program would lose it.
+type Table = Vec<Option<(Open, bool)>>;
+
+static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
+    Mutex::new((0..3).map(|i| Some((describe_new(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
+});
+const MOST_NUMBERS: usize = 1 << 20;
+
+fn describe_new(what: What, status: u32) -> Open {
+    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into() })
+}
+
+/// What the number stands for, even if it's only a place.
+fn find_any(number: u64) -> Option<Open> { Some(TABLE.lock().unwrap().get(number as u32 as usize)?.as_ref()?.0.clone()) }
+
+pub fn find(number: u64) -> Option<Open> { find_any(number).filter(|o| o.status() & PLACE == 0) }
+
+/// Whether a number is in use, be it only for a place.
+pub fn is_taken(number: u64) -> bool { find_any(number).is_some() }
+
+#[derive(PartialEq, Clone, Copy)]
+enum Kind { File, Folder, Device, Stream, Other }
+
+impl Description {
+    pub fn reads(&self) -> bool { self.status() & (3 | PLACE) != WRITES_ONLY && self.status() & PLACE == 0 }
+    pub fn writes(&self) -> bool { self.status() & 3 != 0 }
+
+    fn kind(&self) -> Kind {
+        match &self.what {
+            What::File(handle) => match unsafe { GetFileType(*handle) } {
+                1 => if is_folder(*handle) { Kind::Folder } else { Kind::File },
+                2 if !is_console(*handle) => Kind::Device,
+                _ => Kind::Stream,
+            },
+            What::Object(object) if object.mode() >> 12 == 2 => Kind::Device,
+            What::Object(object) if matches!(object.mode() >> 12, 1 | 0o14) => Kind::Stream,
+            What::Socket(_) => Kind::Stream,
+            _ => Kind::Other,
+        }
+    }
+
+    /// Whether something can be read or written at a place in it.
+    fn has_places(&self) -> bool { matches!(self.kind(), Kind::File | Kind::Folder | Kind::Device) }
+
+    /// Whether Linux can move its content without the program seeing it. `/dev/null` can't.
+    fn is_sendable(&self) -> bool { !matches!(self.kind(), Kind::Folder | Kind::Other) && !(self.kind() == Kind::Device && matches!(self.what, What::File(_))) }
+
+    /// Whether it can be waited for, as with `epoll`. A file is always ready.
+    pub fn is_waited_for(&self) -> bool { !self.has_places() }
+}
+
+fn is_folder(handle: Handle) -> bool {
+    let mut info = FileInfo::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) != 0 && info.attributes & 0x10 != 0 }
+}
+
+fn place(open: Open, from: usize, closes: bool) -> i64 {
+    if from >= MOST_NUMBERS { return EINVAL; }
     let mut table = TABLE.lock().unwrap();
-    let free = table.iter().position(Option::is_none).unwrap_or(table.len());
-    if free == table.len() { table.push(None); }
-    table[free] = Some(open);
+    let free = (from..table.len()).find(|&i| table[i].is_none()).unwrap_or(table.len().max(from));
+    if free >= table.len() { table.resize_with(free + 1, || None); }
+    table[free] = Some((open, closes));
     free as i64
 }
 
-fn file(number: u64) -> Result<(Handle, bool), i64> {
-    match find(number) { Some(Open::File { handle, appends }) => Ok((handle, appends)), Some(_) => Err(-22), None => Err(EBADF) }
-}
+pub fn add(what: What, status: u32, closes: bool) -> i64 { place(describe_new(what, status), 0, closes) }
 
-macro_rules! handle { ($number:expr) => { match file($number) { Ok((handle, _)) => handle, Err(error) => return error } } }
+macro_rules! open { ($number:expr) => { match find($number) { Some(open) => open, None => return EBADF } } }
+macro_rules! any { ($number:expr) => { match find_any($number) { Some(open) => open, None => return EBADF } } }
+macro_rules! handle { ($open:expr) => { match $open.what { What::File(handle) => handle, _ => return EINVAL } } }
 
 fn error() -> i64 {
     match unsafe { GetLastError() } {
-        2 | 3 | 53 | 123 | 161 => -2,
+        2 | 3 | 53 | 123 | 161 | 206 => -2,
         5 | 19 | 32 | 33 => -13,
         6 => EBADF,
         8 | 14 => -12,
@@ -45,6 +198,9 @@ fn error() -> i64 {
         112 => -28,
         145 => -39,
         267 => -20,
+        998 => -14,
+        // It's mapped into memory.
+        1224 => -26,
         _ => -5,
     }
 }
@@ -53,31 +209,80 @@ fn result(ok: i32) -> i64 { if ok != 0 { 0 } else { error() } }
 
 fn most(size: u64) -> u32 { size.min(0x7fff_f000) as u32 }
 
-pub unsafe fn read(number: u64, to: u64, size: u64) -> i64 {
-    let handle = match find(number) {
-        Some(Open::File { handle, .. }) => handle,
-        Some(Open::Socket(_)) => return unsafe { net::receive_from(number, to, size, 0, 0, 0) },
-        None => return EBADF,
-    };
+fn is_console(handle: Handle) -> bool { unsafe { GetConsoleMode(handle, &mut 0) != 0 } }
+
+/// Reads from the keyboard as Linux does: in UTF-8 and without `\r`. Windows' own way loses all but English.
+fn read_console(handle: Handle, to: &mut [u8]) -> i64 {
+    static LEFT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let mut left = LEFT.lock().unwrap();
+    if left.is_empty() {
+        let (mut text, mut size) = ([0u16; 4096], 0);
+        if unsafe { ReadConsoleW(handle, text.as_mut_ptr(), text.len() as u32, &mut size, std::ptr::null()) } == 0 { return error(); }
+        const CONTROL_Z: u16 = 26;
+        if text[0] == CONTROL_Z { return 0; }
+        *left = String::from_utf16_lossy(&text[..size as usize]).replace("\r\n", "\n").into_bytes();
+    }
+    let size = left.len().min(to.len());
+    to[..size].copy_from_slice(&left[..size]);
+    left.drain(..size);
+    size as i64
+}
+
+pub fn read_handle(handle: Handle, to: &mut [u8]) -> i64 {
+    if is_console(handle) { return read_console(handle, to); }
     let mut done = 0;
-    if unsafe { ReadFile(handle, to as *mut u8, most(size), &mut done, std::ptr::null_mut()) } != 0 { return done as i64; }
+    if unsafe { ReadFile(handle, to.as_mut_ptr(), most(to.len() as u64), &mut done, std::ptr::null_mut()) } != 0 { return done as i64; }
     match error() { -32 => 0, error => error } // The other end of a pipe closed.
 }
 
+pub unsafe fn read(number: u64, to: u64, size: u64) -> i64 {
+    let open = open!(number);
+    if !open.reads() { return EBADF; }
+    let to_slice = || unsafe { std::slice::from_raw_parts_mut(if size == 0 { std::ptr::dangling_mut() } else { to as *mut u8 }, size as usize) };
+    let waits = open.status() & NONBLOCKING == 0;
+    match &open.what {
+        What::File(handle) => match open.pump(!waits) {
+            Some(pump) => events::read(pump, to_slice(), waits),
+            None => match read_handle(*handle, to_slice()) { 0.. if size == 0 && is_folder(*handle) => EISDIR, error if error < 0 && is_folder(*handle) => EISDIR, done => done },
+        },
+        What::Socket(_) if size == 0 => 0,
+        What::Socket(_) => unsafe { net::receive_from(number, to, size, 0, 0, 0) },
+        What::Object(object) => events::read(&**object, to_slice(), waits),
+        What::Epoll(_) => EINVAL,
+    }
+}
+
+/// Whether a program hears of it by a signal when nobody reads what it writes there.
+pub fn signals_end(number: u64) -> bool {
+    find(number).is_some_and(|open| match &open.what {
+        What::Socket(socket) => !socket.is_datagram,
+        What::Object(object) => object.pair().is_none_or(|pair| pair.kind() == crate::pipes::Kind::Stream),
+        _ => true,
+    })
+}
+
 pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
-    let (handle, appends) = match find(number) {
-        Some(Open::File { handle, appends }) => (handle, appends),
-        Some(Open::Socket(_)) => return unsafe { net::send_to(number, from, size, 0, 0, 0) },
-        None => return EBADF,
+    let open = open!(number);
+    if !open.writes() { return EBADF; }
+    let status = open.status();
+    let handle = match &open.what {
+        What::File(handle) => *handle,
+        What::Socket(_) => return unsafe { net::send_to(number, from, size, 0, 0, 0) },
+        What::Object(object) => {
+            let from = if size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(from as *const u8, size as usize) } };
+            return events::write(&**object, from, status & NONBLOCKING == 0);
+        }
+        What::Epoll(_) => return EINVAL,
     };
     let (mut done, mut end) = (0, Overlapped { offset: u64::MAX, ..Default::default() });
-    let at = if appends { &mut end as *mut _ } else { std::ptr::null_mut() };
+    let at = if status & APPENDS != 0 { &mut end as *mut _ } else { std::ptr::null_mut() };
     if unsafe { WriteFile(handle, from as *const u8, most(size), &mut done, at) } != 0 { done as i64 } else { error() }
 }
 
 /// Windows moves the file's position even for these, so it is put back.
 unsafe fn in_place(number: u64, run: impl FnOnce(Handle) -> i64) -> i64 {
-    let handle = handle!(number);
+    let open = open!(number);
+    let What::File(handle) = open.what else { return ESPIPE };
     let mut before = 0;
     unsafe {
         if GetFileType(handle) != 1 || SetFilePointerEx(handle, 0, &mut before, 1) == 0 { return ESPIPE; }
@@ -89,6 +294,15 @@ unsafe fn in_place(number: u64, run: impl FnOnce(Handle) -> i64) -> i64 {
 
 pub unsafe fn read_at(number: u64, to: u64, size: u64, offset: u64) -> i64 {
     let (mut done, mut at) = (0, Overlapped { offset, ..Default::default() });
+    if offset > i64::MAX as u64 { return EINVAL; }
+    let open = open!(number);
+    match open.kind() {
+        _ if !open.has_places() => return ESPIPE,
+        _ if !open.reads() => return EBADF,
+        Kind::Folder => return EISDIR,
+        Kind::Device => return unsafe { read(number, to, size) },
+        _ => {}
+    }
     unsafe {
         in_place(number, |handle| {
             if ReadFile(handle, to as *mut u8, most(size), &mut done, &mut at) != 0 { return done as i64; }
@@ -98,21 +312,32 @@ pub unsafe fn read_at(number: u64, to: u64, size: u64, offset: u64) -> i64 {
 }
 
 pub unsafe fn write_at(number: u64, from: u64, size: u64, offset: u64) -> i64 {
+    if offset > i64::MAX as u64 { return EINVAL; }
+    let open = open!(number);
+    match open.kind() {
+        _ if !open.has_places() => return ESPIPE,
+        _ if !open.writes() => return EBADF,
+        Kind::Device => return unsafe { write(number, from, size) },
+        _ => {}
+    }
+    // As on Linux, a file that appends does so here too.
+    let offset = if open.status() & APPENDS != 0 { u64::MAX } else { offset };
     let (mut done, mut at) = (0, Overlapped { offset, ..Default::default() });
     unsafe { in_place(number, |handle| if WriteFile(handle, from as *const u8, most(size), &mut done, &mut at) != 0 { done as i64 } else { error() }) }
 }
 
-pub unsafe fn vectored(list: u64, count: u64, mut each: impl FnMut(u64, u64) -> i64) -> i64 {
-    unsafe { vectored_at(list, count, 0, |at, size, _| each(at, size)) }
+unsafe fn parts(list: u64, count: u64) -> Result<Vec<[u64; 2]>, i64> {
+    if count > 1024 { return Err(EINVAL); }
+    let parts: Vec<[u64; 2]> = (0..count).map(|index| unsafe { get(list + 16 * index) }).collect();
+    if parts.iter().any(|p| p[1] > i64::MAX as u64) { Err(EINVAL) } else { Ok(parts) }
 }
 
-pub unsafe fn vectored_at(list: u64, count: u64, offset: u64, mut each: impl FnMut(u64, u64, u64) -> i64) -> i64 {
-    if count > 1024 { return -22; }
+/// Runs something for each part until one isn't done whole.
+fn one_by_one(parts: &[[u64; 2]], skips_empty: bool, mut each: impl FnMut(u64, u64, u64) -> i64) -> i64 {
     let mut total = 0;
-    for index in 0..count {
-        let [at, size] = unsafe { get::<[u64; 2]>(list + 16 * index) };
-        if size == 0 { continue; }
-        let done = each(at, size, offset.wrapping_add(total as u64));
+    for &[at, size] in parts {
+        if size == 0 && skips_empty { continue; }
+        let done = each(at, size, total as u64);
         if done < 0 { return if total > 0 { total } else { done }; }
         total += done;
         if (done as u64) < size { break; }
@@ -120,11 +345,64 @@ pub unsafe fn vectored_at(list: u64, count: u64, offset: u64, mut each: impl FnM
     total
 }
 
+/// `readv`. All but files take the parts as one, which matters where messages stay apart or where a call waits.
+pub unsafe fn read_parts(number: u64, list: u64, count: u64) -> i64 {
+    let open = open!(number);
+    if !open.reads() { return EBADF; }
+    unsafe {
+        let parts = match parts(list, count) { Ok(parts) => parts, Err(error) => return error };
+        let size: u64 = parts.iter().map(|p| p[1]).sum();
+        if size == 0 { return 0; }
+        if open.has_places() { return one_by_one(&parts, true, |at, size, _| read(number, at, size)); }
+        let mut all = vec![0u8; size.min(1 << 20) as usize];
+        let got = read(number, all.as_mut_ptr() as u64, all.len() as u64);
+        let mut left = &all[..got.max(0) as usize];
+        for [at, size] in parts {
+            let (part, rest) = left.split_at(left.len().min(size as usize));
+            std::ptr::copy_nonoverlapping(part.as_ptr(), at as *mut u8, part.len());
+            left = rest;
+        }
+        got
+    }
+}
+
+/// `writev`.
+pub unsafe fn write_parts(number: u64, list: u64, count: u64) -> i64 {
+    let open = open!(number);
+    if !open.writes() { return EBADF; }
+    unsafe {
+        let parts = match parts(list, count) { Ok(parts) => parts, Err(error) => return error };
+        let size: u64 = parts.iter().map(|p| p[1]).sum();
+        if size == 0 { return 0; }
+        if open.has_places() || open.kind() == Kind::Other || size > 1 << 20 { return one_by_one(&parts, open.kind() != Kind::Other, |at, size, _| write(number, at, size)); }
+        let mut all = Vec::with_capacity(size as usize);
+        for [at, size] in parts { if size > 0 { all.extend_from_slice(std::slice::from_raw_parts(at as *const u8, size as usize)); } }
+        write(number, all.as_ptr() as u64, size)
+    }
+}
+
+/// `preadv` and `pwritev`.
+pub unsafe fn parts_at(number: u64, list: u64, count: u64, offset: u64, run: unsafe fn(u64, u64, u64, u64) -> i64) -> i64 {
+    if offset > i64::MAX as u64 { return EINVAL; }
+    let _ = open!(number);
+    match unsafe { parts(list, count) } { Ok(parts) => one_by_one(&parts, true, |at, size, done| unsafe { run(number, at, size, offset + done) }), Err(error) => error }
+}
+
 /// `/c/Users` is `C:\Users`, and `/tmp` is the user's folder for temporary files. Windows paths and relative ones
-/// work as they are.
-unsafe fn path(at: u64) -> Result<Vec<u16>, i64> {
-    let text = unsafe { CStr::from_ptr(at as *const _) }.to_str().map_err(|_| -2i64)?;
-    if text.is_empty() { return Err(-2); }
+/// work as they are. A relative one starts at `folder`.
+unsafe fn path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
+    unsafe {
+        let name = plain_path(folder, at)?;
+        if ending(at).1 && exists(&name) == Some(false) { return Err(ENOTDIR); }
+        Ok(name)
+    }
+}
+
+/// The same for what may not exist yet, where a slash at the end says nothing.
+unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
+    if at == 0 { return Err(-14); }
+    let text = unsafe { CStr::from_ptr(at as *const _) }.to_str().map_err(|_| ENOENT)?;
+    if text.is_empty() { return Err(ENOENT); }
     let bytes = text.as_bytes();
     let text = match bytes {
         b"/dev/null" => "NUL".to_string(),
@@ -135,11 +413,76 @@ unsafe fn path(at: u64) -> Result<Vec<u16>, i64> {
         [b'/', b't', b'm', b'p', rest @ ..] if matches!(rest.first(), None | Some(b'/')) => {
             format!("{}{}", std::env::temp_dir().to_string_lossy().trim_end_matches('\\'), &text[4..])
         }
-        _ => text.to_string(),
+        [b'/' | b'\\', ..] | [_, b':', ..] => text.to_string(),
+        _ if folder as i32 == HERE as i32 => text.to_string(),
+        _ => {
+            let open = find_any(folder).ok_or(EBADF)?;
+            let What::File(handle) = open.what else { return Err(ENOTDIR) };
+            if open.kind() != Kind::Folder { return Err(ENOTDIR); }
+            // A folder that was deleted while it's open has a name like this.
+            let full = full_name(handle).filter(|full| !full.contains(r"\$Extend\$Deleted\")).ok_or(ENOENT)?;
+            format!("{full}\\{text}")
+        }
     };
-    let name: Vec<u16> = text.replace('/', "\\").encode_utf16().chain([0]).collect();
+    let mut text = text.replace('/', "\\");
+    while text.len() > 1 && text.ends_with('\\') && !text.ends_with(":\\") { text.pop(); }
+    // Windows takes `a\..` for nothing at all, even if there is no `a`.
+    for (at, _) in text.match_indices("\\..").filter(|(at, _)| matches!(text.as_bytes().get(at + 3), None | Some(b'\\'))) {
+        let before: Vec<u16> = text[..at].encode_utf16().chain([0]).collect();
+        match exists(&before) { Some(true) => {} Some(false) => return Err(ENOTDIR), None if at == 0 => {} None => return Err(missing(&before)) }
+    }
+    let name: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let length = name.len() + std::env::current_dir().map_or(0, |d| d.as_os_str().len());
     Ok(if length < 240 || text.starts_with("\\\\") || text == "NUL" { name } else { long_path(&name).unwrap_or(name) })
+}
+
+/// The last part of a name as the program wrote it, and whether a slash follows.
+unsafe fn ending<'a>(at: u64) -> (&'a [u8], bool) {
+    let text = unsafe { CStr::from_ptr(at as *const _) }.to_bytes();
+    let end = text.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
+    (text[..end].rsplit(|&b| b == b'/').next().unwrap_or(b""), end < text.len())
+}
+
+/// Whether a name ends in `.` or `..`, which many calls refuse.
+unsafe fn ends_in_dots(at: u64) -> bool { matches!(unsafe { ending(at) }.0, b"." | b"..") }
+
+/// Whether something has this name, and whether it's a folder.
+fn exists(name: &[u16]) -> Option<bool> { Some(unsafe { GetFileAttributesW(name.as_ptr()) }).filter(|&a| a != u32::MAX).map(|a| a & 0x10 != 0) }
+
+fn name_error(name: &[u16]) -> i64 { match error() { ENOENT => missing(name), other => other } }
+
+/// Windows only says that a name leads nowhere. Linux tells apart whether a file stands where a folder should, and
+/// whether a part of the name is longer than any can be.
+fn missing(name: &[u16]) -> i64 {
+    let (mut path, mut is_long) = (as_path(name), false);
+    loop {
+        is_long = match path.file_name() { Some(last) => last.encode_wide().count() > 255, None => is_long };
+        if !path.pop() || path.as_os_str().is_empty() { break; }
+        if let Ok(found) = path.metadata() { if !found.is_dir() { return ENOTDIR; } break; }
+    }
+    if is_long { -36 } else { ENOENT }
+}
+
+/// What is wrong with the folder that a name is in, if something is.
+fn folder_error(name: &[u16]) -> Option<i64> {
+    let folder = as_path(name).parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf();
+    let folder: Vec<u16> = folder.into_os_string().encode_wide().chain([0]).collect();
+    match exists(&folder) { Some(true) => None, Some(false) => Some(ENOTDIR), None => Some(missing(&folder)) }
+}
+
+/// A file that Linux has in `/dev`. None of them can be changed by a program that has no special rights.
+unsafe fn is_device(at: u64) -> bool { at != 0 && matches!(unsafe { CStr::from_ptr(at as *const _) }.to_bytes(), b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom") }
+
+/// The text of a file that only Linux has.
+unsafe fn text_of(at: u64) -> Option<String> { if at == 0 { None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok().and_then(system::text) } }
+
+fn as_path(name: &[u16]) -> PathBuf { OsString::from_wide(&name[..name.len() - 1]).into() }
+
+/// Where an open file or folder is now.
+fn full_name(handle: Handle) -> Option<String> {
+    let mut name = vec![0u16; 32768];
+    let length = unsafe { GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, 0) } as usize;
+    if length == 0 || length >= name.len() { None } else { String::from_utf16(&name[..length]).ok() }
 }
 
 /// Windows only takes paths over 260 characters in this form.
@@ -150,32 +493,67 @@ fn long_path(name: &[u16]) -> Option<Vec<u16>> {
     Some("\\\\?\\".encode_utf16().chain(full[..length].iter().copied()).chain([0]).collect())
 }
 
-macro_rules! path { ($at:expr) => { match path($at) { Ok(path) => path, Err(error) => return error } } }
+macro_rules! path { ($folder:expr, $at:expr) => { match path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
+macro_rules! plain_path { ($folder:expr, $at:expr) => { match plain_path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
 
-pub unsafe fn open(name: u64, flags: u64) -> i64 {
+pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
     const SHARE_ALL: u32 = 7;
     const ALLOW_FOLDERS: u32 = 0x0200_0000;
+    const ONLY_FOLDERS: u64 = 0o20_0000;
+    const NOT_THROUGH_LINKS: u64 = 0o40_0000;
+    const NAMELESS: u64 = 0o2000_0000;
+    /// These are for opening only, and nobody asks for them later.
+    const PASSING: u64 = 0o1700 | CLOSES_ON_EXEC;
+    let is_place = flags & PLACE as u64 != 0;
+    let flags = if is_place { flags & (PLACE as u64 | ONLY_FOLDERS | NOT_THROUGH_LINKS | CLOSES_ON_EXEC) } else { flags };
+    let (creates, fresh, empties, wants_folder) = (flags & 0o100 != 0, flags & 0o200 != 0, flags & 0o1000 != 0, flags & ONLY_FOLDERS != 0);
+    if flags & NAMELESS != 0 { return -95; }
+    if creates && wants_folder { return EINVAL; }
     unsafe {
-        if let Some(text) = CStr::from_ptr(name as *const _).to_str().ok().and_then(system::text) { return passing(&text); }
-        let name = path!(name);
-        let access = match flags & 3 { 0 => 0x8000_0000, 1 => 0x4000_0000, _ => 0xc000_0000 };
-        let (creates, fresh, empties) = (flags & 0o100 != 0, flags & 0o200 != 0, flags & 0o1000 != 0);
-        let how = match (creates, fresh, empties) { (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
+        let status = (flags & !PASSING) as u32 | LARGE;
+        let closes = flags & CLOSES_ON_EXEC != 0;
+        if name == 0 { return -14; }
+        if let Ok(text) = CStr::from_ptr(name as *const _).to_str() {
+            let (own, device) = (system::text(text), system::device(text));
+            if own.is_some() || device.is_some() || is_device(name) {
+                if creates && fresh { return EEXIST; }
+                if wants_folder { return ENOTDIR; }
+                if own.is_some() && flags & 3 != 0 { return -13; }
+            }
+            if let Some(text) = own { return passing(&text, 0, closes); }
+            if let Some(device) = device { return add(What::Object(device), status, closes); }
+            let number = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/")).and_then(|n| n.parse().ok());
+            let number = number.or(match text { "/dev/stdin" => Some(0), "/dev/stdout" => Some(1), "/dev/stderr" => Some(2), _ => None });
+            if let Some(number) = number { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
+        }
+        let (at, name) = (name, if creates { plain_path!(folder, name) } else { path!(folder, name) });
+        if creates && (ending(at).1 || ends_in_dots(at)) { return folder_error(&name).unwrap_or(if fresh && !ending(at).1 { EEXIST } else { EISDIR }); }
+        if flags & NOT_THROUGH_LINKS != 0 && !is_place && std::fs::read_link(as_path(&name)).is_ok() { return -40; }
+        // Linux also empties a file that is only opened for reading.
+        let access = match flags & 3 { _ if is_place => 0, 0 if !empties => 0x8000_0000, 1 => 0x4000_0000, _ => 0xc000_0000 };
+        let how = match (creates, fresh, empties) { _ if is_device(at) => 3, (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
         let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, ALLOW_FOLDERS, 0);
-        if handle == INVALID { return error(); }
-        if flags & 0o20_0000 != 0 {
-            let mut info = FileInfo::default();
-            if GetFileInformationByHandle(handle, &mut info) == 0 || info.attributes & 0x10 == 0 {
+        if handle == INVALID {
+            let error = name_error(&name);
+            let is_written = creates || flags & 3 != 0 || empties;
+            return if !(creates && fresh) && is_written && exists(&name) == Some(true) { EISDIR } else { error };
+        }
+        if wants_folder || creates || empties || flags & 3 != 0 {
+            let is_folder = is_folder(handle);
+            if is_folder && flags & 3 != 0 || is_folder && (creates || empties) || !is_folder && wants_folder {
                 CloseHandle(handle);
-                return -20;
+                return if is_folder { EISDIR } else { ENOTDIR };
             }
         }
-        add(Open::File { handle, appends: flags & 0o2000 != 0 })
+        add(What::File(handle), status, closes)
     }
 }
 
+/// For a file that Linux has in memory only. It counts no names for it.
+const HAS_NO_NAME: u32 = 1 << 31;
+
 /// Opens a file with this text that is gone once it's closed.
-fn passing(text: &str) -> i64 {
+pub fn passing(text: &str, status: u32, closes: bool) -> i64 {
     let folder: Vec<u16> = std::env::temp_dir().into_os_string().encode_wide().chain([0]).collect();
     let mut name = [0u16; 300];
     unsafe {
@@ -188,66 +566,156 @@ fn passing(text: &str) -> i64 {
             CloseHandle(handle);
             return -5;
         }
-        add(Open::File { handle, appends: false })
+        let number = add(What::File(handle), status | LARGE, closes);
+        if let Some(open) = find(number as u64) { open.options.store(HAS_NO_NAME, SeqCst); }
+        number
     }
 }
 
-pub unsafe fn close(number: u64) -> i64 {
-    LISTS.lock().unwrap().remove(&(number as u32));
+pub fn close(number: u64) -> i64 {
     let taken = TABLE.lock().unwrap().get_mut(number as u32 as usize).and_then(Option::take);
-    match taken {
-        Some(Open::File { handle, .. }) => unsafe { CloseHandle(handle) },
-        Some(Open::Socket(socket)) => unsafe { closesocket(socket) },
-        None => return EBADF,
-    };
+    let Some((open, _)) = taken else { return EBADF };
+    unlock(&open);
+    let others = Arc::strong_count(&open) > 1;
+    drop(open);
+    // A thread that waits for it may hold it for the moment, and lets it go once it wakes.
+    if others { events::changed(); }
+    0
+}
+
+/// Ends the process's locks on a file that it closes one number of.
+fn unlock(open: &Open) { locks::forget(|| open.to_lock(), 0); }
+
+/// `dup`, `dup2` and `dup3`.
+pub fn copy_to(number: u64, to: u64, closes: bool) -> i64 {
+    if to as u32 as usize >= MOST_NUMBERS { return EBADF; }
+    let open = any!(number);
+    if number as u32 == to as u32 { return to as i64; }
+    let mut table = TABLE.lock().unwrap();
+    let to = to as u32 as usize;
+    if to >= table.len() { table.resize_with(to + 1, || None); }
+    let before = table[to].replace((open, closes));
+    drop(table);
+    if let Some((before, _)) = &before { unlock(before); }
+    drop(before);
+    events::changed();
+    to as i64
+}
+
+pub fn copy_from(number: u64, from: u64, closes: bool) -> i64 { place(any!(number), from as u32 as usize, closes) }
+
+pub fn close_range(first: u64, last: u64, flags: u64) -> i64 {
+    const ONLY_ON_EXEC: u64 = 4;
+    if first as u32 > last as u32 || flags & !(ONLY_ON_EXEC | 2) != 0 { return EINVAL; }
+    let mut table = TABLE.lock().unwrap();
+    let end = table.len().min(last as u32 as usize + 1);
+    let range = (first as u32 as usize).min(end)..end;
+    if flags & ONLY_ON_EXEC != 0 {
+        for entry in table[range].iter_mut().flatten() { entry.1 = true; }
+        return 0;
+    }
+    let closed: Vec<_> = table[range].iter_mut().map(Option::take).collect();
+    drop(table);
+    closed.iter().flatten().for_each(|entry| unlock(&entry.0));
+    drop(closed);
+    events::changed();
     0
 }
 
 pub unsafe fn seek(number: u64, offset: i64, origin: u32) -> i64 {
-    let handle = handle!(number);
-    if offset == 0 && origin == 0 { LISTS.lock().unwrap().remove(&(number as u32)); }
+    let open = open!(number);
+    if origin > 4 { return EINVAL; }
+    let handle = match &open.what {
+        What::File(handle) => *handle,
+        // A pipe and a socket have no position, and the position of the others never moves.
+        What::Object(object) => return if matches!(object.mode() >> 12, 1 | 0o14) { ESPIPE } else { 0 },
+        What::Socket(_) => return ESPIPE,
+        What::Epoll(_) => return 0,
+    };
+    if offset == 0 && origin == 0 { *open.list.lock().unwrap() = None; }
     let mut now = 0;
     unsafe {
-        if GetFileType(handle) != 1 { return ESPIPE; }
+        // Where the next data and the next hole are. Linux lets a system say that a file has no holes.
+        if let 3 | 4 = origin && GetFileType(handle) == 1 {
+            let mut size = 0;
+            if GetFileSizeEx(handle, &mut size) == 0 { return error(); }
+            if !(0..size).contains(&offset) { return -6; }
+            return seek(number, if origin == 3 { offset } else { size }, 0);
+        }
+        // `/dev/null` always says 0.
+        if GetFileType(handle) != 1 { return if GetFileType(handle) == 2 && !is_console(handle) { 0 } else { ESPIPE }; }
+        if origin == 2 && offset > 0 && open.kind() == Kind::Folder { return EINVAL; }
         if SetFilePointerEx(handle, offset, &mut now, origin) != 0 { now } else { error() }
     }
 }
 
 pub unsafe fn fstat(number: u64, to: u64) -> i64 {
-    match find(number) {
-        Some(Open::File { handle, .. }) => unsafe { describe(handle, to) },
-        Some(Open::Socket(_)) => { unsafe { put(to, [0u8; 144]); put(to + 24, 0o140777u32) }; 0 }
-        None => EBADF,
+    let open = any!(number);
+    let mode = match &open.what {
+        What::File(handle) => unsafe {
+            let result = describe(*handle, to, None);
+            if open.options.load(SeqCst) & HAS_NO_NAME != 0 && result == 0 { put(to + 16, 0u64); }
+            return result;
+        },
+        What::Socket(_) => 0o140777,
+        What::Object(object) => object.mode(),
+        What::Epoll(_) => 0o600,
+    };
+    unsafe { describe_as(mode, Arc::as_ptr(&open) as u64 >> 4, 0, to) };
+    0
+}
+
+unsafe fn describe_as(mode: u32, index: u64, size: u64, to: u64) {
+    unsafe {
+        put(to, [0u8; 144]);
+        put(to + 8, index);
+        put(to + 16, 1u64);
+        put(to + 24, mode);
+        put(to + 28, [system::USER; 2]);
+        put(to + 48, size);
+        put(to + 56, 4096u64);
     }
 }
 
-pub unsafe fn stat(name: u64, to: u64) -> i64 {
+/// `stat` and `lstat`, which doesn't follow a symbolic link.
+pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
     unsafe {
-        let name = path!(name);
-        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0);
-        if handle == INVALID { return error(); }
-        let result = describe(handle, to);
+        if is_device(name) { describe_as(0o020666, 5, 0, to); return 0; }
+        if let Some(text) = text_of(name) { describe_as(0o100444, 6, text.len() as u64, to); return 0; }
+        let name = path!(folder, name);
+        let link = if follows { None } else { std::fs::read_link(as_path(&name)).ok() };
+        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, if link.is_some() { 0x0220_0000 } else { 0x0200_0000 }, 0);
+        if handle == INVALID { return name_error(&name); }
+        let result = describe(handle, to, link);
         CloseHandle(handle);
         result
     }
 }
 
-unsafe fn describe(handle: Handle, to: u64) -> i64 {
+/// `fstatat`, where an empty name with the right flag means the open file itself.
+pub unsafe fn stat_at(folder: u64, name: u64, to: u64, flags: u64) -> i64 {
+    unsafe { if flags & 0x1000 != 0 && (name == 0 || get::<u8>(name) == 0) { fstat(folder, to) } else { stat(folder, name, to, flags & 0x100 == 0) } }
+}
+
+unsafe fn describe(handle: Handle, to: u64, link: Option<PathBuf>) -> i64 {
     unsafe {
         put(to, [0u8; 144]);
+        put(to + 28, [system::USER; 2]);
         put(to + 56, 4096u64);
         let kind = GetFileType(handle);
         if kind != 1 {
+            put(to + 16, 1u64);
             put(to + 24, if kind == 2 { 0o020666u32 } else { 0o010666 });
             return 0;
         }
         let mut info = FileInfo::default();
         if GetFileInformationByHandle(handle, &mut info) == 0 { return error(); }
-        let size = (info.size_high as u64) << 32 | info.size_low as u64;
+        let size = link.as_ref().map_or((info.size_high as u64) << 32 | info.size_low as u64, |l| l.to_string_lossy().len() as u64);
         put(to, info.volume as u64);
         put(to + 8, (info.index_high as u64) << 32 | info.index_low as u64);
         put(to + 16, info.links as u64);
-        put(to + 24, if info.attributes & 0x10 != 0 { 0o040755u32 } else { 0o100644 });
+        let writable = if info.attributes & 1 != 0 { !0o222 } else { !0 };
+        put(to + 24, if link.is_some() { 0o120777 } else if info.attributes & 0x10 != 0 { 0o040755u32 } else { 0o100644 & writable });
         put(to + 48, size);
         put(to + 64, size.div_ceil(512));
         for (at, [low, high]) in [(72, info.accessed), (88, info.written), (104, info.written)] {
@@ -263,12 +731,13 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
     unsafe {
         let mut old = [0u8; 144];
         let at = old.as_mut_ptr() as u64;
-        let result = if flags & 0x1000 != 0 && (name == 0 || get::<u8>(name) == 0) { fstat(folder, at) } else { stat(name, at) };
+        let result = stat_at(folder, name, at, flags);
         if result < 0 { return result; }
         put(to, [0u8; 256]);
         put(to, 0x7ffu32);
         put(to + 4, 4096u32);
         put(to + 16, get::<u64>(at + 16) as u32);
+        put(to + 20, get::<[u32; 2]>(at + 28));
         put(to + 28, get::<u32>(at + 24) as u16);
         put(to + 32, get::<u64>(at + 8));
         put(to + 40, get::<u64>(at + 48));
@@ -283,17 +752,11 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
     }
 }
 
-/// What is left to tell of each folder that is being listed.
-static LISTS: LazyLock<Mutex<HashMap<u32, Vec<Entry>>>> = LazyLock::new(Default::default);
-
 struct Entry { name: String, kind: u8, index: u64 }
 
 fn list(handle: Handle) -> Option<Vec<Entry>> {
-    let mut name = vec![0u16; 32768];
-    let length = unsafe { GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, 0) } as usize;
-    if length == 0 || length >= name.len() { return None; }
     let mut entries: Vec<Entry> = [".", ".."].map(|n| Entry { name: n.into(), kind: 4, index: 1 }).into();
-    for (index, entry) in std::fs::read_dir(String::from_utf16(&name[..length]).ok()?).ok()?.enumerate() {
+    for (index, entry) in std::fs::read_dir(full_name(handle)?).ok()?.enumerate() {
         let entry = entry.ok()?;
         let kind = entry.file_type().map_or(0, |t| if t.is_dir() { 4 } else if t.is_symlink() { 10 } else { 8 });
         entries.push(Entry { name: entry.file_name().into_string().ok()?, kind, index: index as u64 + 2 });
@@ -303,12 +766,12 @@ fn list(handle: Handle) -> Option<Vec<Entry>> {
 }
 
 pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
-    let handle = handle!(number);
-    let mut lists = LISTS.lock().unwrap();
-    let left = match lists.entry(number as u32) {
-        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-        std::collections::hash_map::Entry::Vacant(v) => match list(handle) { Some(l) => v.insert(l), None => return -20 },
-    };
+    let open = open!(number);
+    let What::File(handle) = open.what else { return ENOTDIR };
+    if open.kind() != Kind::Folder { return ENOTDIR; }
+    let mut left = open.list.lock().unwrap();
+    if left.is_none() { *left = list(handle); }
+    let Some(left) = left.as_mut() else { return -20 };
     let mut used = 0;
     while let Some(entry) = left.last() {
         let length = (19 + entry.name.len() as u64 + 1).next_multiple_of(8);
@@ -327,73 +790,599 @@ pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
     used as i64
 }
 
-/// Nothing here is a symbolic link, as far as the program can tell.
-pub unsafe fn read_link(name: u64) -> i64 {
-    unsafe { if GetFileAttributesW(path!(name).as_ptr()) == u32::MAX { error() } else { -22 } }
+pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
+    unsafe {
+        let name = if name != 0 && CStr::from_ptr(name as *const _) == c"/proc/self/exe" { None } else { Some(path!(folder, name)) };
+        let target = match name {
+            None => linux_name(&system::program()),
+            Some(name) if exists(&name).is_none() => return name_error(&name),
+            Some(name) => match std::fs::read_link(as_path(&name)) { Ok(target) => linux_name(&target.to_string_lossy()), Err(_) => return EINVAL },
+        };
+        let size = target.len().min(size as usize);
+        std::ptr::copy_nonoverlapping(target.as_ptr(), to as *mut u8, size);
+        size as i64
+    }
+}
+
+/// `C:\Users` as `/c/Users`, and a relative path with `/`.
+fn linux_name(name: &str) -> String {
+    let text = name.trim_start_matches(r"\\?\").replace('\\', "/");
+    if text.as_bytes().get(1) == Some(&b':') { format!("/{}{}", text[..1].to_lowercase(), &text[2..]) } else { text }
 }
 
 pub unsafe fn control(number: u64, command: u64, value: u64) -> i64 {
-    const NONBLOCKING: u64 = 0o4000;
-    let open = match find(number) { Some(open) => open, None => return EBADF };
-    match (command, open) {
-        (0 | 1030, Open::File { handle, appends }) => {
-            let (own, mut new) = (unsafe { GetCurrentProcess() }, 0);
-            if unsafe { DuplicateHandle(own, handle, own, &mut new, 0, 0, 2) } == 0 { return error(); }
-            add(Open::File { handle: new, appends })
+    let open = any!(number);
+    match command {
+        4.. if command != 1030 && open.status() & PLACE != 0 => EBADF,
+        0 | 1030 => copy_from(number, value, command != 0),
+        1 => TABLE.lock().unwrap().get(number as u32 as usize).and_then(Option::as_ref).map_or(EBADF, |e| e.1 as i64),
+        2 => { if let Some(Some(entry)) = TABLE.lock().unwrap().get_mut(number as u32 as usize) { entry.1 = value & 1 != 0; } 0 }
+        3 => open.status() as i64,
+        4 => {
+            const PACKETS: u32 = 0o4_0000;
+            let may_change = APPENDS | NONBLOCKING | if open.pipe().is_some() { PACKETS } else { 0 };
+            open.status.store(open.status() & !may_change | value as u32 & may_change, SeqCst);
+            if let Some(pipe) = open.pipe().filter(|_| open.writes()) { pipe.keep_packets(value as u32 & PACKETS != 0); }
+            let wanted = (value as u32 & NONBLOCKING != 0) as u32;
+            if let What::Socket(_) = open.what { unsafe { net::set_blocking(number, &wanted as *const u32 as u64) } } else { 0 }
         }
-        (1, _) => 1,
-        (2, _) => 0,
-        (3, Open::File { appends, .. }) => 2 | if appends { 0o2000 } else { 0 },
-        (3, _) => 2,
-        (4, Open::Socket(_)) => unsafe {
-            let wanted = (value & NONBLOCKING != 0) as u32;
-            net::set_blocking(number, &wanted as *const u32 as u64)
-        },
-        (4, _) if value & NONBLOCKING == 0 => 0,
-        _ => -22,
+        5..=7 | 36..=38 => unsafe { lock_part(&open, command, value) },
+        1031 | 1032 => match open.object().and_then(|o| o.pipe()) { Some(pipe) if command == 1031 => pipe.set_capacity(value as u32), Some(pipe) => pipe.capacity(), None => EBADF },
+        _ => EINVAL,
     }
 }
 
-pub unsafe fn terminal(number: u64, request: u64) -> i64 {
-    let mut mode = 0;
-    match file(number) {
-        Ok((handle, _)) if request == 0x5401 && unsafe { GetConsoleMode(handle, &mut mode) } != 0 => 0,
-        Err(EBADF) => EBADF,
-        _ => -25,
+/// The console's size as a `struct winsize`.
+pub fn window_size() -> Option<[u16; 4]> {
+    let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+    let mut info = [0u16; 11];
+    unsafe {
+        let handle = CreateFileW(name.as_ptr(), 0xc000_0000, 3, std::ptr::null(), 3, 0, 0);
+        if handle == INVALID { return None; }
+        let ok = GetConsoleScreenBufferInfo(handle, info.as_mut_ptr()) != 0;
+        CloseHandle(handle);
+        let [left, top, right, bottom] = [5, 6, 7, 8].map(|i| info[i]);
+        ok.then(|| [bottom.wrapping_sub(top) + 1, right.wrapping_sub(left) + 1, 0, 0])
     }
 }
 
-pub unsafe fn sync(number: u64) -> i64 { result(unsafe { FlushFileBuffers(handle!(number)) }) }
+pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
+    const SETTINGS: u64 = 0x5401;
+    const UNSENT: u64 = 0x5411;
+    const WINDOW_SIZE: u64 = 0x5413;
+    const UNREAD: u64 = 0x541b;
+    const SET_NONBLOCKING: u64 = 0x5421;
+    let open = open!(number);
+    unsafe {
+        match (request, &open.what) {
+            (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
+            (SETTINGS, What::File(handle)) if is_console(*handle) => {
+                // What a Linux terminal starts with. Each field here has the same meaning on Windows' console.
+                const LETTERS: [u8; 19] = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
+                put(to, [0x4500u32, 5, 0xbf, 0x8a3b]);
+                put(to + 16, 0u8);
+                put(to + 17, LETTERS);
+                0
+            }
+            (WINDOW_SIZE, What::File(handle)) if is_console(*handle) => match window_size() { Some(size) => { put(to, size); 0 } None => -25 },
+            (UNREAD, What::Socket(_)) => net::unread(number, to),
+            (UNSENT, What::Socket(socket)) => { put(to, socket.unsent()); 0 }
+            (UNREAD, What::Object(object)) => match object.pipe().map(End::waiting).or(object.pair().map(|p| p.waiting())) { Some(size) => { put(to, size as u32); 0 } None => -25 },
+            (_, What::Epoll(_)) => EINVAL,
+            (UNREAD, What::File(_)) if matches!(open.kind(), Kind::Folder | Kind::Device) => -25,
+            (UNREAD, What::File(handle)) => {
+                let (mut now, mut size) = (0, 0);
+                if let Some(pump) = open.pump(true) { put(to, pump.waiting() as u32); return 0; }
+                if SetFilePointerEx(*handle, 0, &mut now, 1) == 0 || GetFileSizeEx(*handle, &mut size) == 0 { return -25; }
+                put(to, (size - now) as i32);
+                0
+            }
+            _ => -25,
+        }
+    }
+}
+
+pub unsafe fn sync(number: u64) -> i64 {
+    let open = open!(number);
+    let handle = handle!(open);
+    if !matches!(open.kind(), Kind::File | Kind::Folder) { return EINVAL; }
+    // Only what was written can be on its way to the disk, and Windows refuses this for a file that is only read.
+    if open.writes() { result(unsafe { FlushFileBuffers(handle) }) } else { 0 }
+}
 
 pub unsafe fn truncate(number: u64, size: u64) -> i64 {
-    unsafe { in_place(number, |handle| result((SetFilePointerEx(handle, size as i64, std::ptr::null_mut(), 0) != 0 && SetEndOfFile(handle) != 0) as i32)) }
+    if size > i64::MAX as u64 { return EINVAL; }
+    let open = open!(number);
+    if open.kind() != Kind::File || !open.writes() { return EINVAL; }
+    match unsafe { in_place(number, |handle| result((SetFilePointerEx(handle, size as i64, std::ptr::null_mut(), 0) != 0 && SetEndOfFile(handle) != 0) as i32)) } {
+        ESPIPE => EINVAL,
+        other => other,
+    }
+}
+
+/// Runs something on a file that is open only for that time.
+unsafe fn with_file(folder: u64, name: u64, flags: u64, run: impl FnOnce(u64) -> i64) -> i64 {
+    let number = unsafe { open(folder, name, flags) };
+    if number < 0 { return number; }
+    let result = run(number as u64);
+    close(number as u64);
+    result
+}
+
+pub unsafe fn truncate_path(name: u64, size: u64) -> i64 {
+    unsafe { if size > i64::MAX as u64 || is_device(name) { EINVAL } else { with_file(HERE, name, 1, |number| truncate(number, size)) } }
+}
+
+/// Makes room so that a file is at least this long. Windows gives the disk space as it is written.
+pub unsafe fn allocate(number: u64, mode: u64, offset: u64, size: u64) -> i64 {
+    const KEEPS_SIZE: u64 = 1;
+    let open = open!(number);
+    if offset > i64::MAX as u64 || size == 0 || size > i64::MAX as u64 - offset { return EINVAL; }
+    if mode & !KEEPS_SIZE != 0 { return -95; }
+    if !open.writes() { return EBADF; }
+    let What::File(handle) = open.what else { return if open.pipe().is_some() { ESPIPE } else { -19 } };
+    if open.kind() != Kind::File { return -19; }
+    let mut now = 0;
+    if unsafe { GetFileSizeEx(handle, &mut now) } == 0 { return error(); }
+    if mode & KEEPS_SIZE != 0 || now as u64 >= offset + size { 0 } else { unsafe { truncate(number, offset + size) } }
 }
 
 pub unsafe fn current_folder(to: u64, size: u64) -> i64 {
     let Ok(folder) = std::env::current_dir() else { return -2 };
-    let mut text = folder.to_string_lossy().replace('\\', "/");
-    if text.as_bytes().get(1) == Some(&b':') { text = format!("/{}{}", text[..1].to_lowercase(), &text[2..]); }
+    let mut text = linux_name(&folder.to_string_lossy());
     text.push('\0');
     if text.len() as u64 > size { return -34; }
     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), to as *mut u8, text.len()) };
     text.len() as i64
 }
 
-pub unsafe fn make_folder(name: u64) -> i64 { unsafe { result(CreateDirectoryW(path!(name).as_ptr(), std::ptr::null())) } }
+fn outcome(result: std::io::Result<()>) -> i64 {
+    match result { Ok(()) => 0, Err(e) => { unsafe { SetLastError(e.raw_os_error().unwrap_or(0) as u32) }; error() } }
+}
 
-pub unsafe fn remove(name: u64, is_folder: bool) -> i64 {
+pub unsafe fn enter_folder(name: u64) -> i64 {
     unsafe {
-        let name = path!(name);
-        result(if is_folder { RemoveDirectoryW(name.as_ptr()) } else { DeleteFileW(name.as_ptr()) })
+        let name = path!(HERE, name);
+        match exists(&name) { None => name_error(&name), Some(false) => ENOTDIR, Some(true) => outcome(std::env::set_current_dir(as_path(&name))) }
     }
 }
 
-pub unsafe fn rename(from: u64, to: u64, keeps: bool) -> i64 {
+pub fn enter_open_folder(number: u64) -> i64 {
+    let open = any!(number);
+    let What::File(handle) = open.what else { return -20 };
+    match full_name(handle).map(PathBuf::from) {
+        Some(name) if name.is_dir() => outcome(std::env::set_current_dir(name.to_string_lossy().trim_start_matches(r"\\?\"))),
+        _ => -20,
+    }
+}
+
+pub unsafe fn make_folder(folder: u64, name: u64) -> i64 {
     unsafe {
-        let (from, to) = (path!(from), path!(to));
-        if keeps { return result(MoveFileExW(from.as_ptr(), to.as_ptr(), 0)); }
+        let path = plain_path!(folder, name);
+        if is_device(name) { return EEXIST; }
+        if ends_in_dots(name) { return folder_error(&path).unwrap_or(EEXIST); }
+        if CreateDirectoryW(path.as_ptr(), std::ptr::null()) != 0 { 0 } else { name_error(&path) }
+    }
+}
+
+pub unsafe fn remove(folder: u64, name: u64, is_folder: bool) -> i64 {
+    unsafe {
+        let (at, name) = (name, plain_path!(folder, name));
+        if is_device(at) { return -13; }
+        let ((last, slash), attributes, path) = (ending(at), GetFileAttributesW(name.as_ptr()), as_path(&name));
+        if attributes == u32::MAX { return name_error(&name); }
+        match last { b"." if is_folder => return EINVAL, b".." if is_folder => return -39, b"." | b".." => return EISDIR, _ => {} }
+        let is_link = attributes & 0x400 != 0 && std::fs::read_link(&path).is_ok();
+        if is_folder {
+            if attributes & 0x10 == 0 || is_link { return ENOTDIR; }
+            return result(RemoveDirectoryW(name.as_ptr()));
+        }
+        if attributes & 0x10 != 0 { return if is_link { result(RemoveDirectoryW(name.as_ptr())) } else { EISDIR }; }
+        if slash { return ENOTDIR; }
+        if attributes & 1 != 0 { SetFileAttributesW(name.as_ptr(), attributes & !1); } // Linux deletes read-only files too.
+        result(DeleteFileW(name.as_ptr()))
+    }
+}
+
+/// A full name in the one form that can be compared.
+fn comparable(name: &[u16]) -> String { std::path::absolute(as_path(name)).map_or(String::new(), |p| p.to_string_lossy().to_lowercase()) }
+
+pub unsafe fn rename(from_folder: u64, from: u64, to_folder: u64, to: u64, flags: u64) -> i64 {
+    const KEEPS: u64 = 1;
+    const SWAPS: u64 = 2;
+    const BUSY: i64 = -16;
+    if flags & !(KEEPS | SWAPS) != 0 || flags == KEEPS | SWAPS { return EINVAL; }
+    unsafe {
+        let old = plain_path!(from_folder, from);
+        if !is_device(from) && let Some(error) = folder_error(&old) { return error; }
+        let new = plain_path!(to_folder, to);
+        if !is_device(to) && let Some(error) = folder_error(&new) { return error; }
+        match [is_device(from), is_device(to)] { [false, false] => {} [true, true] => return if flags & KEEPS != 0 { EEXIST } else if CStr::from_ptr(from as *const _) == CStr::from_ptr(to as *const _) { 0 } else { -13 }, _ => return -18 }
+        if ends_in_dots(from) { return BUSY; }
+        if ends_in_dots(to) { return if flags & KEEPS != 0 { EEXIST } else { BUSY }; }
+        let Some(moves_folder) = exists(&old) else { return missing(&old) };
+        let there = exists(&new);
+        if there.is_none() && missing(&new) != ENOENT { return missing(&new); }
+        if flags & KEEPS != 0 && there.is_some() { return EEXIST; }
+        // Windows can't swap two names at once, and a file system may say so.
+        if flags & SWAPS != 0 { return if there.is_some() { EINVAL } else { ENOENT }; }
+        if !moves_folder && (ending(from).1 || ending(to).1) { return ENOTDIR; }
+        let (a, b) = (comparable(&old), comparable(&new));
+        if moves_folder && b.strip_prefix(&a).is_some_and(|rest| rest.starts_with('\\')) { return EINVAL; }
+        if a.strip_prefix(&b).is_some_and(|rest| rest.starts_with('\\')) { return -39; }
+        match (moves_folder, there) {
+            (true, Some(false)) => return ENOTDIR,
+            (false, Some(true)) => return EISDIR,
+            (true, Some(true)) if a != b && RemoveDirectoryW(new.as_ptr()) == 0 => return error(),
+            // Two names of one file stay as they are.
+            (false, Some(false)) if a != b && is_same_file(&old, &new) => return 0,
+            _ => {}
+        }
+        if flags & KEEPS != 0 { return result(MoveFileExW(old.as_ptr(), new.as_ptr(), 0)); }
         // As on Linux, this replaces a file that somebody still reads.
-        let name = |n: &[u16]| std::ffi::OsString::from_wide(&n[..n.len() - 1]);
-        match std::fs::rename(name(&from), name(&to)) { Ok(()) => 0, Err(_) => error() }
+        outcome(std::fs::rename(as_path(&old), as_path(&new)))
+    }
+}
+
+/// Which file this is, whatever its names are.
+fn identity(handle: Handle) -> Option<[u32; 3]> {
+    let mut info = FileInfo::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 { None } else { Some([info.volume, info.index_high, info.index_low]) }
+}
+
+fn is_same_file(a: &[u16], b: &[u16]) -> bool {
+    let [a, b] = [a, b].map(|name| unsafe {
+        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        if handle == INVALID { return None; }
+        let found = identity(handle);
+        CloseHandle(handle);
+        found
+    });
+    a.is_some() && a == b
+}
+
+/// A second name for a file.
+pub unsafe fn link(from_folder: u64, from: u64, to_folder: u64, to: u64) -> i64 {
+    unsafe {
+        let old = path!(from_folder, from);
+        let old_kind = if is_device(from) { Some(false) } else { exists(&old) };
+        if old_kind.is_none() { return name_error(&old); }
+        let new = plain_path!(to_folder, to);
+        if is_device(to) { return EEXIST; }
+        if let Some(error) = folder_error(&new) { return error; }
+        if ends_in_dots(to) || exists(&new).is_some() { return EEXIST; }
+        if ending(to).1 || missing(&new) != ENOENT { return missing(&new); }
+        if is_device(from) { return -18; }
+        if old_kind == Some(true) { return -1; }
+        outcome(std::fs::hard_link(as_path(&old), as_path(&new)))
+    }
+}
+
+/// Windows allows this to administrators, or to everyone once its developer mode is on.
+pub unsafe fn symbolic_link(target: u64, folder: u64, name: u64) -> i64 {
+    const WITHOUT_RIGHTS: u32 = 2;
+    unsafe {
+        let Ok(text) = CStr::from_ptr(target as *const _).to_str() else { return -2 };
+        let name = path!(folder, name);
+        // A relative target counts from the link's folder, and stays as it is.
+        let target = if text.starts_with('/') { path!(HERE, target) } else { text.replace('/', "\\").encode_utf16().chain([0]).collect() };
+        let is_folder = as_path(&name).parent().is_some_and(|p| p.join(as_path(&target)).is_dir());
+        if CreateSymbolicLinkW(name.as_ptr(), target.as_ptr(), WITHOUT_RIGHTS | is_folder as u32) as u8 != 0 { return 0; }
+        const NO_RIGHT: u32 = 1314;
+        if GetLastError() == NO_RIGHT { -1 } else { error() }
+    }
+}
+
+/// Whether a file exists, and for a program that wants to write, whether it isn't read-only.
+pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
+    const WRITES: u64 = 2;
+    if mode & !7 != 0 { return EINVAL; }
+    unsafe {
+        if is_device(name) { return if mode & 1 != 0 { -13 } else { 0 }; }
+        if text_of(name).is_some() { return if mode & 3 != 0 { -13 } else { 0 }; }
+        let name = path!(folder, name);
+        let attributes = GetFileAttributesW(name.as_ptr());
+        if attributes == u32::MAX { name_error(&name) } else if mode & WRITES != 0 && attributes & 0x11 == 1 { -13 } else { 0 }
+    }
+}
+
+/// Of Linux's permissions, Windows has one that fits here: whether a file can be written to.
+unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
+    unsafe {
+        let attributes = GetFileAttributesW(name.as_ptr());
+        if attributes == u32::MAX { return name_error(name); }
+        if attributes & 0x10 != 0 { return 0; }
+        result(SetFileAttributesW(name.as_ptr(), if mode & 0o200 != 0 { attributes & !1 } else { attributes | 1 }))
+    }
+}
+
+pub unsafe fn set_mode(folder: u64, name: u64, mode: u64) -> i64 { unsafe { set_writable(&path!(folder, name), mode) } }
+
+pub unsafe fn set_open_mode(number: u64, mode: u64) -> i64 {
+    let open = open!(number);
+    let What::File(handle) = open.what else { return 0 };
+    match full_name(handle) { Some(name) => unsafe { set_writable(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), mode) }, None => 0 }
+}
+
+/// Sets when a file was last read and written. `times` has the seconds and nanoseconds of both.
+pub unsafe fn set_times(folder: u64, name: u64, times: Option<[[i64; 2]; 2]>) -> i64 {
+    const NOW: i64 = (1 << 30) - 1;
+    const AS_IT_IS: i64 = (1 << 30) - 2;
+    let mut now = 0u64;
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    let ticks = times.unwrap_or([[0, NOW]; 2]).map(|[seconds, nanoseconds]| match nanoseconds {
+        NOW => Some(now),
+        AS_IT_IS => None,
+        _ => Some((seconds * 10_000_000 + nanoseconds / 100 + 116_444_736_000_000_000) as u64),
+    });
+    if times.is_some_and(|t| t.iter().any(|t| !matches!(t[1], 0..1_000_000_000 | NOW | AS_IT_IS))) { return EINVAL; }
+    let at = |t: &Option<u64>| t.as_ref().map_or(std::ptr::null(), |t| t as *const u64);
+    unsafe {
+        if name == 0 {
+            let open = open!(folder);
+            let Some(full) = full_name(handle!(open)) else { return EINVAL };
+            let full: Vec<u16> = full.encode_utf16().chain([0]).collect();
+            return set_times_of(&full, at(&ticks[0]), at(&ticks[1]));
+        }
+        if is_device(name) { return -1; }
+        set_times_of(&path!(folder, name), at(&ticks[0]), at(&ticks[1]))
+    }
+}
+
+unsafe fn set_times_of(name: &[u16], read: *const u64, written: *const u64) -> i64 {
+    const SET_ATTRIBUTES: u32 = 0x100;
+    unsafe {
+        let handle = CreateFileW(name.as_ptr(), SET_ATTRIBUTES, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        if handle == INVALID { return name_error(name); }
+        let done = result(SetFileTime(handle, std::ptr::null(), read, written));
+        CloseHandle(handle);
+        done
+    }
+}
+
+/// How big the disk is and how much of it is free.
+unsafe fn disk(name: &[u16], to: u64) -> i64 {
+    const NTFS: u64 = 0x5346_544e;
+    let (mut mine, mut total, mut free) = (0u64, 0u64, 0u64);
+    unsafe {
+        let attributes = GetFileAttributesW(name.as_ptr());
+        if attributes == u32::MAX { return name_error(name); }
+        let folder = if attributes & 0x10 != 0 { as_path(name) } else { as_path(name).parent().map_or(".".into(), |p| if p.as_os_str().is_empty() { ".".into() } else { p.into() }) };
+        let folder: Vec<u16> = folder.into_os_string().encode_wide().chain([0]).collect();
+        if GetDiskFreeSpaceExW(folder.as_ptr(), &mut mine, &mut total, &mut free) == 0 { return error(); }
+        put(to, [0u64; 15]);
+        put(to, [NTFS, 4096, total / 4096, free / 4096, mine / 4096]);
+        put(to + 64, [255u64, 4096]);
+    }
+    0
+}
+
+pub unsafe fn disk_of_path(name: u64, to: u64) -> i64 { unsafe { disk(&path!(HERE, name), to) } }
+
+pub unsafe fn disk_of_open(number: u64, to: u64) -> i64 {
+    let open = any!(number);
+    match full_name(handle!(open)) { Some(name) => unsafe { disk(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), to) }, None => EINVAL }
+}
+
+/// `flock`.
+pub fn lock(number: u64, how: u64) -> i64 {
+    const SHARED: u64 = 1;
+    const EXCLUSIVE: u64 = 2;
+    const AT_ONCE: u64 = 4;
+    const UNLOCK: u64 = 8;
+    let writes = match how & !AT_ONCE { SHARED => Some(false), EXCLUSIVE => Some(true), UNLOCK => None, _ => return EINVAL };
+    let open = open!(number);
+    locks::whole(open.to_lock(), open.owner(), writes, how & AT_ONCE == 0)
+}
+
+/// `fcntl` for a part of a file, for the process or for an opened file.
+unsafe fn lock_part(open: &Open, command: u64, at: u64) -> i64 {
+    const FIRST_OF_FILE: u64 = 36;
+    let (mut place, mut size) = (0, 0);
+    if let What::File(handle) = open.what && open.kind() == Kind::File { unsafe { SetFilePointerEx(handle, 0, &mut place, 1); GetFileSizeEx(handle, &mut size); } }
+    unsafe { locks::part(open.to_lock(), if command >= FIRST_OF_FILE { open.owner() } else { 0 }, command, at, (place, size), [open.reads(), open.writes()]) }
+}
+
+/// A file for `mmap`, its handle and its size.
+pub fn for_mapping(number: u64, writes: bool) -> Result<(Open, Handle, i64), i64> {
+    let open = find(number).ok_or(EBADF)?;
+    if !open.reads() || writes && !open.writes() { return Err(-13); }
+    let What::File(handle) = open.what else { return Err(-19) };
+    if open.kind() != Kind::File { return Err(-19); }
+    let mut size = 0;
+    unsafe { GetFileSizeEx(handle, &mut size) };
+    Ok((open, handle, size))
+}
+
+/// `copy_file_range`.
+pub unsafe fn copy_range(from: u64, from_at: u64, to: u64, to_at: u64, size: u64, flags: u64) -> i64 {
+    if flags != 0 { return EINVAL; }
+    let (source, target) = (open!(from), open!(to));
+    let kinds = [source.kind(), target.kind()];
+    if kinds.contains(&Kind::Folder) { return EISDIR; }
+    if kinds != [Kind::File; 2] { return EINVAL; }
+    if !source.reads() || !target.writes() || target.status() & APPENDS != 0 { return EBADF; }
+    let (What::File(a), What::File(b)) = (&source.what, &target.what) else { return EINVAL };
+    unsafe {
+        let start = |number: u64, at: u64| if at != 0 { get::<u64>(at) as i64 } else { seek(number, 0, 1) };
+        let (at, to_start, mut end) = (start(from, from_at), start(to, to_at), 0);
+        if at < 0 || to_start < 0 { return EINVAL; }
+        if GetFileSizeEx(*a, &mut end) == 0 { return error(); }
+        let size = size.min((end - at).max(0) as u64);
+        let has_name = |open: &Open| open.options.load(SeqCst) & HAS_NO_NAME == 0;
+        if has_name(&source) != has_name(&target) { return -18; }
+        if size > 0 && identity(*a) == identity(*b) && to_start + size as i64 > at && to_start < at + size as i64 { return EINVAL; }
+        copy(from, from_at, to, to_at, size)
+    }
+}
+
+/// `sendfile`. Linux only sends what has a place to read from, unless it goes into a pipe.
+pub unsafe fn send_file(to: u64, from: u64, from_at: u64, size: u64) -> i64 {
+    let source = open!(from);
+    if !source.reads() { return EBADF; }
+    if from_at != 0 && !source.has_places() { return ESPIPE; }
+    if from_at != 0 && unsafe { get::<u64>(from_at) } > i64::MAX as u64 { return EINVAL; }
+    let target = open!(to);
+    if !target.writes() { return EBADF; }
+    if let Some(pipe) = target.pipe() { return unsafe { into_pipe(from, from_at, pipe, size, target.status() & NONBLOCKING == 0) }; }
+    if target.status() & APPENDS != 0 || source.kind() == Kind::Stream { return EINVAL; }
+    if size == 0 { return 0; }
+    if !source.is_sendable() { return EINVAL; }
+    unsafe { copy(from, from_at, to, 0, size) }
+}
+
+/// Puts some of a file or a socket into a pipe, at most what fits at once.
+unsafe fn into_pipe(from: u64, from_at: u64, pipe: &End, size: u64, waits: bool) -> i64 {
+    let source = open!(from);
+    let pages = match pipe.free_pages(waits) { Ok(pages) => pages, Err(error) => return error };
+    if size == 0 { return 0; }
+    if source.pipe().is_some() || !source.is_sendable() { return EINVAL; }
+    let mut buffer = vec![0u8; size.min(pages as u64 * 4096) as usize];
+    let at = buffer.as_mut_ptr() as u64;
+    unsafe {
+        let is_file = source.kind() == Kind::File;
+        let start = if from_at != 0 { get::<u64>(from_at) } else if is_file { seek(from, 0, 1).max(0) as u64 } else { 0 };
+        let got = if from_at != 0 { read_at(from, at, buffer.len() as u64, start) } else { read(from, at, buffer.len() as u64) };
+        if got <= 0 { return got; }
+        let moved = pipe.put_pages(&buffer[..got as usize], if is_file { start } else { 0 }) as u64;
+        if from_at != 0 { put(from_at, start + moved); } else if is_file { seek(from, (start + moved) as i64, 0); }
+        moved as i64
+    }
+}
+
+/// Copies from one open file to another, starting at the places in memory if there are some.
+unsafe fn copy(from: u64, from_at: u64, to: u64, to_at: u64, size: u64) -> i64 {
+    let (source, target) = (open!(from), open!(to));
+    let waits = source.status() & NONBLOCKING == 0;
+    let mut buffer = vec![0u8; size.min(1 << 18) as usize];
+    let (at, mut done) = (buffer.as_mut_ptr() as u64, 0u64);
+    unsafe {
+        while done < size {
+            let part = (size - done).min(buffer.len() as u64);
+            let mut position = if from_at != 0 { get::<u64>(from_at) } else { 0 };
+            let pipe = source.pipe();
+            let got = match pipe {
+                // What doesn't fit at the other end has to stay in the pipe.
+                Some(pipe) => look(pipe, &mut buffer[..part as usize], waits && done == 0),
+                None if from_at != 0 => read_at(from, at, part, position),
+                None => { position = seek(from, 0, 1).max(0) as u64; read(from, at, part) }
+            };
+            if got <= 0 { return if done > 0 { done as i64 } else { got }; }
+            if target.kind() == Kind::Other {
+                if pipe.is_none() && from_at == 0 { seek(from, position as i64, 0); }
+                return EINVAL;
+            }
+            let sent = if to_at != 0 { write_at(to, at, got as u64, get(to_at)) } else { write(to, at, got as u64) };
+            // `/dev/full` can't be reached this way.
+            let sent = if sent == -28 && target.kind() == Kind::Device { EINVAL } else { sent };
+            let moved = sent.max(0) as u64;
+            if let Some(pipe) = pipe { pipe.skip(moved as usize); }
+            else if from_at != 0 { put(from_at, position + moved); }
+            else if sent < got { seek(from, (position + moved) as i64, 0); }
+            if to_at != 0 { put(to_at, get::<u64>(to_at) + moved); }
+            if sent < 0 { return if done > 0 { done as i64 } else { sent }; }
+            done += moved;
+            if sent < got { break; }
+        }
+    }
+    done as i64
+}
+
+/// Reads from a pipe without taking anything out.
+fn look(pipe: &End, to: &mut [u8], waits: bool) -> i64 {
+    loop {
+        let seen = pipe.turn().now();
+        if let Some(result) = pipe.take(to, false) { return result; }
+        if !waits { return events::AGAIN; }
+        pipe.turn().wait(seen, None);
+    }
+}
+
+pub unsafe fn splice(from: u64, from_at: u64, to: u64, to_at: u64, size: u64, flags: u64) -> i64 {
+    const AT_ONCE: u64 = 2;
+    if size == 0 { return 0; }
+    if flags & !15 != 0 { return EINVAL; }
+    let (source, target) = (open!(from), open!(to));
+    if !source.reads() || !target.writes() { return EBADF; }
+    let waits = |open: &Open| flags & AT_ONCE == 0 && open.status() & NONBLOCKING == 0;
+    unsafe {
+        match (source.pipe(), target.pipe()) {
+            (None, None) => EINVAL,
+            (Some(_), _) if from_at != 0 => ESPIPE,
+            (_, Some(_)) if to_at != 0 => ESPIPE,
+            (Some(a), Some(b)) => pipes::between(a, b, size as usize, waits(&source) && waits(&target), true),
+            (None, Some(pipe)) => if from_at != 0 && !source.has_places() { EINVAL } else { into_pipe(from, from_at, pipe, size, waits(&target)) },
+            (Some(pipe), None) => {
+                if to_at != 0 && !target.has_places() || target.status() & APPENDS != 0 || target.kind() == Kind::Other { return EINVAL; }
+                if !waits(&source) && pipe.ready() == 0 { return events::AGAIN; }
+                copy(from, 0, to, to_at, size)
+            }
+        }
+    }
+}
+
+/// A file that only this program has, and that is gone once it's closed.
+pub unsafe fn memory_file(flags: u64) -> i64 { if flags & !0x1f != 0 { EINVAL } else { passing("", 2, flags & 1 != 0) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn open_here(name: &str, flags: u64) -> i64 { unsafe { open(HERE, std::ffi::CString::new(name).unwrap().as_ptr() as u64, flags) } }
+    unsafe fn call(name: &str, run: impl FnOnce(u64) -> i64) -> i64 { run(std::ffi::CString::new(name).unwrap().as_ptr() as u64) }
+
+    #[test]
+    fn numbers_share_a_file_as_on_linux() {
+        unsafe {
+            let a = passing("hello world", 2, true) as u64;
+            let b = copy_from(a, 40, false) as u64;
+            assert_eq!((b, control(a, 1, 0), control(b, 1, 0)), (40, 1, 0));
+            let mut text = [0u8; 6];
+            assert_eq!(read(a, text.as_mut_ptr() as u64, 6), 6);
+            assert_eq!((seek(b, 0, 1), close(a), close(a)), (6, 0, EBADF));
+            assert_eq!(control(b, 4, APPENDS as u64), 0);
+            assert_eq!((write(b, b"!".as_ptr() as u64, 1), seek(b, 0, 2)), (1, 12));
+            assert_eq!((copy_to(b, 41, false), close_range(40, 41, 0), seek(41, 0, 1)), (41, 0, EBADF));
+            let (from, to) = (passing("0123456789", 0, false) as u64, passing("", 2, false) as u64);
+            let mut start = 4u64;
+            assert_eq!((copy(from, &raw mut start as u64, to, 0, 3), start), (3, 7));
+            assert_eq!((copy(from, 0, to, 0, 99), seek(to, 0, 1)), (10, 13));
+            let pipe = passing("", 2, false) as u64;
+            assert_eq!((lock(pipe, 2), lock(pipe, 1 | 4), lock(pipe, 8)), (0, 0, 0));
+            for number in [from, to, pipe] { close(number); }
+        }
+    }
+
+    #[test]
+    fn paths_work_from_a_folder_and_through_links() {
+        let folder = std::env::temp_dir().join(format!("rattle-win-paths-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("inner")).unwrap();
+        std::fs::write(folder.join("inner/a.txt"), "text").unwrap();
+        let name = linux_name(&folder.to_string_lossy());
+        unsafe {
+            let at = open_here(&name, 0o20_0000) as u64;
+            let file = call("inner/a.txt", |n| open(at, n, 0));
+            assert!(file > 0, "{file}");
+            assert_eq!(close(file as u64), 0);
+            assert_eq!(call("inner", |n| open(at, n, 1)), -21);
+            assert_eq!(call("inner/a.txt", |n| open(at, n, 0o20_0000)), -20);
+            assert_eq!(call("inner/a.txt", |from| call("b.txt", |to| link(at, from, at, to))), 0);
+            assert_eq!(call("b.txt", |n| set_mode(at, n, 0o444)), 0);
+            assert_eq!((call("b.txt", |n| access(at, n, 2)), call("b.txt", |n| access(at, n, 4)), call("c", |n| access(at, n, 0))), (-13, 0, -2));
+            assert_eq!(call("b.txt", |n| set_times(at, n, Some([[1_000_000_000, 500], [1_000_000_001, 0]]))), 0);
+            let mut info = [0u64; 18];
+            assert_eq!(call("b.txt", |n| stat(at, n, info.as_mut_ptr() as u64, true)), 0);
+            assert_eq!((info[2], info[3] as u32, info[6], info[9], info[11]), (2, 0o100444, 4, 1_000_000_000, 1_000_000_001));
+            assert_eq!((call("b.txt", |n| remove(at, n, true)), call("b.txt", |n| remove(at, n, false))), (-20, 0));
+            let linked = call("inner", |target| call("way", |n| symbolic_link(target, at, n)));
+            if linked == 0 {
+                let mut text = [0u8; 9];
+                assert_eq!((call("way", |n| read_link(at, n, text.as_mut_ptr() as u64, 9)), &text[..5]), (5, &b"inner"[..]));
+                assert!(call("way/a.txt", |n| access(at, n, 4)) == 0 && call("way", |n| stat(at, n, info.as_mut_ptr() as u64, false)) == 0);
+                assert_eq!((info[3] as u32, call("way", |n| remove(at, n, false))), (0o120777, 0));
+            } else { assert_eq!(linked, -1); }
+            close(at);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rattle-win"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Write, prove and run Rattle programs on Windows, without WSL"
 repository = "https://github.com/kyzh99610/rattle-on-windows"

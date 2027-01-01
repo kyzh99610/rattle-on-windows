@@ -1,0 +1,45 @@
+//! Keeps the squares of some numbers in a SQLite database, and adds them up.
+
+use std::ffi::{c_char, c_int, c_void};
+
+enum Database {}
+enum Statement {}
+
+unsafe extern "C" {
+    fn sqlite3_open(name: *const c_char, to: &mut *mut Database) -> c_int;
+    fn sqlite3_exec(at: *mut Database, text: *const c_char, call: *const c_void, with: *const c_void, error: *const c_void) -> c_int;
+    fn sqlite3_prepare_v2(at: *mut Database, text: *const c_char, size: c_int, to: &mut *mut Statement, rest: *const c_void) -> c_int;
+    fn sqlite3_bind_int64(at: *mut Statement, place: c_int, value: i64) -> c_int;
+    fn sqlite3_step(at: *mut Statement) -> c_int;
+    fn sqlite3_reset(at: *mut Statement) -> c_int;
+    fn sqlite3_column_int64(at: *mut Statement, place: c_int) -> i64;
+    fn sqlite3_finalize(at: *mut Statement) -> c_int;
+    fn sqlite3_close(at: *mut Database) -> c_int;
+}
+
+const ROW: c_int = 100;
+const DONE: c_int = 101;
+
+fn main() -> u8 {
+    let (mut database, mut statement) = (core::ptr::null_mut(), core::ptr::null_mut());
+    let none = core::ptr::null();
+    unsafe {
+        if sqlite3_open(c"squares.db".as_ptr(), &mut database) != 0 { return 1; }
+        if sqlite3_exec(database, c"PRAGMA journal_mode = WAL; DROP TABLE IF EXISTS squares; CREATE TABLE squares (n INTEGER PRIMARY KEY, square INTEGER); BEGIN".as_ptr(), none, none, none) != 0 { return 2; }
+        if sqlite3_prepare_v2(database, c"INSERT INTO squares VALUES (?, ?)".as_ptr(), -1, &mut statement, none) != 0 { return 3; }
+        for n in 1..=100_000i64 {
+            sqlite3_bind_int64(statement, 1, n);
+            sqlite3_bind_int64(statement, 2, n * n);
+            if sqlite3_step(statement) != DONE { return 4; }
+            sqlite3_reset(statement);
+        }
+        sqlite3_finalize(statement);
+        if sqlite3_exec(database, c"COMMIT".as_ptr(), none, none, none) != 0 { return 5; }
+        if sqlite3_prepare_v2(database, c"SELECT count(*), sum(square) FROM squares WHERE n % 7 = 3".as_ptr(), -1, &mut statement, none) != 0 { return 6; }
+        if sqlite3_step(statement) != ROW { return 7; }
+        println!("{} rows, {} together", sqlite3_column_int64(statement, 0), sqlite3_column_int64(statement, 1));
+        sqlite3_finalize(statement);
+        if sqlite3_close(database) != 0 { return 8; }
+    }
+    0
+}

@@ -45,12 +45,16 @@ pub fn taken() -> u64 { ARENA.lock().unwrap().taken }
 
 /// `used` has every piece of memory in use, and `placed` the reservations outside the range, both by where they start.
 /// `views` says which of those are views of files. They don't count as `taken`.
-struct Arena { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool }
+struct Arena { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
+
+/// A part of a file in memory. Only the first `there` bytes are in the file, and `left` has what the program didn't
+/// give back yet. What Windows put into memory starts at `base`. The file stays open as long, and keeps its locks.
+struct FileView { base: u64, at: u64, size: u64, there: u64, left: Vec<(u64, u64)>, is_private: bool, open: crate::files::Open }
 
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
     let start = unsafe { VirtualAlloc(std::ptr::null_mut(), SPACE as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
     assert!(start != 0, "Windows refused the address space");
-    Mutex::new(Arena { start, next: start, taken: 0, used: BTreeMap::new(), placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some() })
+    Mutex::new(Arena { start, next: start, taken: 0, used: BTreeMap::new(), placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
 });
 
 fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0 && s <= SPACE) }
@@ -173,15 +177,17 @@ impl Arena {
         self.used.insert(at, size);
     }
 
-    fn remove(&mut self, at: u64, size: u64) {
-        let end = at + size;
+    /// Returns how much of this was in use.
+    fn remove(&mut self, at: u64, size: u64) -> u64 {
+        let (end, mut removed) = (at + size, 0);
         let hit: Vec<_> = self.used.range(..end).rev().take_while(|&(&s, &n)| s + n > at).map(|(&s, &n)| (s, n)).collect();
         for (start, length) in hit {
             self.used.remove(&start);
-            self.taken -= (start + length).min(end) - start.max(at);
+            removed += (start + length).min(end) - start.max(at);
             if start < at { self.used.insert(start, at - start); }
             if start + length > end { self.used.insert(end, start + length - end); }
         }
+        removed
     }
 
     fn in_range(&self, at: u64, size: u64) -> bool { at >= self.start && at.checked_add(size).is_some_and(|end| end <= self.end()) }
@@ -205,13 +211,11 @@ impl Arena {
     fn free(&mut self, parts: &[(u64, u64)]) {
         for &(at, size) in parts {
             let is_view = self.view_at(at).is_some();
-            if is_view {
-                let taken = self.taken;
-                self.remove(at, size);
-                self.taken = taken;
-            } else {
+            let removed = self.remove(at, size);
+            // Views don't count as taken.
+            if !is_view {
                 decommit(at, size);
-                self.remove(at, size);
+                self.taken -= removed;
             }
             if self.in_range(at, size) { continue; }
             let Some((&start, &length)) = self.placed.range(..=at).next_back() else { continue };
@@ -222,6 +226,30 @@ impl Arena {
                 self.views.remove(&start);
             }
         }
+    }
+
+    fn file_at(&self, at: u64) -> Option<&FileView> { self.files.iter().find(|f| (f.at..f.at + f.size).contains(&at)) }
+
+    /// Gives parts of files back that lie in here, if there are any.
+    fn unmap_files(&mut self, at: u64, size: u64) -> bool {
+        let end = at.saturating_add(size);
+        let mut found = false;
+        self.files.retain_mut(|file| {
+            if at >= file.at + file.size || end <= file.at { return true; }
+            found = true;
+            file.left = file.left.iter().flat_map(|&(s, e)| [(s, e.min(at)), (s.max(end), e)]).filter(|(s, e)| s < e).collect();
+            if file.left.is_empty() {
+                unsafe {
+                    if file.there != 0 { UnmapViewOfFile(file.base as *const _); }
+                    if file.there < file.size { VirtualFree((file.at + file.there) as *mut _, 0, MEM_RELEASE); }
+                }
+                return false;
+            }
+            let (from, to) = (at.max(file.at), end.min(file.at + file.there));
+            if from < to { unsafe { VirtualProtect(from as *mut _, (to - from) as usize, PAGE_NOACCESS, &mut 0) }; }
+            true
+        });
+        found
     }
 
     fn is_used(&self, at: u64, size: u64) -> bool {
@@ -245,6 +273,12 @@ pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
     let Some(size) = pages(size) else { return if size == 0 { 0 } else { ENOMEM } };
     if at % PAGE != 0 { return EINVAL; }
     let arena = ARENA.lock().unwrap();
+    if let Some(file) = arena.file_at(at) {
+        let wanted = match rights(protection) { PAGE_READWRITE if file.is_private => PAGE_WRITECOPY, PAGE_READWRITE if !file.open.writes() => return -13, other => other };
+        if !file.left.iter().any(|&(start, end)| start <= at && at + size <= end) { return ENOMEM; }
+        let there = (file.at + file.there).saturating_sub(at).min(size);
+        return if there != 0 && unsafe { VirtualProtect(at as *mut _, there as usize, wanted, &mut 0) } == 0 { ENOMEM } else { 0 };
+    }
     let parts = arena.parts(at, size);
     if parts.is_some() && !arena.is_used(at, size) { return ENOMEM; }
     for (at, size) in parts.unwrap_or(vec![(at, size)]) {
@@ -263,6 +297,66 @@ pub fn map(size: u64, protection: u64) -> i64 {
 fn map_writable(size: u64) -> i64 {
     let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
     ARENA.lock().unwrap().take(size).map_or(ENOMEM, |at| at as i64)
+}
+
+/// `mmap` of a file. What others write to it shows up here too, and what this writes to a shared one reaches the file.
+pub fn map_file(size: u64, protection: u64, flags: u64, number: u64, offset: u64) -> i64 {
+    const SHARED: u64 = 1;
+    const FIXED: u64 = 0x10;
+    let is_private = flags & SHARED == 0;
+    let (open, handle, length) = match crate::files::for_mapping(number, !is_private && protection & 2 != 0) { Ok(found) => found, Err(error) => return error };
+    let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
+    if offset % PAGE != 0 || flags & 3 == 0 || flags & FIXED != 0 { return EINVAL; }
+    // The program may map more than the file has, and then can't touch the rest. Linux shows what the file grows by.
+    let there = ((length as u64).saturating_sub(offset).div_ceil(PAGE) * PAGE).min(size);
+    // Windows wants to start at a whole step of the file.
+    let before = if there == 0 { 0 } else { offset % STEP };
+    let (all, part) = (before + size, before + there);
+    let kind = if is_private { PAGE_WRITECOPY } else if open.writes() { PAGE_READWRITE } else { PAGE_READONLY };
+    let process = unsafe { GetCurrentProcess() };
+    let at = unsafe {
+        let base = VirtualAlloc2(process, std::ptr::null_mut(), all as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null(), 0);
+        if base.is_null() { return ENOMEM; }
+        if there != 0 {
+            if part < all { VirtualFree(base, part as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); }
+            let section = CreateFileMappingW(handle, std::ptr::null(), kind, 0, 0, std::ptr::null());
+            // The size mustn't pass the file's end. Windows fills the last page up by itself.
+            let shown = part.min(length as u64 - (offset - before));
+            let view = if section == 0 { std::ptr::null_mut() } else { MapViewOfFile3(section, process, base, offset - before, shown as usize, MEM_REPLACE_PLACEHOLDER, kind, std::ptr::null(), 0) };
+            if section != 0 { CloseHandle(section); }
+            if view.is_null() {
+                VirtualFree(base, 0, MEM_RELEASE);
+                if part < all { VirtualFree(base.byte_add(part as usize), 0, MEM_RELEASE); }
+                return ENOMEM;
+            }
+        }
+        base as u64 + before
+    };
+    ARENA.lock().unwrap().files.push(FileView { base: at - before, at, size, there, left: vec![(at, at + size)], is_private, open });
+    if protection & 3 != 3 || protection & 4 != 0 { protect(at, size, protection); }
+    at as i64
+}
+
+/// `msync`.
+pub fn sync(at: u64, size: u64) -> i64 {
+    if at % PAGE != 0 { return EINVAL; }
+    let arena = ARENA.lock().unwrap();
+    if arena.file_at(at).is_some() { unsafe { FlushViewOfFile(at as *const _, size as usize) }; return 0; }
+    if arena.parts(at, size).is_some_and(|_| arena.is_used(at, size)) { 0 } else { ENOMEM }
+}
+
+/// `MAP_FIXED`: new memory in place of what the program has there.
+pub fn map_over(at: u64, size: u64, protection: u64) -> i64 {
+    let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
+    let mut arena = ARENA.lock().unwrap();
+    if at % PAGE != 0 { return EINVAL; }
+    if !arena.in_range(at, size) { return ENOMEM; }
+    arena.free(&[(at, size)]);
+    if !arena.has_room(size) || !commit(at, size) { return ENOMEM; }
+    arena.add(at, size);
+    drop(arena);
+    if protection & 3 != 3 { protect(at, size, protection); }
+    at as i64
 }
 
 /// `MAP_FIXED_NOREPLACE`: memory at this address, or none. Rattle's proof checker grows its tables like this when memory
@@ -289,6 +383,7 @@ pub fn map_at(at: u64, size: u64, protection: u64) -> i64 {
 pub fn unmap(at: u64, size: u64) -> i64 {
     let Some(size) = pages(size) else { return EINVAL };
     let mut arena = ARENA.lock().unwrap();
+    if arena.unmap_files(at, size) { return 0; }
     let Some(parts) = arena.parts(at, size) else { return EINVAL };
     arena.free(&parts);
     0
@@ -325,6 +420,7 @@ pub fn advise(at: u64, size: u64, advice: u64) -> i64 {
     if advice != DONTNEED { return 0; }
     let Some(size) = pages(size) else { return 0 };
     let arena = ARENA.lock().unwrap();
+    if arena.file_at(at).is_some() { return 0; }
     let Some(parts) = arena.parts(at, size) else { return EINVAL };
     if !arena.is_used(at, size) { return ENOMEM; }
     for (at, size) in parts {

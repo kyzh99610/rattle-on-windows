@@ -6,10 +6,14 @@
 mod bundle;
 mod calls;
 mod context;
+mod events;
 mod files;
+mod foreign;
 mod image;
+mod locks;
 mod memory;
 mod net;
+mod pipes;
 mod project;
 mod rewrite;
 mod setup;
@@ -43,17 +47,22 @@ fn main() {
     }
 }
 
+/// Windows' number of the thread that the program starts on.
+pub static FIRST_THREAD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
 fn run(file: Vec<u8>, args: &[String]) -> Result<(), String> {
     let image = image::load(&file)?;
     drop(file);
     if calls::is_traced() {
         eprintln!("[loaded at {:#x}: {}]", image.base, image.summary);
     }
+    let _ = FIRST_THREAD.set(unsafe { win::GetCurrentThreadId() });
     let stack = image::make_stack(&image, args, STACK_BYTES)?;
     unsafe {
         win::SetConsoleOutputCP(65001);
         win::SetConsoleCP(65001);
         win::AddVectoredExceptionHandler(1, context::on_exception);
+        events::listen_to_console();
     }
     context::Context::new(image.entry, stack).run()
 }

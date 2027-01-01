@@ -4,7 +4,7 @@
 //! moves to the thread's own Windows stack and calls `rw_syscall`. Linux keeps all registers but
 //! `rax`, `rcx` and `r11`, along with the flags and the 128 bytes below `rsp`, and so does this.
 
-use crate::{image, memory, rewrite::Slots, win::*};
+use crate::{events, image, memory, rewrite::Slots, win::*};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::{asm, global_asm, x86_64::{__cpuid_count, _xgetbv}};
 use std::ffi::c_void;
@@ -22,6 +22,9 @@ pub struct Context {
     pub clears: u64,
     /// The thread's stack, if it freed that itself.
     pub freed: [u64; 2],
+    /// The signals that this thread blocks.
+    pub mask: u64,
+    pub name: [u8; 16],
 }
 
 global_asm!(r#"
@@ -142,6 +145,7 @@ impl Context {
         let context = Box::into_raw(self);
         unsafe {
             TlsSetValue(tls_index(), context.cast());
+            events::mask_changes(!0, (*context).mask);
             (*context).set_pointer((*context).pointer);
             rw_enter(context)
         }
@@ -184,7 +188,8 @@ impl Context {
     /// Ends the calling thread, which has to be on its Windows stack.
     pub unsafe fn exit_thread(context: *mut Context) -> ! {
         unsafe {
-            let Context { clears, freed: [at, size], .. } = *context;
+            let Context { clears, freed: [at, size], mask, .. } = *context;
+            events::mask_changes(mask, !0);
             Context::release(context);
             if size != 0 { memory::unmap(at, size); }
             if clears != 0 {
@@ -210,7 +215,13 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
         let (high, low): (u64, u64);
         asm!("mov {}, gs:[8]", "mov {}, gs:[16]", out(reg) high, out(reg) low, options(nostack, readonly));
         let on_windows_stack = (low..high).contains(&registers.add(0x98).cast::<u64>().read());
-        if context.is_null() || on_windows_stack || (*context).host_rsp == 0 {
+        if context.is_null() || (*context).host_rsp == 0 { return 0; }
+        if on_windows_stack {
+            // Only a system call that got a bad address from the program does this in our own code.
+            if code == 0xc000_0005 && is_own_code(*rip) {
+                eprintln!("rattle-win: the program gave Linux an address that it doesn't have");
+                ExitProcess(139);
+            }
             return 0;
         }
         if code == 0xc000_001d && image::is_trap(*rip) {
@@ -224,6 +235,14 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
         registers.add(0x98).cast::<u64>().write((*context).host_rsp - 40);
         rip.write(crashed as *const () as u64);
         -1
+    }
+}
+
+fn is_own_code(at: u64) -> bool {
+    unsafe {
+        let base = GetModuleHandleW(std::ptr::null()) as u64;
+        let header = base + crate::calls::get::<u32>(base + 0x3c) as u64;
+        (base..base + crate::calls::get::<u32>(header + 0x50) as u64).contains(&at)
     }
 }
 

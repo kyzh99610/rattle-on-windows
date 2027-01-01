@@ -26,7 +26,7 @@ The 24 seconds were on [a fast PC](#what-we-tested) with a fast connection, so i
 
 Then run `.\rattle-win watch hello`, open `hello\src\main.rt` and change something. Each time you save, it tells you within seconds whether the proof still holds. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
-`setup` downloads Rattle's compiler and library into a folder beside the program, and refuses any file but the one that this version was tested with. If you'd rather download it with your browser, both files are in the [latest release](https://github.com/kyzh99610/rattle-on-windows/releases/latest), and `rattle-win setup FILE` takes it from there. The program isn't signed, so Windows may warn you about it. GitHub built it from the code in this repository, and `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` checks that. The toolchain is from our own PC, where we built Rattle without changes.
+`setup` downloads Rattle's compiler and library into a folder beside the program, and refuses any file but the one that this version was tested with. If you'd rather download it with your browser, get [this file](https://github.com/kyzh99610/rattle-on-windows/releases/download/v0.2.0/rattle-toolchain-windows.tar.zst) and run `rattle-win setup FILE`. The program isn't signed, so Windows may warn you about it. GitHub built it from the code in this repository, and `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` checks that. The toolchain is from our own PC, where we built Rattle without changes.
 
 > [!IMPORTANT]
 > This is an early, unofficial project. Anthropic doesn't make or support it. Rattle itself is a research preview that isn't security audited, so don't use it to verify code that you don't trust.
@@ -47,13 +47,15 @@ To draw it on your PC, run [`examples/ray-tracer.ps1`](examples/ray-tracer.ps1).
 | Compiler, library and proof checker | Rattle's | The same files |
 | What you get | A Linux program | An `.exe` of about 1 MB that needs nothing else |
 | Tests, `-O3`, quick checks while you edit | Yes | Yes |
-| Foreign code, signals, pipes | Yes | [Not yet](#what-it-doesnt-do) |
+| Pipes, signals, `epoll`, sockets, name lookup | Yes | Yes |
+| Calling C, C++ and Rust | Yes | Yes, with [some limits](#what-it-doesnt-do) |
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `rattle-win setup` | Downloads Rattle's compiler and library, once |
+| `rattle-win setup zig` | Downloads [Zig](https://ziglang.org), whose C compiler builds the C code of crates that have some |
 | `rattle-win new FOLDER` | Makes a small crate to start from |
 | `rattle-win check [FOLDER]` | Checks every proof |
 | `rattle-win build [FOLDER]` | Checks every proof, and writes `target\NAME.exe` |
@@ -62,6 +64,7 @@ To draw it on your PC, run [`examples/ray-tracer.ps1`](examples/ray-tracer.ps1).
 | `rattle-win watch [FOLDER]` | Checks again each time that you save a file |
 | `rattle-win rattle ARGS` | Runs Rattle's compiler itself |
 | `rattle-win PROGRAM [ARGS]` | Runs a Linux program that Rattle's compiler made |
+| `rattle-win kill PID [SIGNAL]` | Sends `TERM` or another signal to a running program that waits for it |
 
 Two options change what you get:
 
@@ -73,6 +76,23 @@ A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with 
 Rattle's proof checker refuses files with Windows line ends. `rattle-win new` adds a `.gitattributes` that keeps Git from making them. For other repositories, run `git config --global core.autocrlf input` before you clone.
 
 Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried. If the optimizer's tables don't fit, they go into temporary files. They are mostly empty, and Windows deletes them afterwards.
+
+## Call C, C++ and Rust
+
+Put C and C++ files in a folder `c` of your crate, and run `rattle-win setup zig` once. Your program can then call them, and no Linux is needed for that either:
+
+```rust
+unsafe extern "C" {
+    safe fn half(x: u32) -> u32
+        ensures { result ≡ x / 2 };
+}
+```
+
+Proofs can't look into C code. So `check` and `build` refuse such a program until a file `axioms.txt` in its folder names the functions whose promises you believe, such as `calls_c::half`. They then list everything that the proof took on trust. [`examples/calls_c`](examples/calls_c) is a whole crate like that.
+
+Options for the C compiler go in `c/options.txt`, one on each line. To call Rust functions, list their crates in `rust-deps.toml`, written like Cargo's `[dependencies]`. That needs [Rust](https://rustup.rs) and its target `x86_64-unknown-linux-musl`.
+
+[`examples/sqlite.ps1`](examples/sqlite.ps1) builds the whole SQLite database into a Rattle program and writes 100,000 rows with it. We also let eight such programs add to one counter in the same database at the same time, 1,000 times each. It ended at 8,000.
 
 ## Check proofs on GitHub
 
@@ -104,24 +124,29 @@ Rattle's compiler, and every program that it makes, is a static Linux program. `
 
 Neither of them may write below the stack pointer, as Linux code can keep data there. For the same reason, all memory is committed in advance. If the loader had to add some in an exception handler, Windows would first write the exception's details right there.
 
+C code goes the same way. Rattle's compiler writes down which functions it needs, Zig builds those with a C library for Linux, and Rattle links its own program to that.
+
 Set `RATTLE_WIN_TRACE=1` to print each system call.
 
 ## What we tested
 
-After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, and [checks that the wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD and Windows 11 Pro. You don't need one like it, and graphics cards play no part.
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page and one that calls C, and [checks that a wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD and Windows 11 Pro. You don't need one like it, and graphics cards play no part.
 
+- **The same answers as Linux.** [A test program](tests/random_calls.c) makes random system calls about files, folders, pipes, memory, locks, timers and signals, and writes down each answer. After every change, GitHub runs 280 such sequences on Linux and here, and all 56,000 answers have to be the same. We ran over 2,000 more, also with sockets. There, and in a few rare cases with files, some answers differ: Windows won't shorten a file that is mapped into memory, for example, or rename a folder with open files in it.
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished ray tracer, with `--release` and without, even when Windows had only 4 GB for it.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
 - **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
 - **Tests.** Rattle comes with crates that test its own test runner. For the three with an expected report (passing, failing, panicking and endless tests), `rattle-win test --unproved` gave the same one, line for line. Five more were proved and passed.
-- **Programs that were compiled on Linux.** Of 86 programs in Rattle's `tests/programs`, 83 gave the same output and exit code as on Linux. One of the others prints from several threads, in an order that changes on Linux too. The other two need signals or pipes, which are missing here. We left out three that use the network.
+- **Programs that were compiled on Linux.** Of 87 programs in Rattle's `tests/programs`, 86 gave the same output and exit code as on Linux. The other one prints from several threads, in an order that changes on Linux too. We left out two that use the network.
+- **Foreign code.** Of 25 programs in Rattle's `tests/ffi`, 17 end as Rattle expects. Six of the others need a C library that works like glibc, and Zig's is musl. One needs signal handlers in C. The last one waits for C code to run out of stack, and Zig's optimizer removes the recursion that it counts on. A program of our own did run out, and was stopped as on Linux.
 
 ## What it doesn't do
 
-- **Prove anything about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. So treat a program as verified down to its system calls, and no further.
-- **Run every program.** Signals, pipes, `epoll`, starting processes and looking up names on a network are missing. Such a call fails with `ENOSYS`.
-- **Run other Linux programs.** It was made for what Rattle's compiler writes, and for the compiler itself.
-- **Replace Bazel.** `rattle-win` has no foreign code, no crates from the network and no axioms or other special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
+- **Prove anything about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. So treat a program as verified down to its system calls, and no further. What we can do is [compare it with Linux](#what-we-tested), again and again.
+- **Start other programs.** Rattle's library can't do that on Linux either. C code could there, and here it gets the error `ENOSYS`.
+- **Everything that C code can do on Linux.** Its signal handlers never run, though signals can end a program, be ignored or be read from a `signalfd`. C programs made for glibc may need changes for musl.
+- **Run other Linux programs.** It was made for what Rattle's compiler writes, for the C code in that, and for the compiler itself.
+- **Replace Bazel.** `rattle-win` has no Rattle crates from the network and no special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
 
 Programs that listen on a network port make Windows ask whether to let others connect. You can refuse, and they still work on your own computer.
 
@@ -145,4 +170,4 @@ The toolchain holds Rattle's compiler, its library and the checked proofs of bot
 
 ## License
 
-Apache-2.0. Rattle is Copyright 2026 Anthropic PBC and under the same license. A toolchain holds Rattle's compiler and library, so if you pass one on, pass on the licenses in its `notices` folder too.
+Apache-2.0. Rattle is Copyright 2026 Anthropic PBC and under the same license. A toolchain holds Rattle's compiler and library, so if you pass one on, pass on the licenses in its `notices` folder too. A program with C code also holds parts of [musl](https://musl.libc.org), which is under the MIT license.

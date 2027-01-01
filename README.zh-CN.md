@@ -26,7 +26,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 
 然后运行 `.\rattle-win watch hello`，打开 `hello\src\main.rt` 改点什么。每次保存后，几秒钟就能知道证明还成不成立。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
 
-`setup` 会把 Rattle 的编译器和标准库下载到程序旁边的文件夹里，而且只接受这个版本测试过的那个文件。下载慢的话，可以用浏览器、下载工具或镜像站拿到[最新版本](https://github.com/kyzh99610/rattle-on-windows/releases/latest)里的工具链文件，再运行 `rattle-win setup 文件名`。文件从哪里来都行，内容不对会被拒绝。程序没有数字签名，Windows 可能会弹出警告。它是 GitHub 用本仓库的代码编译的，可以用 `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` 核对。工具链是在我们自己的电脑上用未经改动的 Rattle 构建的。
+`setup` 会把 Rattle 的编译器和标准库下载到程序旁边的文件夹里，而且只接受这个版本测试过的那个文件。下载慢的话，可以用浏览器、下载工具或镜像站拿到[这个文件](https://github.com/kyzh99610/rattle-on-windows/releases/download/v0.2.0/rattle-toolchain-windows.tar.zst)，再运行 `rattle-win setup 文件名`。文件从哪里来都行，内容不对会被拒绝。程序没有数字签名，Windows 可能会弹出警告。它是 GitHub 用本仓库的代码编译的，可以用 `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` 核对。工具链是在我们自己的电脑上用未经改动的 Rattle 构建的。
 
 > [!IMPORTANT]
 > 这是一个早期的非官方项目，不是 Anthropic 做的，Anthropic 也不提供支持。Rattle 本身是研究预览版，没有经过安全审计，请不要用它来验证你不信任的代码。
@@ -47,13 +47,15 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 | 编译器、标准库和证明检查器 | Rattle 自己的 | 同样的文件 |
 | 得到什么 | Linux 程序 | 大约 1 MB 的 `.exe`，不依赖别的东西 |
 | 测试、`-O3`、边改边查 | 支持 | 支持 |
-| 外部代码、信号、管道 | 支持 | [还不支持](#做不到的事) |
+| 管道、信号、`epoll`、套接字、域名解析 | 支持 | 支持 |
+| 调用 C、C++ 和 Rust | 支持 | 支持，但[有一些限制](#做不到的事) |
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
 | `rattle-win setup` | 下载 Rattle 的编译器和标准库，只需一次 |
+| `rattle-win setup zig` | 下载 [Zig](https://ziglang.org)，用它自带的 C 编译器来编译项目里的 C 代码 |
 | `rattle-win new 文件夹` | 新建一个可以直接上手的小项目 |
 | `rattle-win check [文件夹]` | 检查所有证明 |
 | `rattle-win build [文件夹]` | 检查所有证明，并生成 `target\项目名.exe` |
@@ -62,6 +64,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 | `rattle-win watch [文件夹]` | 每次保存文件后自动重新检查 |
 | `rattle-win rattle 参数` | 直接调用 Rattle 编译器 |
 | `rattle-win 程序 [参数]` | 运行 Rattle 编译器生成的 Linux 程序 |
+| `rattle-win kill 进程号 [信号]` | 给正在等信号的程序发送 `TERM` 或别的信号 |
 
 还有两个选项：
 
@@ -73,6 +76,23 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 Rattle 的证明检查器不接受 Windows 换行符。`rattle-win new` 会加一个 `.gitattributes`，防止 Git 改换行符。克隆别的仓库之前，先运行 `git config --global core.autocrlf input`。
 
 检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。如果优化器的表放不下，就会放进临时文件。这些表大部分是空的，用完后 Windows 会自动删除。
+
+## 调用 C、C++ 和 Rust
+
+把 C 和 C++ 文件放进项目的 `c` 文件夹，再运行一次 `rattle-win setup zig`，程序就能调用它们，同样不需要 Linux：
+
+```rust
+unsafe extern "C" {
+    safe fn half(x: u32) -> u32
+        ensures { result ≡ x / 2 };
+}
+```
+
+证明管不到 C 代码内部。所以，在项目文件夹里用 `axioms.txt` 写明你相信哪些函数的承诺（例如 `calls_c::half`）之前，`check` 和 `build` 会拒绝这样的程序。写明之后，它们会列出这份证明没有检查、只是相信的全部内容。[`examples/calls_c`](examples/calls_c) 就是一个完整的例子。
+
+C 编译器的选项写在 `c/options.txt` 里，每行一个。要调用 Rust 函数，就把用到的 crate 写进 `rust-deps.toml`，写法和 Cargo 的 `[dependencies]` 一样。这需要安装 [Rust](https://rustup.rs) 和它的 `x86_64-unknown-linux-musl` 目标。
+
+[`examples/sqlite.ps1`](examples/sqlite.ps1) 会把整个 SQLite 数据库编进一个 Rattle 程序，再用它写入 10 万行数据。我们还让八个这样的程序同时给同一个数据库里的计数器加数，每个加 1,000 次，最后正好是 8,000。
 
 ## 在 GitHub 上检查证明
 
@@ -104,24 +124,29 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 
 改写后的代码不能往栈指针以下写东西，因为 Linux 程序可能在那里存着数据。出于同样的原因，所有内存都提前申请好。如果等到出异常时再由加载器补上，Windows 会先把异常信息写到那个位置。
 
+C 代码走的是同一条路：Rattle 编译器写明需要哪些函数，Zig 把它们和一个 Linux 的 C 标准库编译在一起，再由 Rattle 把自己的程序链接进去。
+
 设置 `RATTLE_WIN_TRACE=1` 可以打印每一次系统调用。
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序，再[确认写错的那个会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序和一个调用 C 的程序，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
 
+- **回答和 Linux 相同。** 我们写了[一个测试程序](tests/random_calls.c)，随机调用和文件、文件夹、管道、内存、锁、定时器、信号有关的系统调用，并记下每个回答。每次改动之后，GitHub 都会在 Linux 和这里各跑 280 组，56,000 个回答必须全部相同。我们自己另外跑了两千多组，也包括套接字。套接字和少数文件操作的回答会有差别，例如 Windows 不允许把映射到内存里的文件截短，也不允许给里面有文件开着的文件夹改名。
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
 - **测试功能。** Rattle 有一些专门检验测试运行器的项目。其中三个附有标准报告，覆盖通过、失败、panic 和永不结束的测试，`rattle-win test --unproved` 给出的报告与之逐行相同。另外五个完成了证明，测试也都通过。
-- **在 Linux 上编译好的程序。** Rattle 的 `tests/programs` 里有 86 个程序，其中 83 个的输出和退出码与 Linux 上一致。剩下三个里，有一个用多个线程打印，顺序在 Linux 上也会变；另外两个需要信号或管道，这里还不支持。还有三个用到网络的程序没有算在内。
+- **在 Linux 上编译好的程序。** Rattle 的 `tests/programs` 里有 87 个程序，其中 86 个的输出和退出码与 Linux 上一致。剩下一个用多个线程打印，顺序在 Linux 上也会变。还有两个用到网络的程序没有算在内。
+- **外部代码。** Rattle 的 `tests/ffi` 里有 25 个程序，其中 17 个的结果符合 Rattle 的预期。另外六个需要像 glibc 那样的 C 标准库，而 Zig 带的是 musl。有一个需要 C 的信号处理函数。最后一个要等 C 代码把栈用完，但 Zig 的优化器去掉了它依赖的递归。我们自己写的程序确实用完了栈，也像在 Linux 上一样被终止。
 
 ## 做不到的事
 
-- **不能证明它自己。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。所以，一个程序的可信范围只到系统调用为止。
-- **不是每个程序都能运行。** 还不支持信号、管道、`epoll`、启动其他进程和域名解析。遇到这样的调用会返回 `ENOSYS`。
-- **不能运行别的 Linux 程序。** 它只为 Rattle 编译器和它生成的程序而写。
-- **不能代替 Bazel。** `rattle-win` 不支持外部代码，不能从网上下载 crate，也不支持公理之类的特殊设置。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
+- **不能证明它自己。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。所以，一个程序的可信范围只到系统调用为止。我们能做的是[反复和 Linux 对比](#测试结果)。
+- **不能启动其他程序。** Rattle 的标准库在 Linux 上也做不到。C 代码在 Linux 上可以，在这里会得到错误 `ENOSYS`。
+- **C 代码能做的事比 Linux 上少。** C 的信号处理函数不会运行，不过信号可以结束程序、被忽略，或者从 `signalfd` 读出来。为 glibc 写的 C 程序可能要改一改才能用 musl。
+- **不能运行别的 Linux 程序。** 它只为 Rattle 编译器、它生成的程序和其中的 C 代码而写。
+- **不能代替 Bazel。** `rattle-win` 不能从网上下载 Rattle 的 crate，也不支持给某个 crate 单独设置选项。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
 
 程序监听网络端口时，Windows 会询问是否允许其他设备连接。选择拒绝也没关系，在本机上照常能用。
 
@@ -145,4 +170,4 @@ cargo build --release
 
 ## 许可证
 
-Apache-2.0。Rattle 版权归 Anthropic PBC 所有（Copyright 2026），使用同样的许可证。工具链包含 Rattle 的编译器和标准库，转发时请一并附上 `notices` 文件夹里的许可证。
+Apache-2.0。Rattle 版权归 Anthropic PBC 所有（Copyright 2026），使用同样的许可证。工具链包含 Rattle 的编译器和标准库，转发时请一并附上 `notices` 文件夹里的许可证。带有 C 代码的程序还包含 [musl](https://musl.libc.org) 的一部分，它使用 MIT 许可证。

@@ -66,7 +66,7 @@ pub fn full(path: &Path) -> Result<PathBuf> {
 
 /// `here` is the folder that the compiler runs in and that the user's files are named from. Finished programs hold
 /// those names, which shouldn't tell where on someone's computer they were made.
-pub struct Build { pub toolchain: PathBuf, pub identity: String, pub here: PathBuf, pub threads: String, pub began: Instant, known: RefCell<HashMap<PathBuf, Known>> }
+pub struct Build { pub toolchain: PathBuf, pub identity: String, pub here: PathBuf, pub threads: String, pub began: Instant, known: RefCell<HashMap<PathBuf, Known>>, _alone: std::fs::File }
 
 /// A file's digest, with the time and the size that it had.
 type Known = (SystemTime, u64, String);
@@ -96,6 +96,9 @@ fn beside(path: &Path, ending: &str) -> PathBuf {
     name.push(ending);
     PathBuf::from(name)
 }
+
+/// How much stack C and Rust code can count on. Rattle gives it 100 KiB, and much C code on Windows expects 1 MiB.
+const FOREIGN_STACK: &str = "1048576";
 
 /// What a step is told, and the files that it reads.
 pub struct Step { here: PathBuf, words: Vec<String>, reads: Vec<PathBuf> }
@@ -141,10 +144,32 @@ impl Drop for Turn {
     fn drop(&mut self) { unsafe { ReleaseMutex(self.0); CloseHandle(self.0); } }
 }
 
+/// Waits until no other build uses this folder, for example that of a `watch` in another window.
+fn alone_in(folder: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const DENIED: i32 = 5;
+    const IN_USE: i32 = 32;
+    make_folder(folder)?;
+    let (file, mut is_told, mut denied) = (folder.join(".in-use"), false, 0);
+    loop {
+        match std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).custom_flags(DELETE_ON_CLOSE).open(&file) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(IN_USE) => denied = 0,
+            // Windows also says so for a moment while it deletes the file.
+            Err(e) if e.raw_os_error() == Some(DENIED) && denied < 20 => { denied += 1; std::thread::sleep(std::time::Duration::from_millis(50)); continue; }
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+        if !is_told { eprintln!("Waiting for another rattle-win, which builds in {} too", folder.display()); }
+        is_told = true;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 impl Build {
     pub fn new(toolchain: PathBuf, here: PathBuf) -> Result<Build> {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).to_string();
-        Ok(Build { identity: identity(&toolchain)?, toolchain, here, threads, began: Instant::now(), known: RefCell::default() })
+        Ok(Build { _alone: alone_in(&here.join("target"))?, identity: identity(&toolchain)?, toolchain, here, threads, began: Instant::now(), known: RefCell::default() })
     }
 
     fn step(&self) -> Step { Step { here: self.here.clone(), words: Vec::new(), reads: Vec::new() } }
@@ -283,10 +308,11 @@ impl Build {
         Ok(())
     }
 
-    /// Puts the theorems together and writes the program that they're about.
-    pub fn verdict(&self, program: &Crate, below: &[Crate], options: &[String], output: &Path) -> Result<()> {
+    /// Puts the theorems together and writes the program that they're about. With foreign code, that joins an image.
+    pub fn verdict(&self, program: &Crate, below: &[Crate], options: &[String], image: Option<&Path>, output: &Path) -> Result<()> {
         make_folder(output.parent().expect("it's in a folder"))?;
         let mut step = self.step();
+        if let Some(image) = image { step.file("--image", image).word("--foreign-stack").word(FOREIGN_STACK); }
         for word in options { step.word(word); }
         self.logic(&mut step, true);
         for c in LIBRARY { step.word("--bodies").word(self.library("rtb", c)); }
@@ -324,9 +350,19 @@ impl Build {
         if self.compile("build", last, output, &words)? { Ok(()) } else { Err(format!("{last} doesn't compile")) }
     }
 
-    /// The same, one crate at a time, which can keep a crate's tests.
-    pub fn compile_and_link(&self, crates: &[Crate], output: &Path) -> Result<()> {
+    /// The machine code of each crate, which no theorem covers. With `options`, it's all in one file.
+    pub fn objects(&self, crates: &[Crate], options: &[String]) -> Result<Vec<PathBuf>> {
         self.needs(&format!("{BUILT}/library/core/core.rts"))?;
+        if let (false, Some((last, below))) = (options.is_empty(), crates.split_last()) {
+            for (n, c) in crates.iter().enumerate() { self.code(c, &crates[..n])?; }
+            let (mut object, output) = (self.step(), last.made("program.rts"));
+            object.file("", &last.made("rtb"));
+            for l in LIBRARY { object.word(self.library("rtb", l)); }
+            for b in below { object.file("", &b.made("rtb")); }
+            for word in options { object.word(word); }
+            self.run("object", last, &output, &object)?;
+            return Ok(vec![output]);
+        }
         for (n, c) in crates.iter().enumerate() {
             self.code(c, &crates[..n])?;
             let mut object = self.step();
@@ -335,11 +371,37 @@ impl Build {
             for b in &crates[..n] { object.file("", &b.made("rtg")); }
             self.run("object", c, &c.made("rts"), &object)?;
         }
+        Ok(LIBRARY.iter().map(|l| PathBuf::from(self.library("rts", l))).chain(crates.iter().map(|c| c.made("rts"))).collect())
+    }
+
+    /// Adds the files that the user's crates made to a step, and those of the toolchain by name only.
+    fn add_objects(&self, step: &mut Step, objects: &[PathBuf]) {
+        for path in objects { if path.starts_with(&self.toolchain) { step.word(path.to_string_lossy()); } else { step.file("", path); } }
+    }
+
+    /// Links such files, for a program that no theorem covers.
+    pub fn link(&self, program: &Crate, objects: &[PathBuf], image: Option<&Path>, output: &Path) -> Result<()> {
+        make_folder(output.parent().expect("it's in a folder"))?;
         let mut link = self.step();
         link.word("--unproved");
-        for l in LIBRARY { link.word(self.library("rts", l)); }
-        for c in crates { link.file("", &c.made("rts")); }
-        self.run("link", crates.last().expect("there is a crate"), output, &link)
+        if let Some(image) = image { link.file("--image", image).word("--foreign-stack").word(FOREIGN_STACK); }
+        self.add_objects(&mut link, objects);
+        self.run("link", program, output, &link)
+    }
+
+    /// Writes an object that names the foreign functions that these call.
+    pub fn imports(&self, program: &Crate, objects: &[PathBuf], output: &Path) -> Result<()> {
+        let mut step = self.step();
+        self.add_objects(&mut step, objects);
+        self.run("imports", program, output, &step)
+    }
+
+    /// Writes the Rust functions that a crate's `extern "Rust"` blocks call.
+    pub fn shims(&self, of: &Crate, below: &[Crate], output: &Path) -> Result<()> {
+        let mut step = self.step();
+        self.interfaces(&mut step, below);
+        self.source(&mut step, of)?;
+        self.run("shims", of, output, &step)
     }
 
     /// Checks a crate's contracts and its theorem as its author edits it, as Rattle's `bazel/dev.bzl` does. The proof

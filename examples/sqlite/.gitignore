@@ -1,0 +1,4 @@
+/target/
+/c/sqlite3.c
+/c/sqlite3.h
+/squares.db*
