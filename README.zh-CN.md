@@ -12,10 +12,10 @@
 两次都是真实运行的结果，输出有删节。第二次，编译器不只是拒绝，还找到了让承诺落空的数：`a` = 1、`b` = 0 时，结果会是 0。没有人为此写过测试。
 
 - **编写、证明、测试、运行**，全程不需要 Linux。每次保存后，几秒钟就知道证明还成不成立。
-- **只得到一个 `.exe`**，大约 1.6 MB，不依赖别的东西。
+- **只得到一个 `.exe`**，大约 2 MB，不依赖别的东西。
 - **调用 C、C++ 和 Rust。** 整个 SQLite 数据库都能编进 Rattle 程序。
 - **启动其他程序。** 证明过的程序可以启动 Windows 程序，也可以启动 Linux 程序。
-- **运行 Linux 工具**，例如 BusyBox、jq 和 ripgrep，只要是静态链接的版本。
+- **运行普通的 Linux 程序**，可以直接装 Alpine Linux 或 Ubuntu 的软件包：Python、GCC、Node.js、tmux、PostgreSQL 等等。
 - **在 GitHub 上检查证明。** 有现成的 action，小项目只要 25 秒。
 
 [试一试](#试一试) · [C、C++ 和 Rust](#调用-cc-和-rust) · [Linux 程序](#运行别的-linux-程序) · [GitHub action](#在-github-上检查证明) · [命令](#命令) · [原理](#原理) · [测试结果](#测试结果) · [做不到的事](#做不到的事)
@@ -87,24 +87,39 @@ println!("where.exe ended with {} and printed {} bytes", found.status, found.tex
 
 ## 运行别的 Linux 程序
 
-和 Rattle 无关的 Linux 程序，`rattle-win` 也能运行，只要它是静态链接的，也就是自带全部依赖库。很多工具都发布了这样的版本。比如下面几行会装好一个 Linux shell 和 400 个小工具，全在一个 1 MB 的文件里：
+和 Rattle 无关的 Linux 程序，`rattle-win` 也能运行。它可以带上一个小型 Linux 系统，里面有包管理器，大多数程序一条命令就能装好。不用虚拟机，也不用装 WSL。先用 Alpine Linux 试试，只要下载 4 MB：
 
 ```powershell
-curl.exe -LO https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
-mkdir bin
-.\rattle-win busybox --install bin
-$env:PATH = "$PWD\bin;$env:PATH"
-.\rattle-win busybox sh
+.\rattle-win setup alpine
+.\rattle-win alpine
 ```
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/shell-dark-zh.svg">
-  <img src="docs/shell-light-zh.svg" width="880" alt="在 Windows 上使用 BusyBox 的 shell。uname -sm 显示 Linux x86_64，cmd.exe /c ver 显示 Windows 的版本，1 到 1000 相加得 500500，where.exe 找到了 cmd.exe。">
+  <img src="docs/shell-light-zh.svg" width="880" alt="在 Windows 上使用 Alpine Linux。/etc/alpine-release 显示 3.25.1，apk add 装好 Python，用它把 1 到 1000 相加得 500500，cmd.exe /c ver 显示 Windows 的版本，where.exe 找到了 cmd.exe。">
 </picture>
 
-在这个 shell 里，Linux 程序和 Windows 程序可以混着用。命令行编辑、Ctrl+C、`vi` 和 `less` 也都能用。
+想用 Ubuntu，就把 `alpine` 换成 `ubuntu`，装软件包用 `apt-get update` 和 `apt-get install`。也可以不进 shell，直接运行一个程序：`rattle-win ubuntu python3 script.py`。
 
-我们还试过 jq、ripgrep、fd、fzf、hyperfine 和 Task，这些工具有用 C 写的，有用 Rust 写的，也有用 Go 写的。启动一个程序大约要 6 毫秒。这本来是为了 Rattle 里的 C 代码做的，顺带有了这个用处，并不能代替 WSL：依赖动态库的程序运行不了，[也还有些功能没做](#做不到的事)。
+下面这些我们都试过：
+
+| | |
+|---|---|
+| **语言** | Python（含 NumPy）、Node.js、Java、PHP、Perl、GCC、Rust 和 Cargo |
+| **工具** | Git、Make、FFmpeg、ripgrep、tmux、htop、vi |
+| **服务器** | PostgreSQL 和 Redis |
+
+- **你的文件**在 `/c`、`/d` 等目录下，shell 打开时就在你当前的文件夹里。`cmd.exe` 这样的 Windows 程序在里面照样能用。
+- **终端**和平时一样：命令行编辑、Ctrl+C、Ctrl+Z 配合 `fg` 和 `bg`，占满整个窗口的程序也没问题。tmux 里的程序在窗口关掉之后还会继续运行。
+- **速度**就是你处理器的速度。启动一个小程序，在 Alpine 里大约 16 毫秒，在 Ubuntu 里大约 19 毫秒，而 Windows 自己的 `hostname.exe` 是 17 毫秒。要连续启动几千个程序的事情会慢一些：装 Python，在 Alpine 里用了 3 秒，在 Ubuntu 里用了 47 秒。
+- **不想要了**，删掉就行。每个系统都是 `rattle-win.exe` 旁边的一个普通文件夹，删掉文件夹就什么都不剩。
+
+> [!WARNING]
+> 这不是沙盒。Linux 程序以为自己是 root，实际拿到的是你在 Windows 上的权限，能读也能改你的所有文件。只运行你在 Windows 上也敢运行的东西。
+
+静态链接的程序自带全部依赖库，连 Linux 系统都不用装，例如 `rattle-win jq` 会直接运行当前文件夹里的 `jq`。我们试过 BusyBox、jq、ripgrep、fd、fzf、hyperfine 和 Task，有用 C 写的，有用 Rust 写的，也有用 Go 写的。
+
+WSL 里运行的是真正的 Linux，这里不是，所以[还有些事情做不到](#做不到的事)。
 
 ## 在 GitHub 上检查证明
 
@@ -140,7 +155,11 @@ jobs:
 | `rattle-win test [文件夹] [-- 关键词]` | 证明并运行 `#[test]` 函数，写了关键词就只运行名字里有它的 |
 | `rattle-win watch [文件夹]` | 每次保存文件后自动重新检查 |
 | `rattle-win rattle 参数` | 直接调用 Rattle 编译器 |
-| `rattle-win 程序 [参数]` | 运行 Linux 程序：Rattle 编译器生成的，或者[别的静态程序](#运行别的-linux-程序) |
+| `rattle-win 程序 [参数]` | 运行 Linux 程序：Rattle 编译器生成的，或者[别的程序](#运行别的-linux-程序) |
+| `rattle-win setup alpine`（或 `ubuntu`） | 下载一个小型 Linux 系统 |
+| `rattle-win alpine [程序 参数]`（或 `ubuntu`） | 运行其中的程序，不写程序就打开 shell |
+| `rattle-win unpack 压缩包 文件夹` | 从 `.tar.gz` 解压别的 Linux 系统 |
+| `rattle-win in 文件夹 [程序 参数]` | 和 `alpine` 一样，用的是那个文件夹里的系统 |
 | `rattle-win kill 进程号 [信号]` | 给正在等信号的程序发送 `TERM` 或别的信号 |
 
 还有两个选项：
@@ -167,7 +186,7 @@ Rattle 的证明检查器不接受 Windows 换行符。`rattle-win new` 会加�
 |---|---|---|
 | 写第一个程序之前 | 构建编译器：12 核、32 GB 内存，4 到 6 小时 | 下载就行 |
 | 编译器、标准库和证明检查器 | Rattle 自己的 | 同样的文件 |
-| 得到什么 | Linux 程序 | 大约 1.6 MB 的 `.exe`，不依赖别的东西 |
+| 得到什么 | Linux 程序 | 大约 2 MB 的 `.exe`，不依赖别的东西 |
 | 测试、`-O3`、边改边查 | 支持 | 支持 |
 | 管道、信号、`epoll`、套接字、域名解析 | 支持 | 支持 |
 | 调用 C、C++ 和 Rust | 支持 | 支持 |
@@ -181,7 +200,7 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 - **线程指针。** C 代码靠 `fs` 寄存器找到当前线程的数据，而 Windows 会不断重置这个寄存器。编译器里用到它的 2,231 处都换成跳转，改用 Windows 自己的线程存储。
 
 <details>
-<summary>栈、C 代码和 <code>fork</code></summary>
+<summary>栈、C 代码、<code>fork</code> 和动态库</summary>
 
 跳过去执行的代码不能往栈指针以下写东西，因为 Linux 程序可能在那里存着数据。出于同样的原因，所有内存都提前申请好。如果等到出异常时再由加载器补上，Windows 会先把异常信息写到那个位置。
 
@@ -189,18 +208,20 @@ C 代码走的是同一条路：Rattle 编译器写明需要哪些函数，Zig �
 
 Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个功能。这里的做法是新建一个进程，由加载器给它同样地址上的同样内存、同样的已打开文件，再让它从同一个位置接着运行。大多数程序调用 `fork` 只是为了马上启动另一个程序，这种情况什么都不用复制。
 
+依赖动态库的程序，和在 Linux 上一样，由系统里的 `ld.so` 拼装起来。它每装入一个库，里面的代码就按同样的办法改写一遍。光是 Ubuntu 的 C 标准库就有 5,191 处要改，所以较大的库改写一次后会把结果存下来，下次启动直接用。结果放在临时文件夹的 `rattle-win-code` 里，最多占 256 MB，随时可以删掉。
+
 </details>
 
 设置 `RATTLE_WIN_TRACE=1` 可以打印每一次系统调用。
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，安装并运行 Alpine Linux 和 Ubuntu 里的程序，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
 
 | 和 Linux 或 Rattle 的预期对比 | 结果 |
 |---|---|
 | 280 组随机系统调用，每次改动后都跑 | 56,000 个回答全部相同 |
-| 六个 C 程序（两种 C 标准库）和一段 BusyBox shell 脚本，每次改动后都跑 | 每一行都相同 |
+| 14 个 C 和 C++ 程序（两种 C 标准库）和一段 BusyBox shell 脚本，每次改动后都跑 | 每一行都相同 |
 | 证明的各个步骤，以及生成的光线追踪器 | 逐字节相同 |
 | Rattle 的入门程序 | 26 个全部符合 |
 | Rattle 测试里在 Linux 上编译好的程序 | 87 个全部相同 |
@@ -210,7 +231,8 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 <summary>测试方法，以及和 Linux 不一样的地方</summary>
 
 - **回答和 Linux 相同。** 我们写了[一个测试程序](tests/random_calls.c)，随机调用和文件、文件夹、管道、内存、锁、定时器、信号有关的系统调用，并记下每个回答。每次改动之后，GitHub 都会在 Linux 和这里各跑 280 组，56,000 个回答必须全部相同。我们自己另外跑了六千多组，也包括套接字。套接字和少数文件操作的回答会有差别，例如 Windows 不允许把映射到内存里的文件截短，也不允许给里面有文件开着的文件夹改名。
-- **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍，在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
+- **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。[另外八个](tests/shared)检查动态库、文件和权限、文件锁、终端、任务控制和共享内存。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍（其中用 C++ 写的那个只用 glibc），在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
+- **软件包里的程序。** 在 Alpine 3.25 和 Ubuntu 26.04 里，我们都编译并运行了 C++ 和 Rust 程序，运行了 Java、带 worker 的 Node.js、PHP、Perl、Git、Make 和 FFmpeg，还有 Python 的 NumPy、`asyncio` 和 `multiprocessing` 的三种启动方式。在 Ubuntu 里，PostgreSQL 18 用并行进程完成了查询，它自带的压力测试 `pgbench` 没有一个事务失败；Redis 每秒回答大约 7 万个请求。当然，没试过的程序我们不能保证。
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
@@ -222,9 +244,10 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 
 ## 做不到的事
 
-- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 10,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
+- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 15,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
 - **不能证明 C 代码或其他程序。** 它能运行它们，但证明里只能相信它们的承诺。
-- **不能运行所有的 Linux 程序。** 依赖动态库的程序运行不了，Linux 发行版自带的程序大多是这种。Ctrl+Z 不能暂停程序，`/proc` 里只有几个文件，`fork` 出来的副本也不共享 `flock` 锁。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
+- **不是完整的 Linux。** 这里没有 Linux 内核，所以容器、`gdb` 这样的调试器和需要图形窗口的程序都用不了。程序暂时也没办法在文件变动时收到通知（`inotify`），有些开发服务器要用到它。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
+- **不能把用户隔开。** 这里的 Linux 系统会记住文件的所有者和权限，但不会真的拦人。运行的所有程序都拥有你的权限。
 - **不能代替 Bazel。** `rattle-win` 不能从网上下载 Rattle 的 crate，也不支持给某个 crate 单独设置选项。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
 
 程序监听网络端口时，Windows 会询问是否允许其他设备连接。选择拒绝也没关系，在本机上照常能用。

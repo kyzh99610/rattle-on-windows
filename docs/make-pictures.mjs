@@ -27,11 +27,11 @@ function mark(color, { waves = false } = {}) {
 }
 writeFileSync(`${out}/logo.svg`, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><rect width="128" height="128" rx="28" fill="${INK}"/>${mark(LIME)}</svg>\n`)
 
-// `demo` is the same program twice, and `shell` a session in BusyBox's shell. All output is real, and only shortened.
+// `demo` is the same program twice, and `shell` a session in Alpine's shell. All output is real, and only shortened.
 const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 const text = {
-  en: { ok: 'The program keeps its promises', bad: 'Change one character, and it is refused', shell: "A Linux shell, with Windows' programs in it" },
-  zh: { ok: '程序守住了承诺', bad: '改一个字符，就编译不过', shell: 'Linux shell 里也能用 Windows 程序' },
+  en: { ok: 'The program keeps its promises', bad: 'Change one character, and it is refused', shell: 'Alpine Linux and its packages, without WSL' },
+  zh: { ok: '程序守住了承诺', bad: '改一个字符，就编译不过', shell: '不用 WSL，也有 Alpine Linux 和它的软件包' },
 }
 const themes = {
   dark: { bg: '#0F1A14', side: '#14221A', line: '#2A3F33', text: '#DDE8DF', dim: '#93A99A', good: LIME, bad: '#FF9273', mark: '#4A2A1F' },
@@ -45,11 +45,11 @@ for (const [lang, words] of Object.entries(text)) for (const [theme, c] of Objec
     { title: words.ok, color: c.good, sign: '<', lines: [['> rattle-win run hello', c.dim], ['hello is proved, after 1.9 s', c.text], ['the finished program is verified, after 4.5 s', c.text], ['23', c.good]] },
     { title: words.bad, color: c.bad, sign: '>', lines: [['> rattle-win run hello', c.dim], ["error: `larger` has goals that its tactic doesn't prove", c.bad], ['  goal returns, line 7 : ⟦a ≤ result⟧ …', c.text], ['  … the goal does not follow.', c.text], ['  … at `known.args.a` = `1`, `known.if-a-b.value` = `0`, …', c.text], ['rattle-win: hello was refused, in the step `theorem`', c.bad]] },
   ], shell: [
-    { title: words.shell, color: c.good, code: [plain('> rattle-win busybox sh', c.dim), plain('$ uname -sm'), plain('$ cmd.exe /c ver | tail -n 1'), plain('$ seq 1000 | paste -sd+ | bc'), plain('$ where.exe cmd.exe | tr A-Z a-z')],
-      lines: [plain(''), plain('Linux x86_64', c.good), plain('Microsoft Windows [Version 10.0.26300.10253]', c.good), plain('500500', c.good), plain('c:\\windows\\system32\\cmd.exe', c.good)] },
+    { title: words.shell, color: c.good, code: [plain('> rattle-win alpine', c.dim), plain('$ cat /etc/alpine-release'), plain('$ apk add -q python3'), plain("$ python3 -c 'print(sum(range(1001)))'"), plain('$ cmd.exe /c ver | tail -n 1'), plain('$ where.exe cmd.exe | tr A-Z a-z')],
+      lines: [plain(''), plain('3.25.1', c.good), plain(''), plain('500500', c.good), plain('Microsoft Windows [Version 10.0.26300.10253]', c.good), plain('c:\\windows\\system32\\cmd.exe', c.good)] },
   ] }
   for (const [name, cards] of Object.entries(pictures)) {
-  const [H, split] = name === 'demo' ? [214, 348] : [192, 400]
+  const [H, split] = name === 'demo' ? [214, 348] : [214, 400]
   let s = '', y = 0
   cards.forEach((card, k) => {
     s += `<g transform="translate(0.5 ${y + 0.5})"><rect width="${W - 1}" height="${H}" rx="12" fill="${c.bg}" stroke="${c.line}"/>`
