@@ -21,6 +21,7 @@ mod proc;
 mod project;
 mod rewrite;
 mod rules;
+mod segments;
 mod setup;
 mod shared;
 mod signals;

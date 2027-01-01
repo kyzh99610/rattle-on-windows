@@ -66,8 +66,8 @@ fn inside(root: &str, name: &str) -> String { let rest = encode_path(name); if r
 pub fn absolute(name: &str) -> String {
     match name.as_bytes() {
         [b'/', drive, rest @ ..] if drive.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/')) => format!("{}:\\{}", *drive as char, if root().is_some() { encode_path(&name[2..]) } else { name[2..].trim_start_matches('/').replace('/', "\\") }),
-        [b'/', b't', b'm', b'p', rest @ ..] if matches!(rest.first(), None | Some(b'/')) => {
-            let (temp, rest) = (std::env::temp_dir(), if root().is_some() { encode_path(&name[4..]) } else { name[4..].replace('/', "\\") });
+        [b'/', b't', b'm', b'p', rest @ ..] if matches!(rest.first(), None | Some(b'/')) && root().is_none() => {
+            let (temp, rest) = (std::env::temp_dir(), name[4..].replace('/', "\\"));
             let temp = temp.to_string_lossy();
             format!("{}\\{}", temp.trim_end_matches('\\'), rest.trim_start_matches('\\'))
         }
@@ -217,32 +217,42 @@ fn walk(place: &str, follows_last: bool) -> Result<String, i64> {
 #[derive(Default)]
 struct About { times: [u64; 5], sizes: [u64; 2], attributes: u32, tag: u32, links: u32, rights: u32, flags: u32, user: u32, group: u32, mode: u32, device: [u32; 2] }
 
-/// The permissions that somebody gave to an open file, if anybody did.
-pub fn mode(handle: Handle) -> Option<u32> {
+/// The permissions that somebody gave to an open file, its user and its group, each if anybody set it.
+pub fn about(handle: Handle) -> (Option<u32>, [Option<u32>; 2]) {
     const ABOUT_LINUX: u32 = 70;
-    const HAS_MODE: u32 = 4;
     let (mut about, mut status) = (About::default(), [0u64; 2]);
-    let found = unsafe { NtQueryInformationFile(handle, &mut status, (&mut about as *mut About).cast(), size_of::<About>() as u32, ABOUT_LINUX) };
-    (found >= 0 && about.flags & HAS_MODE != 0).then_some(about.mode & 0o7777)
+    let found = unsafe { NtQueryInformationFile(handle, &mut status, (&mut about as *mut About).cast(), size_of::<About>() as u32, ABOUT_LINUX) } >= 0;
+    let has = |bit: u32, value: u32| (found && about.flags & bit != 0).then_some(value);
+    (has(4, about.mode & 0o7777), [has(1, about.user), has(2, about.group)])
 }
 
-/// Keeps a file's permissions. `kind` has the other bits of its mode. File systems other than NTFS can't do that.
-pub fn set_mode(handle: Handle, kind: u32, mode: u32) -> bool {
+/// Keeps a number with a file, as WSL does. File systems other than NTFS can't do that.
+fn keep(handle: Handle, name: &[u8; 6], value: u32) -> bool {
     let mut data = vec![0u8, 0, 0, 0, 0, 6, 4, 0];
-    data.extend(b"$LXMOD\0");
-    data.extend((kind | mode & 0o7777).to_le_bytes());
+    data.extend(name);
+    data.push(0);
+    data.extend(value.to_le_bytes());
     unsafe { NtSetEaFile(handle, &mut [0u64; 2], data.as_ptr().cast(), data.len() as u32) >= 0 }
 }
 
+/// Keeps a file's permissions. `kind` has the other bits of its mode.
+pub fn set_mode(handle: Handle, kind: u32, mode: u32) -> bool { keep(handle, b"$LXMOD", kind | mode & 0o7777) }
+
+/// Keeps who a file belongs to, where `u32::MAX` means no change.
+pub fn set_owner(handle: Handle, [user, group]: [u32; 2]) -> bool { (user == u32::MAX || keep(handle, b"$LXUID", user)) && (group == u32::MAX || keep(handle, b"$LXGID", group)) }
+
 /// `is_special` is for a file that stands for something else, such as a socket.
-pub fn set_mode_of(place: &[u16], kind: u32, mode: u32, is_special: bool) -> bool {
+pub fn set_mode_of(place: &[u16], kind: u32, mode: u32, is_special: bool) -> bool { open_to_keep(place, is_special, |handle| set_mode(handle, kind, mode)) }
+pub fn set_owner_of(place: &[u16], owner: [u32; 2], is_special: bool) -> bool { open_to_keep(place, is_special, |handle| set_owner(handle, owner)) }
+
+fn open_to_keep(place: &[u16], is_special: bool, keeps: impl FnOnce(Handle) -> bool) -> bool {
     const MAY_SET: u32 = 0x10 | 0x80;
     unsafe {
         let handle = CreateFileW(place.as_ptr(), MAY_SET, 7, std::ptr::null(), 3, if is_special { ITSELF } else { 0x0200_0000 }, 0);
         if handle == INVALID { return false; }
-        let is_set = set_mode(handle, kind, mode);
+        let is_kept = keeps(handle);
         CloseHandle(handle);
-        is_set
+        is_kept
     }
 }
 

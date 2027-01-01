@@ -2,7 +2,7 @@
 
 use crate::files::{self, HERE};
 use crate::signals::{self, EINTR, RESTARTS, Sender};
-use crate::{alarms, context::Context, events, family, image, memory, net, rules, system, win::*};
+use crate::{alarms, context::Context, events, family, image, memory, net, rules, segments, system, win::*};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -143,6 +143,10 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             84 => files::remove(HERE, a, true),
             86 => files::link(HERE, a, HERE, b),
             87 => files::remove(HERE, a, false),
+            29 => segments::get(a, b, d),
+            30 => segments::attach(a, b, d),
+            31 => segments::control(a, b, d),
+            67 => segments::detach(a),
             88 => files::symbolic_link(a, HERE, b),
             89 => files::read_link(HERE, a, b, d),
             90 => files::set_mode(HERE, a, b),

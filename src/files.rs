@@ -768,6 +768,7 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         }
         let mode = new_mode(mode);
         if is_new && mode != 0o644 { tree::set_mode(handle, 0o100000, mode); }
+        if is_new && let Some(maker) = system::maker() { tree::set_owner_of(&name, maker, false); }
         add(What::File(handle), status, closes)
     }
 }
@@ -807,7 +808,7 @@ fn special(name: &[u16]) -> Option<Special> {
         const ATTRIBUTES_AND_TAG: i32 = 9;
         let is_known = GetFileInformationByHandleEx(handle, ATTRIBUTES_AND_TAG, tag.as_mut_ptr().cast(), 8) != 0 && GetFileInformationByHandle(handle, &mut info) != 0;
         let (type_bits, usual) = match tag[1] { NAMED_PIPE => (0o010000, 0o644), NAMED_SOCKET => (0o140000, 0o755), _ => (0, 0) };
-        let mode = type_bits | tree::mode(handle).unwrap_or(usual);
+        let mode = type_bits | tree::about(handle).0.unwrap_or(usual);
         CloseHandle(handle);
         SetLastError(CANT_ACCESS);
         // The numbers of processes, which other names start with, are smaller.
@@ -836,7 +837,7 @@ unsafe fn make_special(folder: u64, name: u64, kind: u32, mode: u64) -> i64 {
         tree::set_mode(handle, if kind == NAMED_PIPE { 0o010000 } else { 0o140000 }, new_mode(mode));
         let result = result(DeviceIoControl(handle, SET_REPARSE_POINT, [kind, 0].as_ptr().cast(), 8, std::ptr::null_mut(), 0, &mut 0, std::ptr::null_mut()));
         CloseHandle(handle);
-        if result < 0 { DeleteFileW(name.as_ptr()); }
+        if result < 0 { DeleteFileW(name.as_ptr()); } else if let Some(maker) = system::maker() { tree::set_owner_of(&name, maker, true); }
         result
     }
 }
@@ -1009,9 +1010,12 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
                 CloseHandle(handle);
                 return result;
             }
-            let Some(Special { id, mode, .. }) = special(&name) else { return name_error(&name) };
-            describe_as(mode, id, 0, to);
-            return 0;
+            let Some(Special { mode, .. }) = special(&name) else { return name_error(&name) };
+            let handle = CreateFileW(name.as_ptr(), MAY_SEE_ALL, 7, std::ptr::null(), 3, ITSELF, 0);
+            let result = describe(handle, to, None);
+            CloseHandle(handle);
+            put(to + 24, mode);
+            return result;
         }
         let result = describe(handle, to, link);
         CloseHandle(handle);
@@ -1043,7 +1047,9 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<String>) -> i64 {
         put(to + 16, info.links as u64);
         let writable = if info.attributes & 1 != 0 { !0o222 } else { !0 };
         let kind = if info.attributes & 0x10 != 0 { 0o040000 } else { 0o100000 };
-        put(to + 24, if link.is_some() { 0o120777 } else { kind | tree::mode(handle).unwrap_or(if info.attributes & 0x10 != 0 { 0o755u32 } else { 0o644 }) & writable });
+        let (mode, owner) = tree::about(handle);
+        if tree::root().is_some() { put(to + 28, [0, 1].map(|n| owner[n].unwrap_or(system::owner()[n]))); }
+        put(to + 24, if link.is_some() { 0o120777 } else { kind | mode.unwrap_or(if info.attributes & 0x10 != 0 { 0o755u32 } else { 0o644 }) & writable });
         put(to + 48, size);
         put(to + 64, size.div_ceil(512));
         for (at, [low, high]) in [(72, info.accessed), (88, info.written), (104, info.written)] {
@@ -1285,6 +1291,7 @@ pub unsafe fn make_folder(folder: u64, name: u64, mode: u64) -> i64 {
         if CreateDirectoryW(path.as_ptr(), std::ptr::null()) == 0 { return name_error(&path); }
         let mode = new_mode(mode);
         if mode != 0o755 { tree::set_mode_of(&path, 0o040000, mode, false); }
+        if let Some(maker) = system::maker() { tree::set_owner_of(&path, maker, false); }
         0
     }
 }
@@ -1432,7 +1439,36 @@ unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
     }
 }
 
-pub unsafe fn set_mode(folder: u64, name: u64, mode: u64) -> i64 { unsafe { set_writable(&path!(folder, name), mode) } }
+/// Where one of Windows' own links leads, as Windows only follows it where a file is opened.
+fn behind(name: Vec<u16>) -> Vec<u16> {
+    unsafe {
+        let attributes = GetFileAttributesW(name.as_ptr());
+        if attributes == u32::MAX || attributes & 0x400 == 0 { return name; }
+        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        if handle == INVALID { return name; }
+        let found = full_name(handle);
+        CloseHandle(handle);
+        found.map_or(name, |found| found.encode_utf16().chain([0]).collect())
+    }
+}
+
+pub unsafe fn set_mode(folder: u64, name: u64, mode: u64) -> i64 { unsafe { set_writable(&behind(path!(folder, name)), mode) } }
+
+pub unsafe fn set_owner(folder: u64, name: u64, follows: bool, owner: [u32; 2]) -> i64 {
+    unsafe {
+        let name = if follows { path!(folder, name) } else { own_path!(folder, name) };
+        let name = if follows { behind(name) } else { name };
+        tree::set_owner_of(&name, owner, GetFileAttributesW(name.as_ptr()) & 0x400 != 0);
+    }
+    0
+}
+
+pub unsafe fn set_open_owner(number: u64, owner: [u32; 2]) -> i64 {
+    let open = any!(number);
+    let What::File(handle) = open.what else { return 0 };
+    if let Some(name) = full_name(handle) { tree::set_owner_of(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), owner, false); }
+    0
+}
 
 pub unsafe fn set_open_mode(number: u64, mode: u64) -> i64 {
     let open = open!(number);

@@ -27,7 +27,10 @@ pub fn become_one(of_group: bool, wanted: [u64; 3], sets_all_for_root: bool) -> 
     0
 }
 
-/// `chown`. Windows has other users than Linux, so this only says whether Linux would let the program.
+/// Who new files belong to, if that isn't the owner of everything.
+pub fn maker() -> Option<[u32; 2]> { Some([ids(false)[1], ids(true)[1]]).filter(|ids| tree::root().is_some() && *ids != owner()) }
+
+/// `chown`. Windows has other users than Linux, so files only remember it, and only those in a tree.
 pub unsafe fn give_away(call: u64, [a, b, c, d, e]: [u64; 5]) -> i64 {
     const NOT_THROUGH_LINKS: u64 = 0x100;
     const ITSELF: u64 = 0x1000;
@@ -40,8 +43,18 @@ pub unsafe fn give_away(call: u64, [a, b, c, d, e]: [u64; 5]) -> i64 {
     } };
     if found < 0 { return found; }
     let wanted = if call == 260 { [c, d] } else { [b, c] };
-    let is_allowed = ids(false)[1] == 0 || wanted.iter().zip([false, true]).all(|(&id, of_group)| id as u32 == u32::MAX || ids(of_group)[1] == id as u32);
-    if is_allowed { 0 } else { -1 }
+    let wanted = wanted.map(|id| id as u32);
+    let is_allowed = ids(false)[1] == 0 || wanted.iter().zip([false, true]).all(|(&id, of_group)| id == u32::MAX || ids(of_group)[1] == id);
+    if !is_allowed { return -1; }
+    let now = unsafe { crate::calls::get::<[u32; 2]>(to + 28) };
+    let changes = wanted.iter().zip(now).any(|(&id, now)| id != u32::MAX && id != now);
+    if !changes || tree::root().is_none() { return 0; }
+    unsafe { match call {
+        93 => files::set_open_owner(a, wanted),
+        92 | 94 => files::set_owner(files::HERE, a, call == 92, wanted),
+        _ if e & ITSELF != 0 && (b == 0 || crate::calls::get::<u8>(b) == 0) => files::set_open_owner(a, wanted),
+        _ => files::set_owner(a, b, e & NOT_THROUGH_LINKS == 0, wanted),
+    } }
 }
 
 /// The program that is running, which Linux calls `/proc/self/exe`.

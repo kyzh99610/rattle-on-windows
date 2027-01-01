@@ -17,7 +17,7 @@ use crate::events::{self, EINVAL, Object, Turn};
 use crate::files::{self, Giving, Open, Receiver, Table, What};
 use crate::shared::{self, Pass, Process, Shared, State, pass};
 use crate::signals::{self, Info, Sender};
-use crate::{image, memory, system, tree, win::*};
+use crate::{image, memory, segments, system, tree, win::*};
 use std::ffi::{CStr, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -134,6 +134,7 @@ fn about_end(number: u32, status: u32) -> Info {
 
 /// This program ends now, in this way.
 pub fn ends(status: u32) {
+    segments::let_go();
     let Some(seat) = SEAT.get() else { return };
     let mut own = seat.lock();
     if own.status.is_none() { own.status = Some(status); }
@@ -378,8 +379,8 @@ struct Birth {
 }
 pass!(Birth { number, has_seat, files, signals, umask, ids, copy, program });
 
-struct Copied { parent: u64, context: context::Given, memory: memory::Given, image: image::Given, program: String, number_to: u64 }
-pass!(Copied { parent, context, memory, image, program, number_to });
+struct Copied { parent: u64, context: context::Given, memory: memory::Given, segments: Vec<([u64; 2], u32)>, image: image::Given, program: String, number_to: u64 }
+pass!(Copied { parent, context, memory, segments, image, program, number_to });
 
 struct Program { path: String, args: Vec<Vec<u8>>, env: Vec<Vec<u8>> }
 pass!(Program { path, args, env });
@@ -472,6 +473,7 @@ pub fn born() {
             (Some(copy), _) => {
                 let _ = system::PROGRAM.set(copy.program.into());
                 if !memory::receive(copy.memory, &opens, copy.parent as Handle) || !image::receive(copy.image, copy.parent as Handle) { fails("the addresses of this process's memory are taken"); }
+                segments::receive(copy.segments);
                 CloseHandle(copy.parent as Handle);
                 if copy.number_to != 0 { put(copy.number_to, self::number()); }
                 Context::receive(&copy.context)
@@ -508,7 +510,7 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
         let memory = memory::give(&held, &mut giving)?;
         let mut parent = 0;
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), to.handle, &mut parent, MAY_READ, 0, 0) };
-        let copy = Copied { parent: parent as u64, context: registers, memory, image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
+        let copy = Copied { parent: parent as u64, context: registers, memory, segments: segments::give(), image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
         its_seat = Some(new_seat(to, parent_group, parent_session, true));
         Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: Some(copy), program: None })
     });
@@ -700,6 +702,7 @@ fn stand_in(process: Handle, pumps: Vec<std::thread::JoinHandle<()>>, is_ours: b
     let _ = IN_PLACE.set((process, is_ours));
     signals::stop_others();
     files::let_go();
+    segments::let_go();
     unsafe { WaitForSingleObject(process, u32::MAX) };
     ends(status_of(process));
     // What it wrote still has to get to whoever reads it.

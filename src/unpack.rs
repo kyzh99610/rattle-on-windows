@@ -76,6 +76,8 @@ pub fn unpack(archive: &Path, folder: &Path) -> Result<usize> {
         let wrong = |e: std::io::Error| format!("{}: {e}", to.display());
         let mode = number(&header[100..108]) as u32 & 0o7777;
         let wide = || to.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let owner = [number(&header[108..116]) as u32, number(&header[116..124]) as u32];
+        let keep_owner = || if owner != [0; 2] { tree::set_owner_of(&wide(), owner, header[156] == b'2'); };
         if header[156] != b'5' && let Some(parent) = to.parent() { std::fs::create_dir_all(parent).map_err(wrong)?; }
         match header[156] {
             b'5' => {
@@ -91,6 +93,8 @@ pub fn unpack(archive: &Path, folder: &Path) -> Result<usize> {
                 file.flush().map_err(wrong)?;
                 if mode != 0o644 { tree::set_mode(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as _, 0o100000, mode); }
                 let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(number(&header[136..148])));
+                drop(file);
+                keep_owner();
                 skip(&mut input, rest)?;
                 count += 1;
                 continue;
@@ -98,6 +102,7 @@ pub fn unpack(archive: &Path, folder: &Path) -> Result<usize> {
             // Devices and pipes. Programs here find those in `/dev` without files.
             _ => {}
         }
+        keep_owner();
         skip(&mut input, length + rest)?;
         count += 1;
     }
