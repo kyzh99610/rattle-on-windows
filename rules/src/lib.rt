@@ -58,7 +58,8 @@ pub fn steps_to_wait(nanoseconds: u64) -> u64
     if nanoseconds % 100 == 0 { whole } else { whole + 1 }
 }
 
-/// Whether nothing of `part` is in use. Memory is given out only after this said so.
+/// Whether nothing of `part` is in use. The loader only picks a place for new memory after this said so. Where a program
+/// names the address itself, Linux puts new memory there in any case.
 pub fn is_free(used: &[(u64, u64)], part: (u64, u64)) -> bool
     ensures { result ≡ true → (byte : ℕ) → specs.In byte part → ¬ specs.Covered byte used.now }
 {

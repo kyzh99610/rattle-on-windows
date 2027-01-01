@@ -1,4 +1,5 @@
-// Makes the pictures of the repository's front page. node make.mjs OUT
+// Makes the pictures of the repository's front page.
+//   node make-pictures.mjs OUT [drawings]    with `drawings`, not those that need Edge
 import { writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
@@ -26,30 +27,36 @@ function mark(color, { waves = false } = {}) {
 }
 writeFileSync(`${out}/logo.svg`, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><rect width="128" height="128" rx="28" fill="${INK}"/>${mark(LIME)}</svg>\n`)
 
-// The demo: the same program twice, with the real output of `rattle-win run`.
+// `demo` is the same program twice, and `shell` a session in BusyBox's shell. All output is real, and only shortened.
 const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 const text = {
-  en: { ok: 'The program keeps its promises', bad: 'Change one character, and it is refused' },
-  zh: { ok: '程序守住了承诺', bad: '改一个字符，就编译不过' },
+  en: { ok: 'The program keeps its promises', bad: 'Change one character, and it is refused', shell: "A Linux shell, with Windows' programs in it" },
+  zh: { ok: '程序守住了承诺', bad: '改一个字符，就编译不过', shell: 'Linux shell 里也能用 Windows 程序' },
 }
 const themes = {
   dark: { bg: '#0F1A14', side: '#14221A', line: '#2A3F33', text: '#DDE8DF', dim: '#93A99A', good: LIME, bad: '#FF9273', mark: '#4A2A1F' },
   light: { bg: '#FAFCF8', side: '#EFF5EC', line: '#CCD9CD', text: '#1A2A20', dim: '#5A6E61', good: '#1F7338', bad: '#B23A1B', mark: '#FBDCD1' },
 }
 for (const [lang, words] of Object.entries(text)) for (const [theme, c] of Object.entries(themes)) {
-  const W = 880, split = 348, lh = 22, mono = `ui-monospace, 'Cascadia Mono', Consolas, 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace`
+  const W = 880, lh = 22, mono = `ui-monospace, 'Cascadia Mono', Consolas, 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace`
   const code = sign => ['fn larger(a: u64, b: u64) -> u64', '    ensures { a ≤ result }', '    ensures { b ≤ result }', '{', `    if a ${sign} b { b } else { a }`, '}']
-  const cards = [
+  const plain = (l, color = c.text) => [l, color]
+  const pictures = { demo: [
     { title: words.ok, color: c.good, sign: '<', lines: [['> rattle-win run hello', c.dim], ['hello is proved, after 1.9 s', c.text], ['the finished program is verified, after 4.5 s', c.text], ['23', c.good]] },
     { title: words.bad, color: c.bad, sign: '>', lines: [['> rattle-win run hello', c.dim], ["error: `larger` has goals that its tactic doesn't prove", c.bad], ['  goal returns, line 7 : ⟦a ≤ result⟧ …', c.text], ['  … the goal does not follow.', c.text], ['  … at `known.args.a` = `1`, `known.if-a-b.value` = `0`, …', c.text], ['rattle-win: hello was refused, in the step `theorem`', c.bad]] },
-  ]
-  const H = 214
+  ], shell: [
+    { title: words.shell, color: c.good, code: [plain('> rattle-win busybox sh', c.dim), plain('$ uname -sm'), plain('$ cmd.exe /c ver | tail -n 1'), plain('$ seq 1000 | paste -sd+ | bc'), plain('$ where.exe cmd.exe | tr A-Z a-z')],
+      lines: [plain(''), plain('Linux x86_64', c.good), plain('Microsoft Windows [Version 10.0.26300.10253]', c.good), plain('500500', c.good), plain('c:\\windows\\system32\\cmd.exe', c.good)] },
+  ] }
+  for (const [name, cards] of Object.entries(pictures)) {
+  const [H, split] = name === 'demo' ? [214, 348] : [192, 400]
   let s = '', y = 0
   cards.forEach((card, k) => {
     s += `<g transform="translate(0.5 ${y + 0.5})"><rect width="${W - 1}" height="${H}" rx="12" fill="${c.bg}" stroke="${c.line}"/>`
     s += `<path d="M${split} 0 V${H}" stroke="${c.line}"/>`
     s += `<text x="20" y="31" class="t" fill="${card.color}">${esc(card.title)}</text><path d="M0 48 H${W - 1}" stroke="${c.line}"/>`
-    code(card.sign).forEach((l, i) => {
+    card.code?.forEach(([l, color], i) => { s += `<text x="20" y="${78 + i * lh}" fill="${color}" xml:space="preserve">${esc(l)}</text>` })
+    if (card.sign) code(card.sign).forEach((l, i) => {
       if (k === 1 && i === 4) s += `<rect x="1" y="${62 + i * lh}" width="${split - 1.5}" height="${lh}" fill="${c.mark}"/><text x="20" y="${78 + i * lh}" fill="${c.text}" xml:space="preserve">    if a <tspan fill="${c.bad}" font-weight="700">&gt;</tspan> b { b } else { a }</text>`
       else s += `<text x="20" y="${78 + i * lh}" fill="${i === 1 || i === 2 ? card.color === c.bad ? c.text : c.good : c.text}" xml:space="preserve">${esc(l)}</text>`
     })
@@ -57,9 +64,10 @@ for (const [lang, words] of Object.entries(text)) for (const [theme, c] of Objec
     s += '</g>'
     y += H + 14
   })
-  writeFileSync(`${out}/demo-${theme}${lang === 'zh' ? '-zh' : ''}.svg`, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${y - 13}" width="${W}" height="${y - 13}" font-family="${mono}" font-size="13.5">
+  writeFileSync(`${out}/${name}-${theme}${lang === 'zh' ? '-zh' : ''}.svg`, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${y - 13}" width="${W}" height="${y - 13}" font-family="${mono}" font-size="13.5">
 <style>.t{font:600 15px 'Segoe UI',system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}</style>
 ${s}</svg>\n`)
+  }
 }
 
 // Banner and preview card, as pictures so that the lettering is the same everywhere.
@@ -76,7 +84,7 @@ for (const [lang, [one, two]] of Object.entries(line)) shots.push([`banner${lang
   `<div style="position:absolute;left:64px;top:0;height:340px;display:flex;flex-direction:column;justify-content:center"><div style="font-size:84px;font-weight:600;letter-spacing:-1px;line-height:1">Rattle on Windows</div><div style="font-size:33px;line-height:1.42;margin-top:26px;color:${LIME}">${one}</div><div style="font-size:33px;line-height:1.42;color:#B9CBBE">${two}</div></div>`])
 shots.push(['social-preview', 1280, 640, scales(1280, 640) + big(500, 'right:30px;top:60px') +
   `<div style="position:absolute;left:72px;top:0;height:640px;display:flex;flex-direction:column;justify-content:center"><div style="font-size:112px;font-weight:600;letter-spacing:-1.5px;line-height:1">Rattle<br>on Windows</div><div style="font-size:40px;line-height:1.4;margin-top:36px;color:${LIME}">${line.en[0]}</div><div style="font-size:34px;line-height:1.5;margin-top:10px;color:#B9CBBE">在 Windows 上写自带证明的程序，不用 WSL</div></div>`])
-for (const [name, w, h, body] of shots) {
+if (process.argv[3] !== 'drawings') for (const [name, w, h, body] of shots) {
   const html = `${out}/../${name}.html`; writeFileSync(html, page(w, h, body))
   const png = `${out}/${name}.png`; rmSync(png, { force: true })
   execFileSync(edge, ['--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', `--user-data-dir=${resolve(out, '../edge-' + name)}`, `--force-device-scale-factor=${name.startsWith('banner') ? 2 : 1}`, `--window-size=${w},${h}`, `--screenshot=${png}`, pathToFileURL(html).href], { stdio: 'ignore' })
