@@ -266,7 +266,7 @@ fn place(base: u64, code: (u64, u64), sites: &[(u64, usize, u32)], found: rewrit
 /// Puts `ld.so` into memory. Returns where it is, and where the thread begins.
 fn load_helper(name: &str) -> Result<(u64, u64), String> {
     let problem = |e: String| format!("this program needs {name}, which loads its shared libraries, and {e}");
-    let file = tree::find(name).and_then(|path| std::fs::read(path).ok()).ok_or_else(|| problem("no Linux folder here has that. `rattle-win setup linux` downloads one".into()))?;
+    let file = tree::find(name).and_then(|path| std::fs::read(path).ok()).ok_or_else(|| problem("no Linux folder here has that. `rattle-win setup alpine` and `rattle-win setup ubuntu` download one".into()))?;
     let Layout { entry, segments, .. } = layout(&file).map_err(problem)?;
     let size = segments.iter().map(|s| s.address.saturating_add(s.in_memory)).max().unwrap_or(0);
     let base = memory::map(size, 3);
