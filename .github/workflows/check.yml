@@ -38,14 +38,13 @@ jobs:
         shell: bash
         run: ./build.sh
 
-      - name: Get the toolchain from the newest release
+      - name: Get the toolchain, as a newcomer does
         run: |
           New-Item -ItemType Directory "$env:RUNNER_TEMP\try" | Out-Null
           Copy-Item target\release\rattle-win.exe "$env:RUNNER_TEMP\try"
           Set-Location "$env:RUNNER_TEMP\try"
-          curl.exe -fsSLO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-toolchain-windows.tar.zst
-          & "$env:SystemRoot\System32\tar.exe" -xf rattle-toolchain-windows.tar.zst
-          if ($LASTEXITCODE) { throw "the toolchain can't be unpacked" }
+          .\rattle-win setup
+          if ($LASTEXITCODE) { throw "the toolchain can't be set up" }
 
       - name: Prove, build and run a program
         run: |
@@ -56,6 +55,21 @@ jobs:
           $said = .\rattle-win run hello
           $said
           if ($LASTEXITCODE -or $said[-1] -ne "23") { throw "the program should print 23" }
+
+      - name: Make it in the other ways, and test it
+        run: |
+          Set-Location "$env:RUNNER_TEMP\try"
+          $tests = "`n#[test]`nfn takes_the_larger() {`n    assert!(larger(2, 1) == 2);`n}`n`n#[test]`n#[should_panic]`nfn can_fail() {`n    assert!(larger(2, 1) == 1);`n}`n"
+          [IO.File]::AppendAllText("$PWD\hello\src\main.rt", $tests)
+          foreach ($option in "--release", "--unproved") {
+            $said = @(.\rattle-win run hello $option)
+            if ($LASTEXITCODE -or $said[-1] -ne "23") { throw "with $option, the program should print 23" }
+          }
+          foreach ($option in @(), @("--unproved")) {
+            $said = @(.\rattle-win test hello @option)
+            $said
+            if ($LASTEXITCODE -or $said[-1] -ne "2 passed, 0 failed") { throw "both tests should pass" }
+          }
 
       - name: Refuse a program that breaks its promise
         run: |

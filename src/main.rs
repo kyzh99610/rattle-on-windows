@@ -12,7 +12,10 @@ mod memory;
 mod net;
 mod project;
 mod rewrite;
+mod setup;
+mod steps;
 mod system;
+mod testing;
 mod win;
 
 pub const STACK_BYTES: u64 = 8 << 20;

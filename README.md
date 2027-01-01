@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) &nbsp; [![Release](https://img.shields.io/github/v/release/kyzh99610/rattle-on-windows?label=release&color=1f7338)](https://github.com/kyzh99610/rattle-on-windows/releases/latest) [![Checks](https://img.shields.io/github/actions/workflow/status/kyzh99610/rattle-on-windows/check.yml?branch=main&label=proves%20%26%20runs)](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1f7338)](LICENSE)
 
-[Rattle](https://github.com/anthropics/rattle) is a language like Rust whose compiler checks proofs about your code. Anthropic released it for Linux, where building the compiler takes four to six hours. **Here it's a 500 MB download, and 31 seconds after we started it, our first proven program was running on Windows.**
+[Rattle](https://github.com/anthropics/rattle) is a language like Rust whose compiler checks proofs about your code. Anthropic released it for Linux, where building the compiler takes four to six hours. **Here it's a 350 MB download, and 31 seconds after we started it, our first proven program was running on Windows.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.svg">
@@ -17,20 +17,27 @@ Open PowerShell in an empty folder and paste this:
 
 ```powershell
 curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-win.exe
-curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-toolchain-windows.tar.zst
-tar -xf rattle-toolchain-windows.tar.zst
+.\rattle-win setup
 .\rattle-win new hello
 .\rattle-win run hello
 ```
 
 The 31 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
 
-Then open `hello\src\main.rt`, change something, and run it again. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
+Then run `.\rattle-win watch hello`, open `hello\src\main.rt` and change something. Each time you save, it tells you within seconds whether the proof still holds. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
-If you'd rather download with your browser, both files are in the [latest release](https://github.com/kyzh99610/rattle-on-windows/releases/latest). The program isn't signed, so Windows may warn you about it. GitHub built it from the code in this repository, and `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` checks that. The toolchain is from our own PC, where we built Rattle without changes.
+`setup` downloads Rattle's compiler and library into a folder beside the program, and refuses any file but the one that this version was tested with. If you'd rather download it with your browser, both files are in the [latest release](https://github.com/kyzh99610/rattle-on-windows/releases/latest), and `rattle-win setup FILE` takes it from there. The program isn't signed, so Windows may warn you about it. GitHub built it from the code in this repository, and `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` checks that. The toolchain is from our own PC, where we built Rattle without changes.
 
 > [!IMPORTANT]
 > This is an early, unofficial project. Anthropic doesn't make or support it. Rattle itself is a research preview that isn't security audited, so don't use it to verify code that you don't trust.
+
+## A proved program at work
+
+[![A sunlit reading corner: a leather armchair before a brick wall, a potted tree at the window and shelves full of books](docs/room.jpg)](examples/ray-tracer.ps1)
+
+This is the ray tracer from [Rattle's examples](https://github.com/anthropics/rattle/tree/main/rattle/examples/ray_tracer), and the scene is theirs too. Its proof says that the picture follows a mathematical description of how light moves. We checked that proof on Windows with `rattle-win build --release`, and the program that came out drew this from 5.9 million shapes in 8 seconds. In WSL on the same PC it took 9 seconds and gave the same picture, pixel for pixel.
+
+To draw it on your PC, run [`examples/ray-tracer.ps1`](examples/ray-tracer.ps1). It downloads Rattle's source, and the proofs take a few minutes.
 
 ## What's different from Linux
 
@@ -39,20 +46,31 @@ If you'd rather download with your browser, both files are in the [latest releas
 | Before your first program | Build the compiler: 4 to 6 hours on 12 cores with 32 GB of memory | Download it |
 | Compiler, library and proof checker | Rattle's | The same files |
 | What you get | A Linux program | An `.exe` of about 1 MB that needs nothing else |
-| `-O3`, foreign code, tests, incremental checks | Yes | [Not yet](#what-it-doesnt-do) |
+| Tests, `-O3`, quick checks while you edit | Yes | Yes |
+| Foreign code, signals, pipes | Yes | [Not yet](#what-it-doesnt-do) |
 
 ## Commands
 
 | Command | What it does |
 |---|---|
+| `rattle-win setup` | Downloads Rattle's compiler and library, once |
 | `rattle-win new FOLDER` | Makes a small crate to start from |
 | `rattle-win check [FOLDER]` | Checks every proof |
 | `rattle-win build [FOLDER]` | Checks every proof, and writes `target\NAME.exe` |
 | `rattle-win run [FOLDER] [-- ARGS]` | The same, and runs it |
+| `rattle-win test [FOLDER] [-- WORD]` | Proves the `#[test]` functions and runs them, or only those with WORD in their name |
+| `rattle-win watch [FOLDER]` | Checks again each time that you save a file |
 | `rattle-win rattle ARGS` | Runs Rattle's compiler itself |
 | `rattle-win PROGRAM [ARGS]` | Runs a Linux program that Rattle's compiler made |
 
-A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with `specs/`, `lemmas/` and `proofs/` if it needs them. To use other crates, list their folders in a file `deps.txt`, one on each line.
+Two options change what you get:
+
+- `--release`, with `build` and `run`, optimizes fully, as Rattle's `-O3 --whole-program` does. The result is still proved. It made the ray tracer about twice as fast.
+- `--unproved`, with `build`, `run`, `test` and `watch`, only compiles. That takes a fraction of a second for a small program, which helps while you try things out. It checks no proof, so its programs go in a folder `target\unproved`.
+
+A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with `specs/`, `lemmas/` and `proofs/` if it needs them. To use other crates, list their folders in a file `deps.txt`, one on each line. Those that only its tests use go in `test-deps.txt`.
+
+Rattle's proof checker refuses files with Windows line ends. `rattle-win new` adds a `.gitattributes` that keeps Git from making them. For other repositories, run `git config --global core.autocrlf input` before you clone.
 
 Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried.
 
@@ -73,7 +91,8 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished program when both had only 4 or 8 GB.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
-- **Rattle's examples.** We proved, built and ran the 26 programs in its `tests/first_programs`. All 26 gave the output and the exit code that Rattle expects.
+- **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
+- **Tests.** Rattle comes with crates that test its own test runner. For the three with an expected report (passing, failing, panicking and endless tests), `rattle-win test --unproved` gave the same one, line for line. Five more were proved and passed.
 - **Programs that were compiled on Linux.** Of 86 programs in Rattle's `tests/programs`, 83 gave the same output and exit code as on Linux. One of the others prints from several threads, in an order that changes on Linux too. The other two need signals or pipes, which are missing here. We left out three that use the network.
 
 ## What it doesn't do
@@ -81,7 +100,7 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 - **Prove anything about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. So treat a program as verified down to its system calls, and no further.
 - **Run every program.** Signals, pipes, `epoll`, starting processes and looking up names on a network are missing. Such a call fails with `ENOSYS`.
 - **Run other Linux programs.** It was made for what Rattle's compiler writes, and for the compiler itself.
-- **Replace Bazel.** `rattle-win` has no tests, no `-O3`, no foreign code and no crates from the network. It checks a crate again after any change, where Rattle's incremental mode only checks the part that changed.
+- **Replace Bazel.** `rattle-win` has no foreign code, no crates from the network and no axioms or other special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
 
 Programs that listen on a network port make Windows ask whether to let others connect. You can refuse, and they still work on your own computer.
 
@@ -101,7 +120,7 @@ cargo build --release
 
 If you pass it on, or programs that it made, build it with `build.sh` in Git Bash. That keeps the names of your folders out of them.
 
-The toolchain holds Rattle's compiler, its library and the checked proofs of both. `pack.sh` makes one from a finished build of Rattle, on Linux or in WSL. The one in the releases is from Rattle's commit [`3237c1496b`](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56). If the toolchain is in another folder, set `RATTLE_TOOLCHAIN` to it.
+The toolchain holds Rattle's compiler, its library and the checked proofs of both. `pack.sh` makes one from a finished build of Rattle, on Linux or in WSL, and `src/setup.rs` has the SHA-256 of the one that `setup` accepts. That one is from Rattle's commit [`3237c1496b`](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56). If the toolchain is in another folder, set `RATTLE_TOOLCHAIN` to it.
 
 ## License
 

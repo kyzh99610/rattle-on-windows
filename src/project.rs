@@ -1,70 +1,69 @@
-//! Checks the proofs of a Rattle crate and makes an `.exe` of it, with Rattle's own compiler and no Bazel.
-//!
-//! The steps and their options are those of Rattle's `bazel/rules.bzl` and `bazel/proofs.bzl`. Every decision about a
-//! proof is the compiler's. This only passes files from one step to the next, and repeats a step if one of them changed.
+//! The commands for a Rattle crate: making one, checking its proofs, and making an `.exe` of it or of its tests.
 
-use crate::win::*;
+use crate::steps::*;
+use crate::{setup, testing};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
-
-/// The standard library, each crate after those that it uses.
-const LIBRARY: [&str; 7] = ["core", "os", "access", "global", "alloc", "heap", "std"];
-const BUILT: &str = "bazel-out/k8-fastbuild/bin/external/rattle+";
-/// The logic in the order of its imports: names, and folders in `external/`.
-const LOGIC: [(&str, &str); 41] = [
-    ("std", "rattle+/antt/lib/src"), ("native", "rattle+/antt/lib/native/src"), ("collections", "rattle+/antt/port/collections/src"),
-    ("seplogic", "rattle+/antt/port/seplogic/src"), ("RattleIntegers", "rattle+/logic/semantics/integers/src"),
-    ("RattleTrees", "rattle+/logic/semantics/trees/src"), ("RattleIeee", "rattle+/logic/semantics/ieee/src"),
-    ("RattleLanguage", "rattle+/logic/semantics/language/src"), ("RattleTypeCheck", "rattle+/logic/guarantees/typecheck/src"),
-    ("RattleMemory", "rattle+/logic/semantics/memory/src"), ("RattleDenotation", "rattle+/logic/semantics/denotation/src"),
-    ("RattleMachine", "rattle+/logic/semantics/machine/src"), ("RattleGuarantees", "rattle+/logic/guarantees/src"),
-    ("RattleLinuxInputs", "rattle+/logic/linux/inputs/src"), ("RattleAssembly", "rattle+/logic/assembly/src"),
-    ("RattleRoutines", "rattle+/logic/routines/src"), ("RattleCallTable", "rattle++call_table+call_table/src"),
-    ("RattleLinux", "rattle+/logic/linux/calls/src"), ("RattleAssertions", "rattle+/logic/assertions/src"),
-    ("RattleTriples", "rattle+/logic/triples/src"), ("RattleOwnership", "rattle+/logic/ownership/src"),
-    ("RattleSpecs", "rattle+/logic/specs/src"), ("RattleLinuxSignatures", "rattle+/logic/linux/signatures/src"),
-    ("RattleDescriptions", "rattle+/logic/descriptions/src"), ("RattleGenerated", "rattle+/logic/generated/src"),
-    ("RattleSep", "rattle+/logic/sep/src"), ("RattleTypes", "rattle+/logic/types/src"), ("RattleContracts", "rattle+/logic/contracts/src"),
-    ("RattleStatements", "rattle+/logic/statements/src"), ("RattleCoroutines", "rattle+/logic/coroutines/src"),
-    ("RattleTyping", "rattle+/logic/typing/src"), ("RattleFutures", "rattle+/logic/futures/src"), ("RattleGlue", "rattle+/logic/glue/src"),
-    ("reals", "rattle+/antt/lib/reals/src"), ("RattleFloats", "rattle+/logic/floats/src"), ("RattleForeign", "rattle+/logic/foreign/src"),
-    ("RattleSwapping", "rattle+/logic/swapping/src"), ("text", "rattle+/antt/lib/native-text/src"),
-    ("RattleChecker", "rattle+/logic/checker/src"), ("RattleLinuxDescriptors", "rattle+/logic/linux/descriptors/src"),
-    ("RattleReordering", "rattle+/logic/reordering/src"),
-];
-const HOST_LOGIC: (&str, &str) = ("RattleLinuxHost", "rattle+/logic/linux/host/src");
+use std::time::{Duration, SystemTime};
 
 const HELP: &str = "\
+rattle-win setup                      download Rattle's compiler and library, once
 rattle-win new FOLDER                 make a small crate to start from
 rattle-win check [FOLDER]             check every proof
 rattle-win build [FOLDER]             check every proof and write an .exe
 rattle-win run [FOLDER] [-- ARGS]     the same, and run it
+rattle-win test [FOLDER] [-- WORD]    prove the #[test] functions and run them, or only those with WORD in their name
+rattle-win watch [FOLDER]             check again each time that you save a file
 rattle-win rattle ARGS                run Rattle's compiler itself
 rattle-win PROGRAM [ARGS]             run a Linux program that Rattle's compiler made
 
+  --release     with build and run: optimize fully, which takes longer
+  --unproved    with build, run, test and watch: only compile, in about a second. This checks no proof.
+
 A crate is a folder with src/main.rt, or src/lib.rt for a library, and with specs/, lemmas/ and proofs/ if
 it needs them. Its name is the folder's. If it uses other crates, list their folders in a file `deps.txt`, one on
-each line.
+each line. Those that only its tests use go in `test-deps.txt`.
 
-The toolchain is the folder `toolchain` beside this program, or the one that RATTLE_TOOLCHAIN names.";
+The toolchain is the folder `toolchain` beside this program, or the one that RATTLE_TOOLCHAIN names. `setup` can
+also take it from a file that you downloaded another way: rattle-win setup FILE";
 
-type Result<T> = std::result::Result<T, String>;
+/// What follows a command: at most one folder, options, and words after `--`.
+struct Request<'a> { folder: PathBuf, release: bool, unproved: bool, rest: &'a [String] }
+
+fn request<'a>(args: &'a [String], options: &str, takes_rest: bool) -> Result<Request<'a>> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut found = Request { folder: PathBuf::from("."), release: false, unproved: false, rest: args.get(end + 1..).unwrap_or(&[]) };
+    let mut has_folder = false;
+    for word in &args[1..end] {
+        match word.as_str() {
+            "--release" if options.contains("release") => found.release = true,
+            "--unproved" if options.contains("unproved") => found.unproved = true,
+            _ if word.starts_with('-') => return Err(format!("`{}` has no option {word}\n\n{HELP}", args[0])),
+            _ if has_folder => return Err(format!("`{}` takes one folder, and there is also {word}\n\n{HELP}", args[0])),
+            _ => (found.folder, has_folder) = (PathBuf::from(word), true),
+        }
+    }
+    if end < args.len() && !takes_rest { return Err(format!("`{}` takes nothing after --\n\n{HELP}", args[0])); }
+    Ok(found)
+}
 
 /// Runs one of the commands above. `None` means that it's none of them.
 pub fn command(args: &[String]) -> Option<Result<i32>> {
-    let folder = || PathBuf::from(args.get(1).filter(|a| *a != "--").map_or(".", |a| a));
-    Some(match args.first().map(String::as_str) {
-        Some("help" | "--help" | "-h") => { println!("{HELP}"); Ok(0) }
-        Some("new") if args.len() == 2 => new(&folder()).map(|()| 0),
-        Some("check") if args.len() < 3 => make(&folder(), false).map(|_| 0),
-        Some("build") if args.len() < 3 => make(&folder(), true).map(|exe| { println!("{}", exe.display()); 0 }),
-        Some("run") => make(&folder(), true).and_then(|exe| {
-            let rest = args.iter().position(|a| a == "--").map_or(&[][..], |n| &args[n + 1..]);
-            Ok(Command::new(&exe).args(rest).status().map_err(|e| format!("{}: {e}", exe.display()))?.code().unwrap_or(1))
+    Some(match args.first()?.as_str() {
+        "help" | "--help" | "-h" => { println!("{HELP}"); Ok(0) }
+        "--version" | "-V" => { println!("rattle-win {}", env!("CARGO_PKG_VERSION")); Ok(0) }
+        "setup" if args.len() < 3 => setup::setup(args.get(1).map(String::as_str)).map(|()| 0),
+        "new" if args.len() == 2 => new(Path::new(&args[1])).map(|()| 0),
+        "setup" | "new" => Err(format!("too many or too few words\n\n{HELP}")),
+        "check" => request(args, "", false).and_then(|r| check(&r.folder)).map(|()| 0),
+        "build" => request(args, "release unproved", false).and_then(|r| make(&r)).map(|exe| { println!("{}", exe.to_string_lossy().replace('/', "\\")); 0 }),
+        "run" => request(args, "release unproved", true).and_then(|r| {
+            let exe = make(&r)?;
+            Ok(Command::new(&exe).args(r.rest).status().map_err(|e| format!("{}: {e}", exe.display()))?.code().unwrap_or(1))
         }),
-        Some("rattle") => toolchain().and_then(|t| compiler(&t, None).args(&args[1..]).status().map_err(|e| e.to_string())).map(|s| s.code().unwrap_or(1)),
-        Some("new" | "check" | "build") => Err(format!("too many or too few words\n\n{HELP}")),
+        "test" => request(args, "unproved", true).and_then(|r| test(&r)),
+        "watch" => request(args, "unproved", false).and_then(|r| watch(&r)),
+        "rattle" => toolchain().and_then(|t| compiler(&t, None).args(&args[1..]).status().map_err(|e| e.to_string())).map(|s| s.code().unwrap_or(1)),
         _ => return None,
     })
 }
@@ -72,31 +71,20 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
 pub fn help() -> &'static str { HELP }
 
 fn toolchain() -> Result<PathBuf> {
-    let folder = match std::env::var_os("RATTLE_TOOLCHAIN") {
-        Some(folder) => PathBuf::from(folder),
-        None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("toolchain"),
-    };
+    let folder = setup::folder()?;
     if !folder.join(BUILT).join("rattle").is_file() {
-        return Err(format!("there is no Rattle toolchain in {}. Unpack one there, or set RATTLE_TOOLCHAIN to its folder.", folder.display()));
+        return Err(format!("there is no Rattle toolchain in {} yet. `rattle-win setup` downloads it: about 350 MB, and 3 GB once it's unpacked.", folder.display()));
     }
     full(&folder)
 }
 
-/// Rattle's compiler, run by this same program. `in_folder` is where its paths start, if that isn't here.
-fn compiler(toolchain: &Path, in_folder: Option<&Path>) -> Command {
-    let mut run = Command::new(std::env::current_exe().expect("Windows knows where this program is"));
-    run.arg(toolchain.join(BUILT).join("rattle"));
-    if let Some(folder) = in_folder { run.current_dir(folder); }
-    run
-}
+/// `folder` has its specs/, lemmas/ and proofs/, if there are any, and `out` gets what is made of it.
+#[derive(Clone)]
+pub struct Crate { pub name: String, pub folder: PathBuf, pub root: PathBuf, pub out: PathBuf, pub is_library: bool, pub keeps_tests: bool }
 
-/// The whole path with `/`, and without the `\\?\` that Windows puts before it.
-fn full(path: &Path) -> Result<PathBuf> {
-    let text = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?.to_string_lossy().replace('\\', "/");
-    Ok(PathBuf::from(text.strip_prefix("//?/").unwrap_or(&text)))
+impl Crate {
+    pub fn made(&self, kind: &str) -> PathBuf { self.out.join(format!("{}.{kind}", self.name)) }
 }
-
-struct Crate { name: String, folder: PathBuf, root: PathBuf, is_library: bool }
 
 fn read_crate(folder: &Path) -> Result<Crate> {
     let folder = full(folder)?;
@@ -106,18 +94,27 @@ fn read_crate(folder: &Path) -> Result<Crate> {
     }
     let root = ["main.rt", "main.rs", "lib.rt", "lib.rs"].map(|f| folder.join("src").join(f)).into_iter().find(|f| f.is_file())
         .ok_or_else(|| format!("{} has no src/main.rt or src/lib.rt", folder.display()))?;
-    Ok(Crate { is_library: root.file_stem().is_some_and(|s| s == "lib"), name, folder, root })
+    Ok(Crate { is_library: root.file_stem().is_some_and(|s| s == "lib"), keeps_tests: false, out: folder.join("target"), name, folder, root })
 }
 
-/// The crate and those that it uses, each after the ones that it needs itself.
-fn all_crates(folder: &Path, above: &mut Vec<PathBuf>, found: &mut Vec<Crate>) -> Result<()> {
+/// The crate and those that it uses, each after the ones that it needs itself. All of them go in its own `target`.
+fn crates_of(folder: &Path, with_tests: bool) -> Result<Vec<Crate>> {
+    let mut found = Vec::new();
+    add_crates(folder, with_tests, &mut Vec::new(), &mut found)?;
+    let out = found.last().expect("it holds at least the folder's own crate").out.clone();
+    for c in &mut found { c.out.clone_from(&out); }
+    Ok(found)
+}
+
+fn add_crates(folder: &Path, with_tests: bool, above: &mut Vec<PathBuf>, found: &mut Vec<Crate>) -> Result<()> {
     let this = read_crate(folder)?;
     if found.iter().any(|c| c.folder == this.folder) { return Ok(()); }
     if above.contains(&this.folder) { return Err(format!("{} uses itself", this.name)); }
     if !above.is_empty() && !this.is_library { return Err(format!("{} is a program, so no other crate can use it", this.name)); }
     above.push(this.folder.clone());
-    if let Ok(deps) = std::fs::read_to_string(this.folder.join("deps.txt")) {
-        for line in deps.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) { all_crates(&this.folder.join(line), above, found)?; }
+    for list in if with_tests { &["deps.txt", "test-deps.txt"][..] } else { &["deps.txt"] } {
+        let Ok(deps) = std::fs::read_to_string(this.folder.join(list)) else { continue };
+        for line in deps.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) { add_crates(&this.folder.join(line), false, above, found)?; }
     }
     above.pop();
     if found.iter().any(|c| c.name == this.name) || LIBRARY.contains(&this.name.as_str()) { return Err(format!("two crates are named `{}`, so rename one", this.name)); }
@@ -126,7 +123,7 @@ fn all_crates(folder: &Path, above: &mut Vec<PathBuf>, found: &mut Vec<Crate>) -
 }
 
 /// All files in a folder, if there is one, with their paths from it, in order.
-fn files_in(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub fn files_in(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
     let (mut found, mut todo) = (Vec::new(), vec![(String::new(), folder.to_path_buf())]);
     while let Some((start, folder)) = todo.pop() {
         let Ok(list) = std::fs::read_dir(&folder) else { continue };
@@ -140,209 +137,138 @@ fn files_in(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(found)
 }
 
-fn antt_files(of: &Crate, folder: &str, start: &str) -> Result<Vec<(String, PathBuf)>> {
+pub fn antt_files(of: &Crate, folder: &str, start: &str) -> Result<Vec<(String, PathBuf)>> {
     let files = files_in(&of.folder.join(folder))?;
     if let Some((name, _)) = files.iter().find(|(name, _)| !name.ends_with(".antt")) { return Err(format!("{folder}/ may have only .antt files, but there is {name}")); }
     Ok(files.into_iter().map(|(name, path)| (format!("{start}{name}"), path)).collect())
 }
 
-/// `here` is the folder that the compiler runs in and that the user's files are named from. Finished programs hold
-/// those names, which shouldn't tell where on someone's computer they were made.
-struct Build { toolchain: PathBuf, here: PathBuf, out: PathBuf, threads: String, began: Instant }
+fn start(crates: &[Crate]) -> Result<Build> { Build::new(toolchain()?, crates[crates.len() - 1].folder.clone()) }
 
-/// A path from one folder to a file, where both are whole.
-fn from(here: &Path, to: &Path) -> String {
-    let (a, b): (Vec<_>, Vec<_>) = (here.components().collect(), to.components().collect());
-    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    // Another drive can't be named from here.
-    if same == 0 { return to.to_string_lossy().replace('\\', "/"); }
-    let up = std::iter::repeat_n("..".to_string(), a.len() - same);
-    up.chain(b[same..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned())).collect::<Vec<_>>().join("/")
-}
-
-/// What a step is told, and the files that it reads.
-struct Step { here: PathBuf, words: Vec<String>, reads: Vec<PathBuf> }
-
-impl Step {
-    fn word(&mut self, word: impl Into<String>) -> &mut Step { self.words.push(word.into()); self }
-    /// An option with a file that this build made, or that the user wrote.
-    fn file(&mut self, option: &str, path: &Path) -> &mut Step {
-        if !option.is_empty() { self.words.push(option.into()); }
-        self.words.push(from(&self.here, path));
-        self.reads.push(path.to_path_buf());
-        self
+/// Checks crates of which each may use those before it.
+fn prove(build: &Build, crates: &[Crate]) -> Result<()> {
+    for (n, c) in crates.iter().enumerate() {
+        build.check(c, &crates[..n], &[])?;
+        println!("{} is proved, after {:.1} s", c.name, build.seconds());
     }
-    fn antt(&mut self, option: &str, files: Vec<(String, PathBuf)>) -> &mut Step {
-        for (name, path) in files {
-            self.words.extend([option.to_string(), format!("{name}={}", from(&self.here, &path))]);
-            self.reads.push(path);
-        }
-        self
-    }
-}
-
-fn digest(bytes: &[u8]) -> Result<String> {
-    const SHA256: usize = 0x41;
-    let mut to = [0u8; 32];
-    if unsafe { BCryptHash(SHA256, std::ptr::null(), 0, bytes.as_ptr(), bytes.len() as u32, to.as_mut_ptr(), 32) } != 0 { return Err("Windows can't compute a SHA-256".into()); }
-    Ok(to.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// The compiler uses many threads and many GB, so steps take turns, even those of other checks on this computer.
-struct Turn(Handle);
-
-impl Turn {
-    fn wait() -> Turn {
-        let name: Vec<u16> = "Local\\rattle-win-step".encode_utf16().chain([0]).collect();
-        let lock = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        unsafe { WaitForSingleObject(lock, u32::MAX) };
-        Turn(lock)
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) { unsafe { ReleaseMutex(self.0); CloseHandle(self.0); } }
-}
-
-impl Build {
-    fn step(&self) -> Step { Step { here: self.here.clone(), words: Vec::new(), reads: Vec::new() } }
-
-    fn made(&self, of: &Crate, kind: &str) -> PathBuf { self.out.join(format!("{}.{kind}", of.name)) }
-
-    /// Runs a step unless it has run with the same words and the same files before.
-    fn run(&self, name: &str, of: &Crate, kind: &str, step: &Step) -> Result<()> {
-        let output = self.made(of, kind);
-        let mut state = format!("{}\n{name} {:?}\n", self.toolchain.display(), step.words);
-        for path in &step.reads {
-            state += &digest(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)?;
-            state += "\n";
-        }
-        let (state, stamp) = (digest(state.as_bytes())?, self.made(of, &format!("{kind}.done")));
-        if output.exists() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == state) { return Ok(()); }
-        let _ = std::fs::remove_file(&stamp);
-        let _turn = Turn::wait();
-        let status = compiler(&self.toolchain, Some(&self.here)).args([name, "--crate-name", &of.name, "--threads", &self.threads, "--output"])
-            .arg(from(&self.here, &output)).args(&step.words).status().map_err(|e| e.to_string())?;
-        if !status.success() { return Err(format!("{} was refused, in the step `{name}`", of.name)); }
-        std::fs::write(&stamp, state).map_err(|e| format!("{}: {e}", stamp.display()))
-    }
-
-    fn library(&self, kind: &str, name: &str) -> String { self.given(&format!("{BUILT}/library/{name}/{name}.{kind}")) }
-
-    /// A file of the toolchain.
-    fn given(&self, path: &str) -> String { format!("{}/{path}", self.toolchain.display()) }
-
-    fn logic(&self, step: &mut Step, for_verdict: bool) {
-        let add = |step: &mut Step, (name, folder): (&str, &str)| { step.word("--logic").word(format!("{name}={}", self.given(&format!("external/{folder}")))); };
-        for one in LOGIC { add(step, one); }
-        if for_verdict { add(step, HOST_LOGIC); }
-        let linux = if for_verdict { "linux_" } else { "" };
-        step.word("--logic-hashes").word(self.given(&format!("{BUILT}/bazel/{linux}logic.hashes"))).word("--checked-logic").word(self.given(&format!("{BUILT}/bazel/checked_{linux}logic")));
-    }
-
-    fn interfaces(&self, step: &mut Step, below: &[Crate], with_layouts: bool) {
-        for (option, kind) in [("--interface", "rti"), ("--codegen-interface", "rtc")] {
-            if kind == "rtc" && !with_layouts { continue; }
-            for c in ["core", "std"] { step.word(option).word(self.library(kind, c)); }
-            for c in below { step.file(option, &self.made(c, kind)); }
-        }
-    }
-
-    fn contracts(&self, step: &mut Step, below: &[Crate]) {
-        for c in LIBRARY { step.word("--contracts").word(self.library("contracts", c)); }
-        for c in below { step.file("--contracts", &self.made(c, "contracts")); }
-    }
-
-    /// The crate's own source files, which count though the compiler is only told the first.
-    fn source(&self, step: &mut Step, of: &Crate) -> Result<()> {
-        step.file("", &of.root);
-        step.reads.extend(files_in(&of.folder.join("src"))?.into_iter().map(|f| f.1));
-        Ok(())
-    }
-
-    /// Everything about one crate. `below` are the crates that it may use, in order.
-    fn check(&self, of: &Crate, below: &[Crate]) -> Result<()> {
-        let mut specs = antt_files(of, "specs", "")?;
-        specs.extend(antt_files(of, "lemmas", "Lemmas/")?);
-        let proofs = antt_files(of, "proofs", "")?;
-
-        let mut bodies = self.step();
-        self.interfaces(&mut bodies, below, true);
-        bodies.word("--export-output").word(from(&self.here, &self.made(of, "rtg")));
-        self.source(&mut bodies, of)?;
-        if of.is_library {
-            let mut interface = self.step();
-            self.interfaces(&mut interface, below, true);
-            interface.word("--codegen-output").word(from(&self.here, &self.made(of, "rtc")));
-            self.source(&mut interface, of)?;
-            self.run("interface", of, "rti", &interface)?;
-        }
-        self.run("bodies", of, "rtb", &bodies)?;
-
-        let mut theorem = self.step();
-        self.logic(&mut theorem, false);
-        self.interfaces(&mut theorem, below, false);
-        self.contracts(&mut theorem, below);
-        if of.is_library {
-            let mut contracts = self.step();
-            self.logic(&mut contracts, false);
-            self.interfaces(&mut contracts, below, false);
-            self.contracts(&mut contracts, below);
-            // This one of the proofs holds impls that the contracts need.
-            let impls = proofs.iter().filter(|p| p.0 == "Impls.antt").map(|p| ("../proofs/Impls.antt".to_string(), p.1.clone()));
-            contracts.antt("--antt", specs.into_iter().chain(impls).collect());
-            self.source(&mut contracts, of)?;
-            self.run("contracts", of, "contracts", &contracts)?;
-            theorem.file("--contracts", &self.made(of, "contracts"));
-        } else {
-            theorem.antt("--spec", specs);
-        }
-        theorem.antt("--antt", proofs);
-        self.source(&mut theorem, of)?;
-        self.run("theorem", of, "theorem", &theorem)?;
-        if of.is_library {
-            let mut typing = self.step();
-            self.logic(&mut typing, false);
-            self.contracts(&mut typing, below);
-            typing.file("", &self.made(of, "theorem"));
-            self.run("typing", of, "typing", &typing)?;
-        }
-        println!("{} is proved, after {:.1} s", of.name, self.began.elapsed().as_secs_f64());
-        Ok(())
-    }
-
-    /// Puts the theorems together and writes the program that they're about.
-    fn verdict(&self, program: &Crate, below: &[Crate]) -> Result<PathBuf> {
-        let mut step = self.step();
-        self.logic(&mut step, true);
-        for c in LIBRARY { step.word("--bodies").word(self.library("rtb", c)); }
-        for c in below { step.file("--bodies", &self.made(c, "rtb")); }
-        step.file("--bodies", &self.made(program, "rtb"));
-        for c in LIBRARY { step.word(self.library("theorem", c)); }
-        for c in below { step.file("", &self.made(c, "typing")); }
-        step.file("", &self.made(program, "theorem"));
-        self.run("verdict", program, "verdict", &step)?;
-        Ok(self.made(program, "verdict"))
-    }
+    Ok(())
 }
 
 /// Checks a crate and all that it uses. For a program, this includes the proof about the finished machine code.
-fn make(folder: &Path, writes: bool) -> Result<PathBuf> {
-    let (mut crates, mut above) = (Vec::new(), Vec::new());
-    all_crates(folder, &mut above, &mut crates)?;
-    let last = crates.last().expect("it holds at least the folder's own crate");
-    if writes && last.is_library { return Err(format!("{} is a library. `check` is for those.", last.name)); }
-    let out = last.folder.join("target");
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).to_string();
-    let build = Build { toolchain: toolchain()?, here: last.folder.clone(), out, threads, began: Instant::now() };
-    for n in 0..crates.len() { build.check(&crates[n], &crates[..n])?; }
-    if last.is_library { return Ok(PathBuf::new()); }
-    let program = build.verdict(last, &crates[..crates.len() - 1])?;
-    println!("the finished program is verified, after {:.1} s", build.began.elapsed().as_secs_f64());
-    let exe = build.out.join(format!("{}.exe", last.name));
-    if writes { crate::bundle::write(&program, &exe)?; }
+fn check(folder: &Path) -> Result<()> {
+    let crates = crates_of(folder, false)?;
+    let build = start(&crates)?;
+    prove(&build, &crates)?;
+    let (last, below) = crates.split_last().expect("there is a crate");
+    if last.is_library { return Ok(()); }
+    build.verdict(last, below, &[], &last.made("verdict"))?;
+    println!("the finished program is verified, after {:.1} s", build.seconds());
+    Ok(())
+}
+
+fn levels(release: bool) -> Vec<String> { if release { vec!["-O3".into(), "--whole-program".into()] } else { Vec::new() } }
+
+/// The same, and writes an `.exe`. An unproved one goes in a folder of its own, so that nobody takes it for a proved one.
+fn make(of: &Request) -> Result<PathBuf> {
+    let crates = crates_of(&of.folder, false)?;
+    let (last, below) = crates.split_last().expect("there is a crate");
+    if last.is_library { return Err(format!("{} is a library, so there is no program to make. `check` and `test` are for those.", last.name)); }
+    let out = match (of.release, of.unproved) {
+        (false, false) => last.out.clone(),
+        (true, false) => last.out.join("release"),
+        (false, true) => last.out.join("unproved"),
+        (true, true) => last.out.join("unproved/release"),
+    };
+    let (build, program, exe) = (start(&crates)?, out.join(format!("{}.verdict", last.name)), out.join(format!("{}.exe", last.name)));
+    if of.unproved {
+        let program = out.join(format!("{}.linux", last.name));
+        build.compile_only(&crates, &levels(of.release), &program)?;
+        crate::bundle::write(&program, &exe)?;
+        return Ok(exe);
+    }
+    prove(&build, &crates)?;
+    build.verdict(last, below, &levels(of.release), &program)?;
+    println!("the finished program is verified, after {:.1} s", build.seconds());
+    crate::bundle::write(&program, &exe)?;
     Ok(exe)
+}
+
+/// Proves a crate together with its tests, and runs those. Rattle's own harness calls them. It's a program that uses the
+/// crate as a library, and a second one is for the tests that do IO.
+fn test(of: &Request) -> Result<i32> {
+    let mut crates = crates_of(&of.folder, true)?;
+    let build = start(&crates)?;
+    let mut tested = crates.pop().expect("there is a crate");
+    (tested.out, tested.is_library, tested.keeps_tests) = (tested.out.join("tests"), true, true);
+    if !of.unproved { prove(&build, &crates)?; }
+    else { for (n, c) in crates.iter().enumerate() { build.code(c, &crates[..n])?; } }
+
+    let list = build.test_list(&tested, &crates)?;
+    if !of.unproved {
+        build.check(&tested, &crates, &[])?;
+        println!("{} is proved with its tests, after {:.1} s", tested.name, build.seconds());
+    }
+
+    let sources = build.needs("external/rattle+/bazel/harness/plain.rt")?.with_file_name("");
+    let mut programs = Vec::new();
+    crates.push(tested.clone());
+    for (kind, root, has_proofs) in [("harness", "plain.rt", false), ("io_harness", "with_io.rt", true)] {
+        let harness = Crate {
+            name: format!("{}_{kind}", tested.name), root: sources.join(root), is_library: false, keeps_tests: false, ..tested.clone()
+        };
+        // The proofs there are only for the second program. The first one gets a folder that doesn't exist.
+        let harness = Crate { folder: sources.join(if has_proofs { "" } else { "none" }), ..harness };
+        if of.unproved {
+            let program = harness.made("unproved");
+            build.compile_and_link(&[&crates[..], &[harness]].concat(), &program)?;
+            programs.push(program);
+        } else {
+            let program = harness.made("verdict");
+            let options = if has_proofs { vec!["--if-io-tests".to_string(), from(&build.here, &tested.made("rti"))] } else { Vec::new() };
+            build.check(&harness, &crates, &options)?;
+            build.verdict(&harness, &crates, &options, &program)?;
+            programs.push(program);
+        }
+    }
+    println!("{}, after {:.1} s", if of.unproved { "the tests are compiled, and nothing is proved" } else { "the programs that run the tests are verified" }, build.seconds());
+    testing::run(&list, &programs, of.rest)
+}
+
+/// When each file of a crate and of those that it uses was last written.
+fn times(folder: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let folders = crates_of(folder, false).map_or_else(|_| vec![folder.to_path_buf()], |all| all.into_iter().map(|c| c.folder).collect());
+    let files = folders.iter().flat_map(|f| {
+        let inside = ["src", "specs", "lemmas", "proofs"].into_iter().flat_map(|part| files_in(&f.join(part)).unwrap_or_default());
+        inside.map(|file| file.1).chain([f.join("deps.txt")]).collect::<Vec<_>>()
+    });
+    files.map(|file| { let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok(); (file, time) }).collect()
+}
+
+fn watch(of: &Request) -> Result<i32> {
+    let once = || -> Result<()> {
+        let crates = crates_of(&of.folder, false)?;
+        let (build, (last, below)) = (start(&crates)?, crates.split_last().expect("there is a crate"));
+        if of.unproved {
+            if last.is_library { return Err("with --unproved, `watch` is only for programs".into()); }
+            build.compile_only(&crates, &[], &last.out.join("unproved").join(format!("{}.linux", last.name)))?;
+            println!("{} compiles, after {:.1} s. Nothing is proved.", last.name, build.seconds());
+            return Ok(());
+        }
+        prove(&build, below)?;
+        build.trial(last, below)?;
+        println!("{} passes its trial, after {:.1} s. Only `check` and `build` check everything.", last.name, build.seconds());
+        Ok(())
+    };
+    crates_of(&of.folder, false)?;
+    toolchain()?;
+    loop {
+        let before = times(&of.folder);
+        if let Err(problem) = once() { eprintln!("rattle-win: {problem}"); }
+        println!("Save a file to check again, or press Ctrl+C to stop.\n");
+        while times(&of.folder) == before { std::thread::sleep(Duration::from_millis(200)); }
+        // An editor may write a file in several goes.
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 const MAIN: &str = r#"//! Prints the larger of two numbers, and proves that it is.
@@ -364,7 +290,7 @@ const PROOFS: &str = "-- This tactic tries every goal that has no proof of its o
 
 fn new(folder: &Path) -> Result<()> {
     if folder.exists() { return Err(format!("{} is already there", folder.display())); }
-    for (file, text) in [("src/main.rt", MAIN), ("proofs/Lib.antt", PROOFS), (".gitignore", "/target/\n")] {
+    for (file, text) in [("src/main.rt", MAIN), ("proofs/Lib.antt", PROOFS), (".gitignore", "/target/\n"), (".gitattributes", "# The proof checker takes no Windows line ends.\n* text=auto eol=lf\n")] {
         let path = folder.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).and_then(|()| std::fs::write(&path, text)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -376,16 +302,22 @@ fn new(folder: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn words(line: &str) -> Vec<String> { line.split(' ').map(String::from).collect() }
+
     #[test]
-    fn paths_start_from_the_crate() {
-        let here = Path::new("C:/work/game");
-        assert_eq!(from(here, Path::new("C:/work/game/src/main.rt")), "src/main.rt");
-        assert_eq!(from(here, Path::new("C:/work/rules/src/lib.rt")), "../rules/src/lib.rt");
-        assert_eq!(from(here, Path::new("D:/rules/src/lib.rt")), "D:/rules/src/lib.rt");
+    fn options_go_before_or_after_the_folder() {
+        for line in ["run --release game -- --unproved x", "run game --release -- --unproved x"] {
+            let words = words(line);
+            let it = request(&words, "release unproved", true).unwrap();
+            assert_eq!((it.folder.to_str(), it.release, it.unproved, it.rest.len()), (Some("game"), true, false, 2));
+        }
     }
 
     #[test]
-    fn a_known_digest() {
-        assert_eq!(digest(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    fn what_a_command_does_not_know_is_refused() {
+        for line in ["check --release", "build a b", "build --fast", "build a -- b"] {
+            let words = words(line);
+            assert!(request(&words, if words[0] == "check" { "" } else { "release unproved" }, false).is_err(), "{line}");
+        }
     }
 }
