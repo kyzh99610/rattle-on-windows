@@ -1,0 +1,131 @@
+//! The few Windows functions that the loader calls.
+
+#![allow(non_snake_case)]
+use std::ffi::c_void;
+
+pub type Handle = isize;
+pub const INVALID: Handle = -1;
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_DECOMMIT: u32 = 0x4000;
+pub const MEM_RELEASE: u32 = 0x8000;
+pub const PAGE_NOACCESS: u32 = 1;
+pub const PAGE_READONLY: u32 = 2;
+pub const PAGE_READWRITE: u32 = 4;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Overlapped { pub internal: [usize; 2], pub offset: u64, pub event: Handle }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FileInfo {
+    pub attributes: u32, pub created: [u32; 2], pub accessed: [u32; 2], pub written: [u32; 2],
+    pub volume: u32, pub size_high: u32, pub size_low: u32, pub links: u32, pub index_high: u32, pub index_low: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryStatus { pub length: u32, pub load: u32, pub total: u64, pub free: u64, pub all_promises: u64, pub free_promises: u64, pub rest: [u64; 3] }
+
+#[repr(C)]
+#[derive(Default)]
+pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub now: usize, pub pools: [usize; 4], pub promised: usize, pub most_promised: usize }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaBuf { pub len: u32, pub buf: *mut u8 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaPollFd { pub socket: usize, pub events: i16, pub revents: i16 }
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    pub fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
+    pub fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
+    pub fn FlushInstructionCache(process: Handle, at: *const c_void, size: usize) -> i32;
+    pub fn GetCurrentProcess() -> Handle;
+    pub fn GetLastError() -> u32;
+    pub fn GetStdHandle(which: u32) -> Handle;
+    pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
+    pub fn SetConsoleOutputCP(page: u32) -> i32;
+    pub fn SetConsoleCP(page: u32) -> i32;
+    pub fn ReadFile(h: Handle, buf: *mut u8, len: u32, done: *mut u32, o: *mut Overlapped) -> i32;
+    pub fn WriteFile(h: Handle, buf: *const u8, len: u32, done: *mut u32, o: *mut Overlapped) -> i32;
+    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *const c_void, how: u32, flags: u32, t: Handle) -> Handle;
+    pub fn CloseHandle(h: Handle) -> i32;
+    pub fn SetFilePointerEx(h: Handle, to: i64, now: *mut i64, origin: u32) -> i32;
+    pub fn SetEndOfFile(h: Handle) -> i32;
+    pub fn FlushFileBuffers(h: Handle) -> i32;
+    pub fn GetFileType(h: Handle) -> u32;
+    pub fn GetFileInformationByHandle(h: Handle, info: *mut FileInfo) -> i32;
+    pub fn DeleteFileW(name: *const u16) -> i32;
+    pub fn RemoveDirectoryW(name: *const u16) -> i32;
+    pub fn CreateDirectoryW(name: *const u16, sec: *const c_void) -> i32;
+    pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    pub fn GlobalMemoryStatusEx(s: *mut MemoryStatus) -> i32;
+    pub fn K32GetProcessMemoryInfo(h: Handle, to: *mut MemoryUse, size: u32) -> i32;
+    pub fn GetTempFileNameW(folder: *const u16, start: *const u16, number: u32, to: *mut u16) -> u32;
+    pub fn GetSystemTimePreciseAsFileTime(t: *mut u64);
+    pub fn QueryPerformanceCounter(t: *mut i64) -> i32;
+    pub fn QueryPerformanceFrequency(t: *mut i64) -> i32;
+    pub fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    pub fn CreateMutexW(sec: *const c_void, owned: i32, name: *const u16) -> Handle;
+    pub fn ReleaseMutex(h: Handle) -> i32;
+    pub fn Sleep(ms: u32);
+    pub fn SwitchToThread() -> i32;
+    pub fn CreateThread(sec: *const c_void, stack: usize, run: unsafe extern "system" fn(*mut c_void) -> u32, arg: *mut c_void, flags: u32, id: *mut u32) -> Handle;
+    pub fn ExitThread(code: u32) -> !;
+    pub fn ResumeThread(thread: Handle) -> u32;
+    pub fn GetFullPathNameW(name: *const u16, size: u32, to: *mut u16, file: *mut *mut u16) -> u32;
+    pub fn GetFinalPathNameByHandleW(h: Handle, to: *mut u16, size: u32, flags: u32) -> u32;
+    pub fn DuplicateHandle(from: Handle, h: Handle, into: Handle, new: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
+    pub fn GetFileAttributesW(name: *const u16) -> u32;
+    pub fn ExitProcess(code: u32) -> !;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn TlsAlloc() -> u32;
+    pub fn TlsSetValue(i: u32, v: *mut c_void) -> i32;
+    pub fn TlsGetValue(i: u32) -> *mut c_void;
+    pub fn AddVectoredExceptionHandler(first: u32, run: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut c_void;
+}
+
+#[repr(C)]
+pub struct ExceptionPointers { pub record: *mut u32, pub context: *mut u8 }
+
+#[link(name = "synchronization")]
+unsafe extern "system" {
+    pub fn WaitOnAddress(at: *const u32, expected: *const u32, size: usize, ms: u32) -> i32;
+    pub fn WakeByAddressSingle(at: *const u32);
+    pub fn WakeByAddressAll(at: *const u32);
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    pub fn BCryptGenRandom(algorithm: Handle, buf: *mut u8, len: u32, flags: u32) -> i32;
+    pub fn BCryptHash(algorithm: usize, secret: *const u8, secret_size: u32, from: *const u8, size: u32, to: *mut u8, to_size: u32) -> i32;
+}
+
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    pub fn WSAStartup(version: u16, data: *mut u8) -> i32;
+    pub fn WSAGetLastError() -> i32;
+    pub fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *const c_void, group: u32, flags: u32) -> usize;
+    pub fn closesocket(s: usize) -> i32;
+    pub fn connect(s: usize, to: *const u8, len: i32) -> i32;
+    pub fn bind(s: usize, to: *const u8, len: i32) -> i32;
+    pub fn listen(s: usize, backlog: i32) -> i32;
+    pub fn accept(s: usize, from: *mut u8, len: *mut i32) -> usize;
+    pub fn shutdown(s: usize, how: i32) -> i32;
+    pub fn getsockname(s: usize, name: *mut u8, len: *mut i32) -> i32;
+    pub fn getpeername(s: usize, name: *mut u8, len: *mut i32) -> i32;
+    pub fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    pub fn getsockopt(s: usize, level: i32, name: i32, value: *mut u8, len: *mut i32) -> i32;
+    pub fn ioctlsocket(s: usize, command: i32, value: *mut u32) -> i32;
+    pub fn WSASendTo(s: usize, bufs: *const WsaBuf, n: u32, sent: *mut u32, flags: u32, to: *const u8, len: i32, o: *const c_void, f: *const c_void) -> i32;
+    pub fn WSARecvFrom(s: usize, bufs: *const WsaBuf, n: u32, got: *mut u32, flags: *mut u32, from: *mut u8, len: *mut i32, o: *const c_void, f: *const c_void) -> i32;
+    pub fn WSAPoll(fds: *mut WsaPollFd, n: u32, ms: i32) -> i32;
+}

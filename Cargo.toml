@@ -1,0 +1,19 @@
+[package]
+name = "rattle-win"
+version = "0.1.0"
+edition = "2024"
+description = "Write, prove and run Rattle programs on Windows, without WSL"
+repository = "https://github.com/kyzh99610/rattle-on-windows"
+license = "Apache-2.0"
+
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[dependencies]
+# Decodes and moves the instructions of programs that link C.
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "op_code_info"] }

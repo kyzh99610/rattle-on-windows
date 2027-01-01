@@ -1,0 +1,190 @@
+//! Loading a program, and aiming its system calls at our stubs.
+
+use crate::{context, rewrite, win::*};
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
+
+static START: AtomicU64 = AtomicU64::new(0);
+
+/// How far into the program an address is, for messages.
+pub fn offset(at: u64) -> u64 { at.wrapping_sub(START.load(Relaxed)) }
+
+pub struct Image { pub base: u64, pub entry: u64, pub headers: u64, pub header_count: u64, pub summary: String }
+
+const PAGE: u64 = 4096;
+const STUB: usize = 48;
+
+struct Segment { flags: u32, offset: u64, address: u64, in_file: u64, in_memory: u64, align: u64 }
+
+fn number(file: &[u8], at: u64, size: usize) -> Result<u64, String> {
+    let bytes = usize::try_from(at).ok().and_then(|at| file.get(at..at.checked_add(size)?)).ok_or("the file is cut short")?;
+    let mut word = [0; 8];
+    word[..size].copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(word))
+}
+
+pub fn load(file: &[u8]) -> Result<Image, String> {
+    if file.get(..6) != Some(b"\x7fELF\x02\x01") || number(file, 18, 2)? != 62 { return Err("this isn't an x86-64 Linux program".into()); }
+    if number(file, 16, 2)? != 3 { return Err("only position-independent programs are supported, which is what Rattle makes".into()); }
+    let (entry, headers, count) = (number(file, 24, 8)?, number(file, 32, 8)?, number(file, 56, 2)?);
+
+    let (mut segments, mut links_c) = (Vec::new(), false);
+    for index in 0..count {
+        let at = headers.checked_add(index * 56).ok_or("the file is malformed")?;
+        match number(file, at, 4)? {
+            1 => segments.push(Segment {
+                flags: number(file, at + 4, 4)? as u32, offset: number(file, at + 8, 8)?, address: number(file, at + 16, 8)?,
+                in_file: number(file, at + 32, 8)?, in_memory: number(file, at + 40, 8)?, align: number(file, at + 48, 8)?,
+            }),
+            3 => return Err("this program loads shared libraries, which isn't supported. Link it statically".into()),
+            7 => links_c = true,
+            _ => {}
+        }
+    }
+
+    let size = segments.iter().map(|s| s.address.saturating_add(s.in_memory)).max().ok_or("the program is empty")?;
+    if size >= 1 << 31 || segments.iter().any(|s| s.in_file > s.in_memory) { return Err("the program is malformed or over 2 GB".into()); }
+    let size = size.next_multiple_of(PAGE);
+    let align = segments.iter().map(|s| s.align).max().unwrap_or(PAGE).max(PAGE);
+    if !align.is_power_of_two() || align > 1 << 30 { return Err("the program asks for an odd alignment".into()); }
+
+    let (mut sites, mut unclear) = (Vec::new(), 0);
+    let mut found = rewrite::Found::default();
+    let functions = if links_c { rewrite::functions(file).ok_or("this program links C and has lost its symbol table, so its code can't be told from its data")? } else { Vec::new() };
+    for s in segments.iter().filter(|s| s.flags & 1 != 0) {
+        let code = usize::try_from(s.offset).ok().and_then(|at| file.get(at..at.checked_add(s.in_file as usize)?)).ok_or("the file is cut short")?;
+        // Rattle's own part makes all its calls in the one way that `find_calls` knows.
+        if functions.iter().any(|f| (s.address..s.address + s.in_file).contains(&f.start)) {
+            found.add(rewrite::read_code(code, s.address, &functions)?);
+            continue;
+        }
+        let (calls, other) = find_calls(code);
+        sites.extend(calls.into_iter().map(|site| (s.address + site.0 as u64, site.1, site.2)));
+        unclear += other;
+    }
+
+    let stubs = ((sites.len() * STUB + found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
+    let total = size + stubs + align;
+    let space = unsafe { VirtualAlloc(std::ptr::null_mut(), total as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    if space == 0 { return Err("Windows has no memory left for the program".into()); }
+    let base = space.next_multiple_of(align);
+    for s in &segments {
+        let bytes = file.get(s.offset as usize..(s.offset + s.in_file) as usize).ok_or("the file is cut short")?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + s.address) as *mut u8, bytes.len()) };
+    }
+
+    for (index, &(address, length, call)) in sites.iter().enumerate() {
+        let stub = base + size + (index * STUB) as u64;
+        unsafe { aim(base + address, length, call, stub) };
+    }
+    for (index, patch) in found.patches.iter().enumerate() {
+        let stub = base + size + (sites.len() * STUB + index * rewrite::STUB) as u64;
+        let code = rewrite::assemble(patch, base, stub, &context::slots(), context::entry_address())?;
+        unsafe { put_jump(base + patch.at, patch.length, stub, &code) };
+    }
+    for &at in &found.traps { unsafe { ((base + at) as *mut [u8; 2]).write_unaligned([0x0f, 0x0b]) }; }
+    found.traps.sort_unstable();
+
+    for s in &segments {
+        let protect = if s.flags & 1 != 0 { PAGE_EXECUTE_READ } else if s.flags & 2 != 0 { PAGE_READWRITE } else { PAGE_READONLY };
+        set_rights(base + s.address, s.in_memory, protect)?;
+    }
+    set_rights(base + size, stubs, PAGE_EXECUTE_READ)?;
+    unsafe { FlushInstructionCache(GetCurrentProcess(), base as *const _, (size + stubs) as usize) };
+    START.store(base, Relaxed);
+    let summary = if links_c {
+        format!("{} system calls and {} uses of the thread pointer redirected, {} calls that trap, {unclear} look-alikes left alone", sites.len() + found.calls, found.accesses, found.traps.len())
+    } else {
+        format!("{} system calls redirected, {unclear} look-alikes left alone", sites.len())
+    };
+    let _ = TRAPS.set(found.traps);
+    Ok(Image { base, entry: base + entry, headers: base + headers, header_count: count, summary })
+}
+
+static TRAPS: OnceLock<Vec<u64>> = OnceLock::new();
+
+/// Whether the invalid instruction at `at` stands for a system call that had no room for a jump.
+pub fn is_trap(at: u64) -> bool { TRAPS.get().is_some_and(|t| t.binary_search(&offset(at)).is_ok()) }
+
+/// Each `mov eax, N; syscall`, as its offset, length and number. Also counts any other place that has the
+/// bytes of `syscall`, which are usually part of some constant.
+fn find_calls(code: &[u8]) -> (Vec<(usize, usize, u32)>, usize) {
+    let (mut found, mut other) = (Vec::new(), 0);
+    for at in 0..code.len().saturating_sub(1) {
+        if code[at..at + 2] != [0x0f, 0x05] { continue; }
+        let word = |from: usize| u32::from_le_bytes(code[from..from + 4].try_into().unwrap());
+        if at >= 7 && code[at - 7..at - 4] == [0x48, 0xc7, 0xc0] && word(at - 4) < 1024 {
+            found.push((at - 7, 9, word(at - 4)));
+        } else if at >= 5 && code[at - 5] == 0xb8 && word(at - 4) < 1024 {
+            found.push((at - 5, 7, word(at - 4)));
+        } else {
+            other += 1;
+        }
+    }
+    (found, other)
+}
+
+unsafe fn aim(site: u64, length: usize, call: u32, stub: u64) {
+    let mut code = vec![0xb8]; // mov eax, call
+    code.extend(call.to_le_bytes());
+    code.extend([0x65, 0x4c, 0x8b, 0x1c, 0x25]); // mov r11, gs:[the thread's slot]
+    code.extend((0x1480 + 8 * context::tls_index()).to_le_bytes());
+    code.extend([0x48, 0xb9]); // mov rcx, where to return
+    code.extend((site + length as u64).to_le_bytes());
+    code.extend([0xff, 0x25, 0, 0, 0, 0]); // jmp to the address that follows
+    code.extend(context::entry_address().to_le_bytes());
+    assert!(code.len() <= STUB);
+    unsafe { put_jump(site, length, stub, &code) };
+}
+
+unsafe fn put_jump(site: u64, length: usize, stub: u64, code: &[u8]) {
+    let mut jump = vec![0xe9];
+    jump.extend((stub.wrapping_sub(site + 5) as i32).to_le_bytes());
+    jump.resize(length, 0x90);
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), site as *mut u8, length);
+    }
+}
+
+fn set_rights(at: u64, size: u64, protect: u32) -> Result<(), String> {
+    let mut old = 0;
+    if size == 0 || unsafe { VirtualProtect(at as *mut _, size as usize, protect, &mut old) } != 0 { return Ok(()); }
+    Err("Windows refused to set the program's memory rights".into())
+}
+
+/// Builds the stack that Linux gives a new program. Returns where `rsp` starts.
+pub fn make_stack(image: &Image, args: &[String], size: u64) -> Result<u64, String> {
+    let mut strings = Vec::new();
+    let mut put = |text: &str| { let at = strings.len() as u64; strings.extend(text.bytes().filter(|&b| b != 0)); strings.push(0); at };
+    let args: Vec<u64> = args.iter().map(|a| put(a)).collect();
+    let env: Vec<u64> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !k.starts_with('=')).map(|(k, v)| put(&format!("{k}={v}"))).collect();
+    let name = put("rattle-program");
+    let random = strings.len() as u64;
+    strings.resize(strings.len() + 16, 0);
+    unsafe { BCryptGenRandom(0, strings[random as usize..].as_mut_ptr(), 16, 2) };
+
+    const ABOVE: u64 = 1 << 16;
+    let total = (size + strings.len() as u64 + (1 << 20)).next_multiple_of(1 << 16);
+    let low = unsafe { VirtualAlloc(std::ptr::null_mut(), total as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    if low == 0 { return Err("Windows has no memory left for the stack".into()); }
+    let text = low + total - ABOVE - strings.len() as u64;
+    unsafe { std::ptr::copy_nonoverlapping(strings.as_ptr(), text as *mut u8, strings.len()) };
+
+    let mut words = vec![args.len() as u64];
+    words.extend(args.iter().map(|a| text + a).chain([0]).chain(env.iter().map(|e| text + e)).chain([0]));
+    for (tag, value) in [(3, image.headers), (4, 56), (5, image.header_count), (6, PAGE), (7, 0), (9, image.entry), (25, text + random), (31, text + name), (0, 0)] {
+        words.extend([tag, value]);
+    }
+    let rsp = (text - 8 * words.len() as u64) & !15;
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), rsp as *mut u64, words.len()) };
+    STACK_LOW.store(low, Relaxed);
+    STACK_HIGH.store(low + total, Relaxed);
+    Ok(rsp)
+}
+
+static STACK_LOW: AtomicU64 = AtomicU64::new(0);
+static STACK_HIGH: AtomicU64 = AtomicU64::new(0);
+
+/// Rattle's start code looks for the stack's low end this way.
+pub fn on_main_stack(at: u64) -> bool { (STACK_LOW.load(Relaxed)..STACK_HIGH.load(Relaxed) - 8).contains(&at) }
