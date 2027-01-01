@@ -323,6 +323,7 @@ fn error() -> i64 {
     match unsafe { GetLastError() } {
         2 | 3 | 53 | 123 | 161 | 206 => -2,
         5 | 19 | 32 | 33 => -13,
+        1921 => -40,
         6 => EBADF,
         8 | 14 => -12,
         80 | 183 => -17,
@@ -688,7 +689,7 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         let (at, name) = (name, if creates { match find_path(folder, name, !is_link_itself) { Ok(path) => path, Err(error) => return error } } else if is_link_itself { own_path!(folder, name) } else { path!(folder, name) });
         if creates && (ending(at).1 || ends_in_dots(at)) { return folder_error(&name).unwrap_or(if fresh && !ending(at).1 { EEXIST } else { EISDIR }); }
         let is_link = is_link_itself && link_at(&name).is_some();
-        if is_link && !is_place { return if creates && fresh { EEXIST } else { -40 }; }
+        if is_link && !is_place { return if creates && fresh { EEXIST } else if flags & 0o200000 != 0 { ENOTDIR } else { -40 }; }
         // Linux also empties a file that is only opened for reading.
         const MAY_SEE_MODE: u32 = 8;
         let access = match flags & 3 { _ if is_place => MAY_SEE_MODE | 0x80, 0 if !empties => 0x8000_0000, 1 => 0x4000_0000 | MAY_SEE_MODE, _ => 0xc000_0000 };
@@ -915,6 +916,7 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
     unsafe {
         if is_device(name) { describe_as(0o020666, 5, 0, to); return 0; }
         if let Some(text) = text_of(name) { describe_as(0o100444, 6, text.len() as u64, to); return 0; }
+        let follows = follows || ending(name).1;
         let name = if follows { path!(folder, name) } else { own_path!(folder, name) };
         let link = if follows { None } else { link_at(&name) };
         const MAY_SEE_ALL: u32 = 0x88;
@@ -1043,8 +1045,9 @@ pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
         let target = match special {
             Some(text) => text,
             None => {
-                let name = own_path!(folder, name);
+                let (at, name) = (name, own_path!(folder, name));
                 if exists(&name).is_none() { return name_error(&name); }
+                if ending(at).1 { return EINVAL; }
                 match link_at(&name) { Some(target) => target, None => return EINVAL }
             }
         };

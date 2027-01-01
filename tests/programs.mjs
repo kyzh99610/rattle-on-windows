@@ -3,18 +3,18 @@
 //   node programs.mjs record FOLDER    on Linux, with the programs in FOLDER, built as static programs with musl
 //   node programs.mjs compare FOLDER [PATH OF rattle-win.exe]    on Windows, with the same folder
 //
-// ONLY names some of them, and TIMES runs each more often, which finds what depends on timing.
+// SOURCES is another folder than c, such as shared. WITHIN is where they run. ONLY names some of the programs, and TIMES runs each more often, which finds what depends on timing.
 import {spawn} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
 const [what, folder, loader = 'target/release/rattle-win.exe'] = process.argv.slice(2)
-const names = process.env.ONLY?.split(' ') ?? fs.readdirSync(new URL('c', import.meta.url)).filter(f => f.endsWith('.c')).map(f => f.slice(0, -2)).sort()
+const names = process.env.ONLY?.split(' ') ?? fs.readdirSync(new URL(process.env.SOURCES ?? 'c', import.meta.url)).map(f => path.parse(f).name).filter(f => fs.existsSync(path.join(folder, f))).sort()
 const times = Number(process.env.TIMES ?? 1), limit = Number(process.env.SECONDS ?? 30) * 1000
 
 function run(name) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'programs-')), program = path.resolve(folder, name)
+  const cwd = fs.mkdtempSync(path.join(process.env.WITHIN ?? os.tmpdir(), 'programs-')), program = path.resolve(folder, name)
   const [exe, args] = what === 'record' ? [program, []] : [path.resolve(loader), [program]]
   return new Promise(done => {
     const child = spawn(exe, args, {cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true}), out = [], errors = []
