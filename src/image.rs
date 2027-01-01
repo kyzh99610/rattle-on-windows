@@ -3,6 +3,7 @@
 //! A program with shared libraries names another one in its file, `ld.so`, which Linux loads beside it and starts
 //! instead. That one maps each library into memory itself, and the code in there is rewritten at that moment.
 
+use crate::known::{Key, Known};
 use crate::shared::pass;
 use crate::{context, memory, rewrite, system, tree, win::*};
 use std::ptr::null_mut;
@@ -172,8 +173,12 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         None if links_c || is_fixed => return Err("this program lost the tables that say where its code is".into()),
         None => Vec::new(),
     };
-    for s in segments.iter().filter(|s| s.flags & 1 != 0) {
-        let code = usize::try_from(s.offset).ok().and_then(|at| file.get(at..at.checked_add(s.in_file as usize)?)).ok_or("the file is cut short")?;
+    let code_of = |s: &Segment| usize::try_from(s.offset).ok().and_then(|at| file.get(at..at.checked_add(s.in_file as usize)?)).ok_or("the file is cut short");
+    let all_code = segments.iter().filter(|s| s.flags & 1 != 0).map(code_of).collect::<Result<Vec<_>, _>>()?;
+    let key = if plain.is_some() { Key::new(file, &all_code, &[size, is_large as u64]) } else { None };
+    let mut known = key.and_then(Known::find);
+    for s in segments.iter().filter(|s| s.flags & 1 != 0 && known.is_none()) {
+        let code = code_of(s)?;
         if let Some(plain) = &plain { read_others(file, code, s, plain, &mut found)?; continue; }
         // Rattle's own part makes all its calls in the one way that `find_calls` knows.
         if functions.iter().any(|f| (s.address..s.address + s.in_file).contains(&f.start)) {
@@ -185,7 +190,8 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         unclear += other;
     }
 
-    let stubs = ((sites.len() * STUB + found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
+    let patches = known.as_ref().map_or(found.patches.len(), |known| known.sites.len());
+    let stubs = ((sites.len() * STUB + patches * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
     let total = if is_fixed { size + stubs - lowest } else { size + stubs + align };
     let space = if is_fixed { memory::reserve_at(lowest, total) && memory::commit(lowest, total) } else { false };
     if is_fixed && !space { return Err("the addresses that this program needs are taken. Try again, or build it position-independent".into()); }
@@ -198,8 +204,17 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + s.address) as *mut u8, bytes.len()) };
     }
 
-    let (redirected, accesses, trapping) = (sites.len() + found.calls, found.accesses, found.traps.len());
-    let without_room = place(base, (space, space + total), &sites, found, first_stub, (0, 0), "")?;
+    let (calls, accesses, trapping) = known.as_ref().map_or((found.calls, found.accesses, found.traps.len()), |known| (known.calls, known.accesses, known.traps.len()));
+    let redirected = sites.len() + calls;
+    let whole = (space, space + total);
+    let without_room = match &mut known {
+        Some(known) => match place_known(base, whole, known, first_stub, (0, 0), "") {
+            Some(count) => count,
+            // The next start reads the code again.
+            None => { Key::forget(key); return Err("what was kept about its code is damaged. Try again".into()); }
+        },
+        None => place(base, whole, &sites, found, first_stub, (0, 0), "", key)?,
+    };
     for s in &segments {
         let protect = if s.flags & 1 != 0 { PAGE_EXECUTE_READ } else if s.flags & 2 != 0 { PAGE_READWRITE } else { PAGE_READONLY };
         set_rights(base + s.address, s.in_memory, protect)?;
@@ -228,7 +243,8 @@ fn read_others(file: &[u8], code: &[u8], s: &Segment, plain: &[(u64, u64)], foun
 }
 
 /// Writes the stubs, and the jumps to them. Says how many instructions had no room for a jump.
-fn place(base: u64, code: (u64, u64), sites: &[(u64, usize, u32)], found: rewrite::Found, first_stub: u64, room: (u64, u64), name: &str) -> Result<usize, String> {
+#[allow(clippy::too_many_arguments)]
+fn place(base: u64, code: (u64, u64), sites: &[(u64, usize, u32)], found: rewrite::Found, first_stub: u64, room: (u64, u64), name: &str, key: Option<Key>) -> Result<usize, String> {
     let mut without_room = vec![];
     for (index, &(address, length, call)) in sites.iter().enumerate() {
         let (site, stub) = (base.wrapping_add(address), first_stub + (index * STUB) as u64);
@@ -251,7 +267,8 @@ fn place(base: u64, code: (u64, u64), sites: &[(u64, usize, u32)], found: rewrit
         threads.into_iter().try_for_each(|t| t.join().unwrap())
     })?;
     let at = |address: u64| base.wrapping_add(address);
-    for (index, patch) in numbered { if !patch.has_room || !is_near(at(patch.at), stub_at(index)) { without_room.push((at(patch.at), stub_at(index))); } }
+    for &(index, patch) in &numbered { if !patch.has_room || !is_near(at(patch.at), stub_at(index)) { without_room.push((at(patch.at), stub_at(index))); } }
+    if let Some(key) = key && numbered.iter().all(|(index, patch)| is_near(at(patch.at), stub_at(*index))) { unsafe { Known::keep(key, base, first_stub, &found) }; }
     without_room.sort_unstable();
     let call = |p: &rewrite::Patch| (at(p.at + p.before.iter().map(|i| i.len() as u64).sum::<u64>()), matches!(p.what, rewrite::What::Call));
     let stubs = Stubs { start: first_stub, sites: sites.iter().map(|s| at(s.0 + s.1 as u64 - 2)).collect(), patches: found.patches.iter().map(call).collect() };
@@ -261,6 +278,25 @@ fn place(base: u64, code: (u64, u64), sites: &[(u64, usize, u32)], found: rewrit
     let count = without_room.len();
     add_part(Part { name: name.to_string(), base, code, stubs, room, traps, without_room });
     Ok(count)
+}
+
+/// The same with what an earlier program found in this code. None, if the file about that is damaged.
+fn place_known(base: u64, code: (u64, u64), known: &mut Known, first_stub: u64, room: (u64, u64), name: &str) -> Option<usize> {
+    if !unsafe { known.write(base, first_stub) } { return None; }
+    let (mut without_room, mut patches) = (vec![], Vec::with_capacity(known.sites.len()));
+    for (index, one) in known.sites.iter().enumerate() {
+        let (site, stub) = (base.wrapping_add(one.at), first_stub + (index * rewrite::STUB) as u64);
+        unsafe { put_jump(site, one.length as usize, stub, &[]) };
+        if !one.has_room { without_room.push((site, stub)); }
+        patches.push((site + one.own as u64, one.is_call));
+    }
+    let mut traps: Vec<u64> = known.traps.iter().map(|&t| base.wrapping_add(t)).collect();
+    for &trap in &traps { unsafe { (trap as *mut [u8; 2]).write_unaligned([0x0f, 0x0b]) }; }
+    traps.sort_unstable();
+    without_room.sort_unstable();
+    let count = without_room.len();
+    add_part(Part { name: name.to_string(), base, code, stubs: Stubs { start: first_stub, sites: vec![], patches }, room, traps, without_room });
+    Some(count)
 }
 
 /// Puts `ld.so` into memory. Returns where it is, and where the thread begins.
@@ -305,19 +341,29 @@ pub fn rewrite_mapped(file: &[u8], name: &str, at: u64, size: u64, offset: u64) 
     // Which part of the file this is says where its code thinks it is.
     for s in segments.iter().filter(|s| s.flags & 1 != 0 && s.offset < offset + size && s.offset + s.in_file > offset) {
         let code = usize::try_from(s.offset).ok().and_then(|from| file.get(from..from.checked_add(s.in_file as usize)?)).ok_or("the file is cut short")?;
+        let base = at.wrapping_sub(offset).wrapping_sub(s.address.wrapping_sub(s.offset));
+        let key = Key::new(file, &[code], &[offset, size, s.address, s.offset]);
+        if let Some(mut known) = key.and_then(Known::find) {
+            let stubs = ((known.sites.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
+            let room = memory::beside(at, size, stubs).ok_or("there is no memory left near it")?;
+            if base.wrapping_add(known.distance) == room && place_known(base, (at, at + size), &mut known, room, (room, room + stubs), name).is_some() {
+                memory::protect(room, stubs, 5);
+                continue;
+            }
+            memory::unmap(room, stubs);
+        }
         let plain = rewrite::plain_code(file).unwrap_or_else(|| vec![(s.address, s.address + s.in_file)]);
         let mut found = rewrite::Found::default();
         read_others(file, code, s, &plain, &mut found)?;
-        let base = at.wrapping_sub(offset).wrapping_sub(s.address.wrapping_sub(s.offset));
         let is_here = |address: u64, length: u64| { let to = base.wrapping_add(address); to >= at && to + length <= at + size };
         found.patches.retain(|p| is_here(p.at, p.length as u64));
         found.traps.retain(|&t| is_here(t, 2));
-        if !found.patches.is_empty() || !found.traps.is_empty() { all.push((base, found)); }
+        if !found.patches.is_empty() || !found.traps.is_empty() { all.push((base, found, key)); }
     }
-    for (base, found) in all {
+    for (base, found, key) in all {
         let stubs = ((found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);
         let room = memory::beside(at, size, stubs).ok_or("there is no memory left near it")?;
-        place(base, (at, at + size), &[], found, room, (room, room + stubs), name)?;
+        place(base, (at, at + size), &[], found, room, (room, room + stubs), name, key)?;
         memory::protect(room, stubs, 5);
     }
     unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const _, size as usize) };

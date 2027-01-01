@@ -4,7 +4,8 @@
 //! comes from, and whoever trusts this program needn't trust a second download.
 
 use crate::steps::{Result, digest, make_folder, remove};
-use crate::unpack;
+use crate::win::{GetProcAddress, LoadLibraryExW};
+use crate::{tree, unpack};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -152,6 +153,22 @@ pub fn setup_tree(name: &str, source: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The name that Linux has for Windows' time zone, such as `Europe/Paris`.
+fn time_zone() -> Option<String> {
+    const ONLY_FROM_WINDOWS: u32 = 0x800;
+    type Ask = unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32;
+    let (mut name, mut error) = ([0u16; 64], 0);
+    let size = unsafe {
+        let library = LoadLibraryExW("icu.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr(), 0, ONLY_FROM_WINDOWS);
+        if library == 0 { return None; }
+        let ask = GetProcAddress(library, c"ucal_getDefaultTimeZone".as_ptr().cast());
+        if ask.is_null() { return None; }
+        std::mem::transmute::<*const std::ffi::c_void, Ask>(ask)(name.as_mut_ptr(), name.len() as i32, &mut error)
+    };
+    let name = String::from_utf16(name.get(..usize::try_from(size).ok()?)?).ok()?;
+    (error <= 0 && name.contains('/') && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_-+".contains(&c))).then_some(name)
+}
+
 fn install(package: &Package, folder: &Path, source: Option<&str>) -> Result<()> {
     let Package { name, room, inside, .. } = package;
     if package.is_in(folder) {
@@ -179,6 +196,9 @@ fn install(package: &Package, folder: &Path, source: Option<&str>) -> Result<()>
     make_folder(&new)?;
     let is_done = if package.is_tree {
         unpack::unpack(&archive, &new.join(inside))?;
+        // Without it, the packages for time zones would ask for one.
+        let place = new.join(inside).join("etc").join("localtime");
+        if let Some(zone) = time_zone() && !place.exists() { let _ = tree::make_link(&format!("/usr/share/zoneinfo/{zone}"), &place.to_string_lossy()); }
         true
     } else {
         windows_own("tar.exe").arg("-xf").arg(&archive).arg("-C").arg(&new).status().map_err(|e| format!("tar.exe, which comes with Windows, can't run: {e}"))?.success()

@@ -152,6 +152,8 @@ unsafe extern "system" {
     pub fn CreateToolhelp32Snapshot(what: u32, id: u32) -> Handle;
     pub fn Process32FirstW(h: Handle, to: *mut ProcessEntry) -> i32;
     pub fn Process32NextW(h: Handle, to: *mut ProcessEntry) -> i32;
+    pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+    pub fn GetProcAddress(library: Handle, name: *const u8) -> *const c_void;
     pub fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
     pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     pub fn GetProcessTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
