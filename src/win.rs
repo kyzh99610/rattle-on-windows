@@ -45,6 +45,9 @@ pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub no
 pub struct MemoryInfo { pub at: u64, pub whole_at: u64, pub whole_rights: u32, pub part: u32, pub size: u64, pub state: u32, pub rights: u32, pub kind: u32, pub rest: u32 }
 
 #[repr(C)]
+pub struct ReadControl { pub size: u32, pub before: u32, pub wakes: u32, pub keys: u32 }
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct StartupInfo { pub size: u32, pub texts: [usize; 3], pub numbers: [u32; 8], pub shown: [u16; 2], pub more: usize, pub handles: [Handle; 3] }
 
@@ -78,6 +81,11 @@ unsafe extern "system" {
     pub fn SetLastError(code: u32);
     pub fn GetStdHandle(which: u32) -> Handle;
     pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
+    pub fn SetConsoleMode(h: Handle, mode: u32) -> i32;
+    pub fn GetConsoleWindow() -> Handle;
+    pub fn PeekConsoleInputW(h: Handle, to: *mut c_void, count: u32, done: *mut u32) -> i32;
+    pub fn ReadConsoleInputW(h: Handle, to: *mut c_void, count: u32, done: *mut u32) -> i32;
+    pub fn FlushConsoleInputBuffer(h: Handle) -> i32;
     pub fn SetConsoleOutputCP(page: u32) -> i32;
     pub fn ReadConsoleW(h: Handle, to: *mut u16, count: u32, done: *mut u32, control: *const c_void) -> i32;
     pub fn GetConsoleScreenBufferInfo(h: Handle, to: *mut u16) -> i32;

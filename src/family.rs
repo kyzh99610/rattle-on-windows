@@ -671,7 +671,7 @@ fn stand_in(process: Handle, pumps: Vec<std::thread::JoinHandle<()>>, is_ours: b
 fn for_windows(table: &Table, number: usize, pumps: &mut Vec<(Open, Handle, bool)>) -> Stdio {
     const SAME_RIGHTS: u32 = 2;
     let Some(Some((open, _))) = table.get(number) else { return Stdio::null() };
-    let direct = match &open.what { What::File(handle) if open.pump(false).is_none() => *handle, What::Socket(socket) => socket.handle as Handle, _ => 0 };
+    let direct = match &open.what { What::File(handle) if files::is_console(*handle) || open.pump(false).is_none() => *handle, What::Socket(socket) => socket.handle as Handle, _ => 0 };
     let (mut ours, mut its) = (0, 0);
     unsafe {
         if direct != 0 {

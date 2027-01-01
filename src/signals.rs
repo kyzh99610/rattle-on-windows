@@ -10,7 +10,7 @@ use crate::calls::{get, put};
 use crate::context::{self, Context};
 use crate::events::{self, EINVAL, IN, Object, Turn, when};
 use crate::shared::pass;
-use crate::{family, files, image, system, win::*};
+use crate::{family, files, image, system, terminal, win::*};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Once};
@@ -624,7 +624,7 @@ unsafe extern "system" fn on_console(what: u32) -> i32 {
     let hears = |signal: u32| (HANDLED.load(SeqCst) | IGNORED.load(SeqCst)) & bit(signal) != 0 || THREADS.lock().unwrap().iter().all(|t| t.mask() & bit(signal) != 0);
     match what {
         // The program in its place hears of it by itself.
-        0 | 1 if family::is_replaced() => {}
+        0 | 1 if family::is_replaced() || terminal::is_for_others() => {}
         _ if family::is_replaced() => unsafe { Sleep(u32::MAX) },
         0 | 1 => { post(Info::new(INTERRUPT, Sender::Kernel), None); }
         _ => {
@@ -675,10 +675,10 @@ fn watch_window() {
     static START: Once = Once::new();
     START.call_once(|| {
         std::thread::spawn(|| {
-            let mut before = files::window_size();
+            let mut before = terminal::window_size();
             loop {
                 std::thread::sleep(Duration::from_millis(200));
-                let now = files::window_size();
+                let now = terminal::window_size();
                 if now.is_some() && now != before { post(Info::new(WINDOW, Sender::Kernel), None); }
                 before = now;
             }

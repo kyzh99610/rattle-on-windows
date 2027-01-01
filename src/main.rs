@@ -23,6 +23,7 @@ mod shared;
 mod signals;
 mod steps;
 mod system;
+mod terminal;
 mod testing;
 mod win;
 
@@ -75,5 +76,6 @@ pub fn prepare() {
         win::SetConsoleCP(65001);
         win::AddVectoredExceptionHandler(1, context::on_exception);
         signals::listen_to_console();
+        terminal::prepare();
     }
 }

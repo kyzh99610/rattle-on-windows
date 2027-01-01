@@ -4,7 +4,7 @@ use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
 use crate::shared::{Pass, Process, Shared, pass};
-use crate::{family, locks, net, signals, system, win::*};
+use crate::{family, locks, net, signals, system, terminal, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -98,7 +98,10 @@ impl Description {
     pub fn pump(&self, starts: bool) -> Option<&End> {
         let What::File(handle) = self.what else { return None };
         const PIPE: u32 = 3;
-        if !starts || self.pump.get().is_some() || unsafe { GetFileType(handle) } != PIPE && !is_console(handle) { return self.pump.get(); }
+        if self.pump.get().is_some() { return self.pump.get(); }
+        // Programs also read from their output if that is a terminal.
+        if is_console(handle) { return Some(self.pump.get_or_init(terminal::keys)); }
+        if !starts || unsafe { GetFileType(handle) } != PIPE { return None; }
         Some(self.pump.get_or_init(|| events::pump(handle)))
     }
 }
@@ -108,7 +111,7 @@ impl Drop for Description {
         locks::forget(|| self.to_lock(), self.owner());
         match self.what {
             // The pump still reads from it, and closes it in the end.
-            What::File(_) if self.pump.get().is_some() => {}
+            What::File(handle) if self.pump.get().is_some() && !is_console(handle) => {}
             What::File(handle) => unsafe { CloseHandle(handle); },
             What::Socket(ref socket) => unsafe { closesocket(socket.handle); },
             _ => {}
@@ -323,38 +326,9 @@ fn result(ok: i32) -> i64 { if ok != 0 { 0 } else { error() } }
 
 fn most(size: u64) -> u32 { size.min(0x7fff_f000) as u32 }
 
-fn is_console(handle: Handle) -> bool { unsafe { GetConsoleMode(handle, &mut 0) != 0 } }
-
-/// Reads from the keyboard as Linux does: in UTF-8 and without `\r`. Windows' own way loses all but English.
-fn read_console(handle: Handle, to: &mut [u8]) -> i64 {
-    static LEFT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-    let mut left = LEFT.lock().unwrap();
-    if left.is_empty() {
-        let (mut text, mut size) = ([0u16; 4096], 0);
-        loop {
-            if signals::interrupts() { return signals::RESTARTS; }
-            unsafe { SetLastError(0) };
-            let result = {
-                let Some(_waits) = signals::waiting_for_windows() else { continue };
-                if unsafe { ReadConsoleW(handle, text.as_mut_ptr(), text.len() as u32, &mut size, std::ptr::null()) } != 0 && size > 0 { break; }
-                error()
-            };
-            if result != INTERRUPTED { return if size == 0 && result == -5 { 0 } else { result }; }
-            // Ctrl+C ends this too, and Windows tells of that on another thread.
-            unsafe { Sleep(10) };
-        }
-        const CONTROL_Z: u16 = 26;
-        if text[0] == CONTROL_Z { return 0; }
-        *left = String::from_utf16_lossy(&text[..size as usize]).replace("\r\n", "\n").into_bytes();
-    }
-    let size = left.len().min(to.len());
-    to[..size].copy_from_slice(&left[..size]);
-    left.drain(..size);
-    size as i64
-}
+pub fn is_console(handle: Handle) -> bool { unsafe { GetConsoleMode(handle, &mut 0) != 0 } }
 
 pub fn read_handle(handle: Handle, to: &mut [u8]) -> i64 {
-    if is_console(handle) { return read_console(handle, to); }
     let mut done = 0;
     let may_wait = unsafe { GetFileType(handle) } != 1;
     loop {
@@ -372,6 +346,7 @@ pub unsafe fn read(number: u64, to: u64, size: u64) -> i64 {
     let waits = open.status() & NONBLOCKING == 0;
     match &open.what {
         What::File(handle) => match open.pump(!waits) {
+            Some(pump) if is_console(*handle) => terminal::read(pump, to_slice(), waits),
             Some(pump) => events::read(pump, to_slice(), waits),
             None => match read_handle(*handle, to_slice()) { 0.. if size == 0 && is_folder(*handle) => EISDIR, error if error < 0 && is_folder(*handle) => EISDIR, done => done },
         },
@@ -613,7 +588,7 @@ fn folder_error(name: &[u16]) -> Option<i64> {
 }
 
 /// A file that Linux has in `/dev`. None of them can be changed by a program that has no special rights.
-unsafe fn is_device(at: u64) -> bool { at != 0 && matches!(unsafe { CStr::from_ptr(at as *const _) }.to_bytes(), b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom") }
+unsafe fn is_device(at: u64) -> bool { at != 0 && matches!(unsafe { CStr::from_ptr(at as *const _) }.to_bytes(), b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom" | b"/dev/tty") }
 
 /// The text of a file that only Linux has.
 unsafe fn text_of(at: u64) -> Option<String> { if at == 0 { None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok().and_then(system::text) } }
@@ -664,6 +639,7 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
             }
             if let Some(text) = own { return passing(&text, 0, closes); }
             if let Some(device) = device { return add(What::Object(device), status, closes); }
+            if text == "/dev/tty" { return terminal::open().map_or(-6, |handle| add(What::File(handle), status, closes)); }
             let number = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/")).and_then(|n| n.parse().ok());
             let number = number.or(match text { "/dev/stdin" => Some(0), "/dev/stdout" => Some(1), "/dev/stderr" => Some(2), _ => None });
             if let Some(number) = number { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
@@ -1032,38 +1008,15 @@ pub unsafe fn control(number: u64, command: u64, value: u64) -> i64 {
 }
 
 /// The console's size as a `struct winsize`.
-pub fn window_size() -> Option<[u16; 4]> {
-    let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
-    let mut info = [0u16; 11];
-    unsafe {
-        let handle = CreateFileW(name.as_ptr(), 0xc000_0000, 3, std::ptr::null(), 3, 0, 0);
-        if handle == INVALID { return None; }
-        let ok = GetConsoleScreenBufferInfo(handle, info.as_mut_ptr()) != 0;
-        CloseHandle(handle);
-        let [left, top, right, bottom] = [5, 6, 7, 8].map(|i| info[i]);
-        ok.then(|| [bottom.wrapping_sub(top) + 1, right.wrapping_sub(left) + 1, 0, 0])
-    }
-}
-
 pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
-    const SETTINGS: u64 = 0x5401;
     const UNSENT: u64 = 0x5411;
-    const WINDOW_SIZE: u64 = 0x5413;
     const UNREAD: u64 = 0x541b;
     const SET_NONBLOCKING: u64 = 0x5421;
     let open = open!(number);
     unsafe {
         match (request, &open.what) {
+            (_, What::File(handle)) if is_console(*handle) && let Some(result) = terminal::control(request, to) => result,
             (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
-            (SETTINGS, What::File(handle)) if is_console(*handle) => {
-                // What a Linux terminal starts with. Each field here has the same meaning on Windows' console.
-                const LETTERS: [u8; 19] = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
-                put(to, [0x4500u32, 5, 0xbf, 0x8a3b]);
-                put(to + 16, 0u8);
-                put(to + 17, LETTERS);
-                0
-            }
-            (WINDOW_SIZE, What::File(handle)) if is_console(*handle) => match window_size() { Some(size) => { put(to, size); 0 } None => -25 },
             (UNREAD, What::Socket(_)) => net::unread(number, to),
             (UNSENT, What::Socket(socket)) => { put(to, socket.unsent()); 0 }
             (UNREAD, What::Object(object)) => match object.pipe().map(End::waiting).or(object.pair().map(|p| p.waiting())) { Some(size) => { put(to, size as u32); 0 } None => -25 },
