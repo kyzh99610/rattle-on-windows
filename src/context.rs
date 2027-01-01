@@ -4,32 +4,43 @@
 //! moves to the thread's own Windows stack and calls `rw_syscall`. Linux keeps all registers but
 //! `rax`, `rcx` and `r11`, along with the flags and the 128 bytes below `rsp`, and so does this.
 
-use crate::{events, image, memory, rewrite::Slots, win::*};
+use crate::{image, memory, rewrite::Slots, signals, win::*};
+use crate::calls::{get, put};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::{asm, global_asm, x86_64::{__cpuid_count, _xgetbv}};
 use std::ffi::c_void;
 use std::sync::{OnceLock, atomic::{AtomicU32, Ordering::SeqCst}};
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Context {
     pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64, pub rsi: u64, pub rdi: u64, pub rbp: u64, pub rsp: u64,
     pub r8: u64, pub r9: u64, pub r10: u64, pub r11: u64, pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
-    pub rip: u64, host_rsp: u64, vectors: u64, vector_mask: u64, flags: u64,
+    pub rip: u64, host_rsp: u64, vectors: u64, vector_mask: u64, pub flags: u64,
+    /// Not 0 if the thread has to look for signals before it goes back to the program.
+    pub attention: AtomicU32,
     /// The thread's own data in C code. Its current value is in the thread's slot.
     pub pointer: u64,
     /// Linux sets this number to 0 and wakes whoever waits there when the thread ends.
     pub clears: u64,
     /// The thread's stack, if it freed that itself.
     pub freed: [u64; 2],
-    /// The signals that this thread blocks.
-    pub mask: u64,
     pub name: [u8; 16],
+    /// What `signals` knows about this thread.
+    pub thread: u64,
+    /// Where handlers run that ask for their own stack, and how large that is.
+    pub handler_stack: [u64; 2],
+    /// The mask from before a call that waits with another one.
+    pub old_mask: Option<u64>,
+    pub fault: Option<signals::Fault>,
 }
 
 global_asm!(r#"
     .globl rw_entry
     .globl rw_enter
+    .globl rw_leave
+    .globl rw_interrupted
+    .globl rw_again
 rw_entry:
     mov [r11+56], rsp
     mov [r11+128], rcx
@@ -59,6 +70,9 @@ rw_entry:
     sub rsp, 32
     call rw_syscall
 rw_resume:
+    cmp dword ptr [rbx+168], 0
+    jne rw_again
+rw_leave:
     mov rsp, [rbx+136]
     mov rcx, [rbx+144]
     mov eax, [rbx+152]
@@ -67,6 +81,8 @@ rw_resume:
     push qword ptr [rbx+160]
     popfq
     mov r11, rbx
+    mov rax, [r11+128]
+    mov gs:[0x28], rax
     mov rax, [r11]
     mov rbx, [r11+8]
     mov rdx, [r11+24]
@@ -80,9 +96,21 @@ rw_resume:
     mov r13, [r11+104]
     mov r14, [r11+112]
     mov r15, [r11+120]
-    mov rcx, [r11+128]
     mov rsp, [r11+56]
-    jmp rcx
+    mov rcx, [r11+16]
+    mov r11, [r11+88]
+    jmp qword ptr gs:[0x28]
+rw_interrupted:
+    mov rcx, [rbx+144]
+    mov eax, [rbx+152]
+    mov edx, [rbx+156]
+    xsave64 [rcx]
+rw_again:
+    mov rsp, [rbx+136]
+    mov rcx, rbx
+    sub rsp, 32
+    call rw_deliver
+    jmp rw_resume
 rw_enter:
     mov rbx, rcx
     and rsp, -16
@@ -90,9 +118,13 @@ rw_enter:
     jmp rw_resume
 "#);
 
+#[allow(improper_ctypes)] // The assembly only uses the fields that it knows.
 unsafe extern "C" {
     fn rw_entry();
     fn rw_enter(context: *mut Context) -> !;
+    fn rw_leave();
+    fn rw_interrupted();
+    fn rw_again();
 }
 
 pub fn entry_address() -> u64 { rw_entry as *const () as u64 }
@@ -137,17 +169,55 @@ impl Context {
         let mut child = Context::new(self.rip, rsp);
         let area = child.vectors;
         unsafe { std::ptr::copy_nonoverlapping(self.vectors as *const u8, area as *mut u8, vector_layout().size()) };
-        *child = Context { rax: 0, rsp, vectors: area, host_rsp: 0, clears: 0, freed: [0; 2], ..*self };
+        *child = Context {
+            rax: 0, rsp, vectors: area, rbx: self.rbx, rcx: self.rcx, rdx: self.rdx, rsi: self.rsi, rdi: self.rdi, rbp: self.rbp,
+            r8: self.r8, r9: self.r9, r10: self.r10, r11: self.r11, r12: self.r12, r13: self.r13, r14: self.r14, r15: self.r15,
+            rip: self.rip, vector_mask: self.vector_mask, flags: self.flags, pointer: self.pointer, name: self.name, ..Default::default()
+        };
         child
     }
 
-    pub fn run(self: Box<Context>) -> ! {
+    /// Starts the program on the calling thread.
+    pub fn start(self: Box<Context>, mask: u64) -> ! {
+        let (context, id, process, mut own) = unsafe { (Box::into_raw(self), GetCurrentThreadId(), GetCurrentProcess(), 0) };
+        const SAME_RIGHTS: u32 = 2;
+        unsafe { DuplicateHandle(process, GetCurrentThread(), process, &mut own, 0, 0, SAME_RIGHTS) };
+        signals::join(std::process::id(), id, own, mask, context);
+        unsafe { Box::from_raw(context) }.run()
+    }
+
+    fn run(self: Box<Context>) -> ! {
         let context = Box::into_raw(self);
         unsafe {
             TlsSetValue(tls_index(), context.cast());
-            events::mask_changes(!0, (*context).mask);
             (*context).set_pointer((*context).pointer);
             rw_enter(context)
+        }
+    }
+
+    /// The registers that hold more than one number, as the processor saves them.
+    pub fn vectors(&self) -> (*mut u8, usize) { (self.vectors as *mut u8, vector_layout().size()) }
+    pub fn vector_mask(&self) -> u64 { self.vector_mask }
+
+    pub fn is_on_handler_stack(&self) -> bool { let [low, size] = self.handler_stack; size != 0 && (1..=size).contains(&self.rsp.wrapping_sub(low)) }
+
+    /// Takes the registers from what Windows knows of a thread that was stopped.
+    unsafe fn take(&mut self, from: *const u8) {
+        unsafe {
+            let all = get::<[u64; 17]>(from as u64 + 0x78);
+            [self.rax, self.rcx, self.rdx, self.rbx, self.rsp, self.rbp, self.rsi, self.rdi, self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rip] = all;
+            self.flags = get::<u32>(from as u64 + 0x44) as u64;
+        }
+    }
+
+    /// Makes a stopped thread go on in our own code, with this context.
+    unsafe fn redirect(&self, registers: *mut u8, to: u64) {
+        unsafe {
+            let at = registers as u64;
+            put(at + 0x44, 0x202u32);
+            put(at + 0x90, self as *const _ as u64);
+            put(at + 0x98, self.host_rsp);
+            put(at + 0xf8, to);
         }
     }
 
@@ -172,8 +242,8 @@ impl Context {
         }
         unsafe {
             if flags & 0x10_0000 != 0 { (id_to as *mut u32).write_unaligned(id); }
+            signals::join(id, id, thread, signals::me().map_or(0, |t| t.mask()), child);
             ResumeThread(thread);
-            CloseHandle(thread);
         }
         Some(id)
     }
@@ -188,8 +258,9 @@ impl Context {
     /// Ends the calling thread, which has to be on its Windows stack.
     pub unsafe fn exit_thread(context: *mut Context) -> ! {
         unsafe {
-            let Context { clears, freed: [at, size], mask, .. } = *context;
-            events::mask_changes(mask, !0);
+            let (clears, [at, size]) = ((*context).clears, (*context).freed);
+            signals::leave((*context).thread);
+            TlsSetValue(tls_index(), std::ptr::null_mut());
             Context::release(context);
             if size != 0 { memory::unmap(at, size); }
             if clears != 0 {
@@ -220,7 +291,7 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
             // Only a system call that got a bad address from the program does this in our own code.
             if code == 0xc000_0005 && is_own_code(*rip) {
                 eprintln!("rattle-win: the program gave Linux an address that it doesn't have");
-                ExitProcess(139);
+                signals::exit(139);
             }
             return 0;
         }
@@ -228,6 +299,17 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
             registers.add(0x80).cast::<u64>().write(*rip + 2);
             registers.add(0xd0).cast::<u64>().write(context as u64);
             rip.write(entry_address());
+            return -1;
+        }
+        let record = (*info).record as u64;
+        let (how, address) = if get::<u32>(record + 24) >= 2 { (get(record + 32), get(record + 40)) } else { (0, 0) };
+        let fault = signals::fault(code, *rip, how, address);
+        if let Some(fault) = fault.filter(|f| signals::hears(f.info.signal)) {
+            (*context).take(registers);
+            // Linux says where the next instruction is, and Windows where this one.
+            if code == BREAKPOINT { (*context).rip += 1; }
+            (*context).fault = Some(fault);
+            (*context).redirect(registers, rw_interrupted as *const () as u64);
             return -1;
         }
         registers.add(0x80).cast::<u64>().write(code as u64);
@@ -238,11 +320,42 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
     }
 }
 
+const BREAKPOINT: u32 = 0x8000_0003;
+
+/// What a thread's stub kept of the register that it needs for itself.
+pub fn spare() -> u64 { unsafe { TlsGetValue(indexes()[2]) as u64 } }
+pub fn set_spare(to: u64) { unsafe { TlsSetValue(indexes()[2], to as *mut c_void) }; }
+
+#[repr(C, align(16))]
+struct Registers([u8; 1232]);
+
+/// Makes another thread look for signals, if it runs the program's code or is about to go back to it. In all other
+/// places it will look by itself. Until it runs again, this must not wait for anything that the thread may hold.
+pub unsafe fn interrupt(thread: Handle, context: *mut Context) {
+    const NUMBERS_AND_PLACE: u32 = 0x10_0003;
+    let mut registers = Registers([0; 1232]);
+    let at = registers.0.as_mut_ptr();
+    unsafe {
+        at.add(0x30).cast::<u32>().write(NUMBERS_AND_PLACE);
+        if SuspendThread(thread) == u32::MAX { return; }
+        if GetThreadContext(thread, at) != 0 {
+            let rip = get::<u64>(at as u64 + 0xf8);
+            let to = if (rw_leave as *const () as u64..rw_interrupted as *const () as u64).contains(&rip) { rw_again as *const () as u64 }
+                else if image::is_program(rip) { (*context).take(at); rw_interrupted as *const () as u64 } else { 0 };
+            if to != 0 {
+                (*context).redirect(at, to);
+                SetThreadContext(thread, at);
+            }
+        }
+        ResumeThread(thread);
+    }
+}
+
 fn is_own_code(at: u64) -> bool {
     unsafe {
         let base = GetModuleHandleW(std::ptr::null()) as u64;
-        let header = base + crate::calls::get::<u32>(base + 0x3c) as u64;
-        (base..base + crate::calls::get::<u32>(header + 0x50) as u64).contains(&at)
+        let header = base + get::<u32>(base + 0x3c) as u64;
+        (base..base + get::<u32>(header + 0x50) as u64).contains(&at)
     }
 }
 
@@ -250,9 +363,11 @@ extern "C" fn crashed(code: u32, rip: u64) -> ! {
     let (status, what) = match code {
         0xc000_001d => (132, "the program panicked"),
         0x8000_0003 => (133, "the program ran out of stack"),
-        0xc000_0005 => (139, "the program used memory that it doesn't have"),
+        0xc000_0005 | 0xc000_0096 => (139, "the program used memory that it doesn't have"),
+        0xc000_0006 | 0x8000_0002 => (135, "the program couldn't read memory that stands for a file"),
+        0xc000_008d..=0xc000_0095 => (136, "the program divided by zero, or did something similar"),
         _ => (134, "the program crashed"),
     };
     eprintln!("rattle-win: {what} (at {:#x}, Windows code {code:#x})", crate::image::offset(rip));
-    unsafe { ExitProcess(status) }
+    signals::exit(status)
 }

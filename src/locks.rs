@@ -4,7 +4,7 @@
 //! split. So the locks are kept in a table in memory that all programs on `rattle-win` share.
 
 use crate::calls::{get, put};
-use crate::win::*;
+use crate::{signals, win::*};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -146,6 +146,7 @@ fn change(lock: Lock, writes: Option<bool>, waits: bool) -> i64 {
             }
         });
         match done {
+            Some(AGAIN) if waits && signals::interrupts() => return signals::RESTARTS,
             Some(AGAIN) if waits => unsafe { Sleep(pause); pause = (pause + 1).min(10); },
             done => return done.unwrap_or(ENOLCK),
         }

@@ -2,6 +2,7 @@
 //! Linux to the byte: how much fits, which writes stay whole, and what one end hears once the other is gone.
 
 use crate::events::{self, AGAIN, EBADF, EINVAL, EPIPE, ERR, HUP, IN, OUT, Object, RDHUP, Turn, when};
+use crate::signals::{self, RESTARTS};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -117,6 +118,7 @@ impl End {
                 if !content.is_full() { return Ok(content.limit - content.pages.len()); }
             }
             if !waits { return Err(AGAIN); }
+            if signals::interrupts() { return Err(RESTARTS); }
             self.pipe.turn.wait(seen, None);
         }
     }
@@ -193,12 +195,14 @@ pub fn between(source: &End, target: &End, size: usize, waits: bool, moves: bool
             let seen = source.pipe.turn.now();
             { let input = source.pipe.content.lock().unwrap(); if !input.pages.is_empty() || !input.has_writer { break; } }
             if !waits { return AGAIN; }
+            if signals::interrupts() { return RESTARTS; }
             source.pipe.turn.wait(seen, None);
         }
         loop {
             let seen = target.pipe.turn.now();
             { let output = target.pipe.content.lock().unwrap(); if !output.is_full() { break; } if !output.has_reader { return EPIPE; } }
             if !waits { return AGAIN; }
+            if signals::interrupts() { return RESTARTS; }
             target.pipe.turn.wait(seen, None);
         }
         // Always in this order, so that two threads can't each wait for the other's.
@@ -311,6 +315,7 @@ impl Paired {
             if let Some(result) = self.try_receive(to, removes) { return result; }
             if !waits { return Err(AGAIN); }
             if self.is_over() { return Ok((0, 0)); }
+            if signals::interrupts() { return Err(RESTARTS); }
             self.both.turn.wait(seen, None);
         }
     }

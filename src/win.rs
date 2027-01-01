@@ -41,6 +41,10 @@ pub struct MemoryStatus { pub length: u32, pub load: u32, pub total: u64, pub fr
 pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub now: usize, pub pools: [usize; 4], pub promised: usize, pub most_promised: usize }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryInfo { pub at: u64, pub whole_at: u64, pub whole_rights: u32, pub part: u32, pub size: u64, pub state: u32, pub rights: u32, pub kind: u32, pub rest: u32 }
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WsaBuf { pub len: u32, pub buf: *mut u8 }
 
@@ -105,6 +109,14 @@ unsafe extern "system" {
     pub fn CreateThread(sec: *const c_void, stack: usize, run: unsafe extern "system" fn(*mut c_void) -> u32, arg: *mut c_void, flags: u32, id: *mut u32) -> Handle;
     pub fn ExitThread(code: u32) -> !;
     pub fn ResumeThread(thread: Handle) -> u32;
+    pub fn SuspendThread(thread: Handle) -> u32;
+    pub fn GetCurrentThread() -> Handle;
+    pub fn GetThreadContext(thread: Handle, to: *mut u8) -> i32;
+    pub fn SetThreadContext(thread: Handle, from: *const u8) -> i32;
+    pub fn GetThreadTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    pub fn CancelSynchronousIo(thread: Handle) -> i32;
+    pub fn DuplicateHandle(from: Handle, h: Handle, to: Handle, new: *mut Handle, access: u32, inherits: i32, options: u32) -> i32;
+    pub fn VirtualQuery(at: *const c_void, to: *mut MemoryInfo, size: usize) -> usize;
     pub fn GetFullPathNameW(name: *const u16, size: u32, to: *mut u16, file: *mut *mut u16) -> u32;
     pub fn GetFinalPathNameByHandleW(h: Handle, to: *mut u16, size: u32, flags: u32) -> u32;
     pub fn GetFileAttributesW(name: *const u16) -> u32;

@@ -1,4 +1,4 @@
-//! Pipes, counters, timers and signals that a program reads like files, and waiting for several things at once.
+//! Pipes, counters and timers that a program reads like files, and waiting for several things at once.
 //!
 //! No other process ever shares these, so they live in this one and follow Linux's rules exactly. Sockets belong to
 //! Windows, which tells through its own driver for them what each is ready for.
@@ -6,11 +6,11 @@
 use crate::calls::{get, put};
 use crate::files::{self, Description, Open, What};
 use crate::pipes::{self, End, Kind, Paired};
+use crate::signals::{self, EINTR, RESTARTS, Signals};
 use crate::win::*;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const IN: u32 = 1;
@@ -43,13 +43,17 @@ impl Turn {
         changed();
     }
 
-    /// Returns at the latest when this isn't at `seen` any more, or when it's `due`.
+    /// Returns at the latest when this isn't at `seen` any more, when it's `due`, or when the thread has a signal.
     pub fn wait(&self, seen: u32, due: Option<Instant>) {
-        let Some(due) = due else { unsafe { WaitOnAddress(self.0.as_ptr(), &seen, 4, u32::MAX) }; return };
+        let Some(due) = due else {
+            if let Some(_waits) = signals::waiting_at(self.0.as_ptr()) { unsafe { WaitOnAddress(self.0.as_ptr(), &seen, 4, u32::MAX) }; }
+            return;
+        };
         TOOLS.with(|tools| {
             let _listening = Listening::new(tools.wake);
             if self.now() != seen { return; }
             tools.set_clock(due);
+            let Some(_waits) = signals::waiting_for(tools.wake) else { return };
             unsafe { WaitForMultipleObjects(2, [tools.wake, tools.clock].as_ptr(), 0, u32::MAX) };
         });
     }
@@ -76,7 +80,7 @@ pub trait Object: Send + Sync {
     /// Whether nothing will ever come, so that waiting has no point.
     fn is_over(&self) -> bool { false }
     fn timer(&self) -> Option<&Timer> { None }
-    fn signals(&self) -> Option<&AtomicU64> { None }
+    fn signals(&self) -> Option<&Signals> { None }
     fn shut_down(&self, _how: u64) -> i64 { -88 }
 }
 
@@ -87,6 +91,7 @@ pub fn read(object: &dyn Object, to: &mut [u8], waits: bool) -> i64 {
         if let Some(result) = object.read(to) { return result; }
         if !waits { return AGAIN; }
         if object.is_over() { return 0; }
+        if signals::interrupts() { return RESTARTS; }
         object.turn().wait(seen, object.due());
     }
 }
@@ -102,6 +107,7 @@ pub fn write(object: &dyn Object, from: &[u8], waits: bool) -> i64 {
         }
         if done == from.len() { return done as i64; }
         if !waits { return if done > 0 { done as i64 } else { AGAIN }; }
+        if signals::interrupts() { return if done > 0 { done as i64 } else { RESTARTS }; }
         object.turn().wait(seen, None);
     }
 }
@@ -222,209 +228,6 @@ impl Timer {
     }
 }
 
-// Signals
-
-pub const HANGUP: u32 = 1;
-pub const INTERRUPT: u32 = 2;
-const PIPE: u32 = 13;
-pub const TERMINATE: u32 = 15;
-const CHILD: u32 = 17;
-const CONTINUE: u32 = 18;
-const URGENT_DATA: u32 = 23;
-const WINDOW: u32 = 28;
-/// What nobody wants to hear of unless they ask.
-const QUIET: u64 = bit(CHILD) | bit(CONTINUE) | bit(URGENT_DATA) | bit(WINDOW);
-
-static PENDING: AtomicU64 = AtomicU64::new(0);
-/// Who sent each signal that waits: the kind of sender, and its process.
-static SENDERS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-static IGNORED: AtomicU64 = AtomicU64::new(0);
-static ARRIVED: AtomicU32 = AtomicU32::new(0);
-static SIGNAL_TURN: Turn = Turn(AtomicU32::new(0));
-/// How many threads let each signal through.
-static OPEN_THREADS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
-
-const fn bit(signal: u32) -> u64 { 1 << (signal - 1) }
-
-fn bits(mut set: u64) -> impl Iterator<Item = u32> {
-    std::iter::from_fn(move || {
-        let lowest = (set != 0).then(|| set.trailing_zeros() + 1)?;
-        set &= set - 1;
-        Some(lowest)
-    })
-}
-
-/// A thread's signal mask changes from `old` to `new`. A thread that starts or ends counts as one that blocks all.
-pub fn mask_changes(old: u64, new: u64) {
-    for signal in bits(old & !new) { OPEN_THREADS[signal as usize - 1].fetch_add(1, SeqCst); }
-    for signal in bits(new & !old) { OPEN_THREADS[signal as usize - 1].fetch_sub(1, SeqCst); }
-    // One that came while it was blocked now does what it does by default.
-    let open = PENDING.load(SeqCst) & !new;
-    let fatal = open & !IGNORED.load(SeqCst) & !QUIET;
-    if fatal != 0 { unsafe { ExitProcess(128 + fatal.trailing_zeros() + 1) } }
-    if open != 0 { PENDING.fetch_and(!open, SeqCst); }
-}
-
-/// Changes a thread's mask as `rt_sigprocmask` does.
-pub unsafe fn set_mask(mask: &mut u64, how: u64, from: u64, old: u64, size: u64) -> i64 {
-    if size != 8 { return EINVAL; }
-    let before = *mask;
-    if from != 0 {
-        let set = unsafe { get::<u64>(from) };
-        // Nothing blocks SIGKILL and SIGSTOP.
-        let new = match how { 0 => before | set, 1 => before & !set, 2 => set, _ => return EINVAL } & !(bit(9) | bit(19));
-        *mask = new;
-        mask_changes(before, new);
-    }
-    if old != 0 { unsafe { put(old, before) }; }
-    0
-}
-
-/// What the program wants to do on a signal. Ignoring it works. No signal ever interrupts a program here, so a
-/// function that it gives is remembered, but never runs.
-pub unsafe fn set_action(signal: u64, new: u64, old: u64) -> i64 {
-    static ACTIONS: Mutex<[[u64; 4]; 65]> = Mutex::new([[0; 4]; 65]);
-    const IGNORE: u64 = 1;
-    if !(1..=64).contains(&signal) || new != 0 && matches!(signal, 9 | 19) { return EINVAL; }
-    let action = &mut ACTIONS.lock().unwrap()[signal as usize];
-    let before = *action;
-    if new != 0 {
-        *action = unsafe { get(new) };
-        // What already waits is ignored too.
-        if action[0] == IGNORE { IGNORED.fetch_or(bit(signal as u32), SeqCst); PENDING.fetch_and(!bit(signal as u32), SeqCst); } else { IGNORED.fetch_and(!bit(signal as u32), SeqCst); }
-    }
-    if old != 0 { unsafe { put(old, before) }; }
-    0
-}
-
-/// Where a signal comes from, as Linux numbers it.
-#[derive(Clone, Copy)]
-pub enum Sender { Kernel = 0x80, Process = 0, OtherProcess = 1, Thread = -6 }
-
-fn arrive(signal: u32, sender: Sender) {
-    let (code, process) = match sender { Sender::OtherProcess => (0, 0), own => (own as i32 as u32, std::process::id()) };
-    let process = if code == Sender::Kernel as u32 { 0 } else { process };
-    // Only the first of several counts.
-    if PENDING.load(SeqCst) & bit(signal) == 0 { SENDERS[signal as usize - 1].store(code as u64 | (process as u64) << 32, SeqCst); }
-    PENDING.fetch_or(bit(signal), SeqCst);
-    ARRIVED.fetch_add(1, SeqCst);
-    SIGNAL_TURN.next();
-}
-
-/// A signal for the whole process. It waits if every thread blocks it. False means that it does what it does by default.
-fn send(signal: u32, sender: Sender) -> bool {
-    if OPEN_THREADS[signal as usize - 1].load(SeqCst) != 0 { return (IGNORED.load(SeqCst) | QUIET) & bit(signal) != 0; }
-    arrive(signal, sender);
-    true
-}
-
-/// The program sends itself a signal. To a thread it's the same, as far as that thread's own mask tells.
-pub fn raise(signal: u64, sender: Sender) -> i64 {
-    match signal as u32 { 0 => 0, 65.. => EINVAL, signal => { if !send(signal, sender) { unsafe { ExitProcess(128 + signal) } } 0 } }
-}
-
-/// A thread with this mask wrote to somebody who doesn't read any more. That ends most programs.
-pub fn pipe_broke(mask: u64) {
-    if mask & bit(PIPE) != 0 {
-        arrive(PIPE, Sender::Process);
-    } else if IGNORED.load(SeqCst) & bit(PIPE) == 0 {
-        unsafe { ExitProcess(128 + PIPE) }
-    }
-}
-
-/// What waits to be read, for `rt_sigpending`.
-pub fn pending(mask: u64) -> u64 { PENDING.load(SeqCst) & mask }
-
-/// Takes one of these signals as soon as there is one, and returns its number.
-pub unsafe fn wait_for_signal(set: u64, info: u64, end: Option<Instant>) -> i64 {
-    let signals = Signals(AtomicU64::new(unsafe { get(set) }));
-    let mut text = [0u8; 128];
-    loop {
-        let seen = SIGNAL_TURN.now();
-        if signals.read(&mut text).is_some() { break; }
-        if end.is_some_and(|e| e <= Instant::now()) { return AGAIN; }
-        SIGNAL_TURN.wait(seen, end);
-    }
-    let signal = text[0] as i64;
-    let word = |place: usize| u32::from_le_bytes(text[4 * place..][..4].try_into().unwrap());
-    if info != 0 { unsafe { put(info, [0u8; 128]); put(info, [signal as u32, 0, word(2), 0, word(3), word(4)]) }; }
-    signal
-}
-
-unsafe extern "system" fn on_console(what: u32) -> i32 {
-    match what {
-        0 | 1 => send(INTERRUPT, Sender::Kernel) as i32,
-        _ => {
-            // Closing the window, logging off or shutting down. Windows ends the process once this returns, or after
-            // a few seconds, which the program can use.
-            let hears = |signal: u32| OPEN_THREADS[signal as usize - 1].load(SeqCst) == 0;
-            if send(if what == 2 && hears(HANGUP) { HANGUP } else { TERMINATE }, Sender::Kernel) { unsafe { Sleep(u32::MAX) }; }
-            0
-        }
-    }
-}
-
-pub fn listen_to_console() { unsafe { SetConsoleCtrlHandler(Some(on_console), 1) }; }
-
-/// Windows has no signals between programs, so each one that a program waits for gets an event with this name.
-pub fn event_name(process: u32, signal: u32) -> Vec<u16> { format!("Local\\rattle-win-{process}-{signal}\0").encode_utf16().collect() }
-
-/// Lets `rattle-win kill` reach this program with these signals.
-fn listen_to_others(signals: u64) {
-    static HEARD: AtomicU64 = AtomicU64::new(0);
-    unsafe extern "system" fn arrives(signal: *mut c_void, _timed_out: u8) { send(signal as usize as u32, Sender::OtherProcess); }
-    let new = signals & !HEARD.fetch_or(signals, SeqCst);
-    for signal in bits(new).filter(|&s| s < 32 && s != WINDOW) {
-        unsafe {
-            let (event, mut wait) = (CreateEventW(std::ptr::null(), 0, 0, event_name(std::process::id(), signal).as_ptr()), 0);
-            if event != 0 { RegisterWaitForSingleObject(&mut wait, event, arrives, signal as usize as *mut c_void, u32::MAX, 0); }
-        }
-    }
-    if new & bit(WINDOW) != 0 { watch_window(); }
-}
-
-/// Windows tells of a new size only to whoever reads the keyboard, so this looks from time to time.
-fn watch_window() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        std::thread::spawn(|| {
-            let mut before = files::window_size();
-            loop {
-                std::thread::sleep(Duration::from_millis(200));
-                let now = files::window_size();
-                if now.is_some() && now != before { send(WINDOW, Sender::Kernel); }
-                before = now;
-            }
-        });
-    });
-}
-
-/// Reads the signals in its mask as they come.
-pub struct Signals(AtomicU64);
-
-impl Object for Signals {
-    fn read(&self, to: &mut [u8]) -> Option<i64> {
-        if to.len() < 128 { return Some(EINVAL); }
-        let mut done = 0i64;
-        for one in to.chunks_exact_mut(128) {
-            let wanted = self.0.load(SeqCst);
-            let Ok(before) = PENDING.try_update(SeqCst, SeqCst, |p| (p & wanted != 0).then(|| p & !(1 << (p & wanted).trailing_zeros()))) else { break };
-            one.fill(0);
-            let place = (before & wanted).trailing_zeros();
-            let (code, process) = { let sender = SENDERS[place as usize].load(SeqCst); (sender as u32, (sender >> 32) as u32) };
-            let user = if process == 0 { 0 } else { crate::system::USER };
-            for (word, value) in one.chunks_exact_mut(4).zip([place + 1, 0, code, process, user as u32]) { word.copy_from_slice(&value.to_le_bytes()); }
-            done += 128;
-        }
-        (done > 0).then_some(done)
-    }
-
-    fn ready(&self) -> u32 { when(PENDING.load(SeqCst) & self.0.load(SeqCst) != 0, IN) }
-    fn turn(&self) -> &Turn { &SIGNAL_TURN }
-    fn news(&self) -> [u32; 2] { [ARRIVED.load(SeqCst), 0] }
-    fn signals(&self) -> Option<&AtomicU64> { Some(&self.0) }
-}
-
 // Waiting for several things
 
 static WAITING: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
@@ -459,12 +262,14 @@ impl Drop for Tools { fn drop(&mut self) { for h in [self.wake, self.sockets, se
 
 thread_local! { static TOOLS: Tools = Tools::new(); }
 
-/// Windows' own `Sleep` is often off by a whole clock tick, which is 16 ms.
-pub fn sleep_until(end: Instant) {
-    TOOLS.with(|tools| while Instant::now() < end {
+/// Windows' own `Sleep` is often off by a whole clock tick, which is 16 ms. False means that a signal came first.
+pub fn sleep_until(end: Instant) -> bool {
+    TOOLS.with(|tools| loop {
+        if Instant::now() >= end { return true; }
+        if signals::interrupts() { return false; }
         tools.set_clock(end);
-        unsafe { WaitForSingleObject(tools.clock, u32::MAX) };
-    });
+        if let Some(_waits) = signals::waiting_for(tools.wake) { unsafe { WaitForMultipleObjects(2, [tools.wake, tools.clock].as_ptr(), 0, u32::MAX) }; }
+    })
 }
 
 /// While it lives, its thread hears of every change.
@@ -608,7 +413,7 @@ fn look(wishes: &[Wish], end: Option<Instant>, tools: &Tools) -> Vec<u32> {
     }
     let question = (!sockets.is_empty()).then(|| Question::ask(&sockets.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), waits, tools.sockets));
     if question.as_ref().is_some_and(|q| q.is_open) { handles.push(tools.sockets); }
-    if waits && question.as_ref().is_none_or(|q| q.is_open) {
+    if waits && question.as_ref().is_none_or(|q| q.is_open) && let Some(_waits) = signals::waiting_for(tools.wake) {
         let first = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, u32::MAX) };
         // This event resets itself, so the answer below must not wait for it again.
         if handles.get(first as usize) == Some(&tools.sockets) { unsafe { SetEvent(tools.sockets) }; }
@@ -624,21 +429,22 @@ fn look(wishes: &[Wish], end: Option<Instant>, tools: &Tools) -> Vec<u32> {
 }
 
 /// Waits until this is ready, or until something else changes.
-pub fn wait_for(open: &Open, wanted: u32) { TOOLS.with(|tools| { let _listening = Listening::new(tools.wake); look(&[(open.clone(), wanted)], None, tools); }) }
+pub fn wait_for(open: &Open, wanted: u32, end: Option<Instant>) { TOOLS.with(|tools| { let _listening = Listening::new(tools.wake); look(&[(open.clone(), wanted)], end, tools); }) }
 
 /// Whether this is ready now.
 pub fn is_ready(open: &Open, wanted: u32) -> bool {
     TOOLS.with(|tools| look(&[(open.clone(), wanted)], Some(Instant::now()), tools)[0] != 0)
 }
 
-/// Looks again and again until `take` finds something in what is ready, or until the time is up.
-fn wait<T>(end: Option<Instant>, mut wishes: impl FnMut() -> Vec<Wish>, mut take: impl FnMut(&[u32]) -> Option<T>) -> Option<T> {
+/// Looks again and again until `take` finds something in what is ready, or until the time is up. An error is a signal.
+fn wait<T>(end: Option<Instant>, mut wishes: impl FnMut() -> Vec<Wish>, mut take: impl FnMut(&[u32]) -> Option<T>) -> Result<Option<T>, i64> {
     TOOLS.with(|tools| {
         let _listening = Listening::new(tools.wake);
         loop {
             let is_last = end.is_some_and(|e| e <= Instant::now());
-            if let Some(found) = take(&look(&wishes(), end, tools)) { return Some(found); }
-            if is_last { return None; }
+            if let Some(found) = take(&look(&wishes(), end, tools)) { return Ok(Some(found)); }
+            if is_last { return Ok(None); }
+            if signals::interrupts() { return Err(EINTR); }
         }
     })
 }
@@ -659,7 +465,7 @@ pub unsafe fn poll(list: u64, count: u64, end: Option<Instant>) -> i64 {
     let bad = all.iter().zip(&open).filter(|(a, o)| a.1 >= 0 && o.is_none()).count();
     let wishes: Vec<Wish> = open.iter().flatten().cloned().collect();
     let end = if bad > 0 { Some(Instant::now()) } else { end };
-    let ready = wait(end, || wishes.clone(), |ready| ready.iter().any(|&r| r != 0).then(|| ready.to_vec())).unwrap_or(vec![0; wishes.len()]);
+    let ready = match wait(end, || wishes.clone(), |ready| ready.iter().any(|&r| r != 0).then(|| ready.to_vec())) { Ok(ready) => ready.unwrap_or(vec![0; wishes.len()]), Err(error) => return error };
     let (mut ready, mut total) = (ready.into_iter(), 0);
     for ((at, number, _), open) in all.into_iter().zip(&open) {
         let seen = if open.is_some() { ready.next().unwrap_or(0) } else if number >= 0 { INVALID_NUMBER } else { 0 };
@@ -688,7 +494,7 @@ pub unsafe fn select(count: u64, sets: [u64; 3], end: Option<Instant>) -> i64 {
         places.iter().zip(ready).flat_map(|((number, asked, _), r)| (0..3).filter(move |&k| asked >> k & 1 != 0 && r & WANTED[k] != 0).map(move |k| (*number, k))).collect()
     };
     let end = if found.is_empty() { end } else { Some(Instant::now()) };
-    found.extend(wait(end, || places.iter().map(|p| p.2.clone()).collect(), |ready| Some(hits(ready)).filter(|h| !h.is_empty())).unwrap_or_default());
+    match wait(end, || places.iter().map(|p| p.2.clone()).collect(), |ready| Some(hits(ready)).filter(|h| !h.is_empty())) { Ok(more) => found.extend(more.unwrap_or_default()), Err(error) => return error }
     for set in sets.into_iter().filter(|&s| s != 0) { for word in 0..count.div_ceil(64) { unsafe { put(set + 8 * word, 0u64) }; } }
     for &(number, k) in &found { unsafe { let at = sets[k] + number / 64 * 8; put(at, get::<u64>(at) | 1 << (number % 64)) }; }
     found.len() as i64
@@ -783,7 +589,7 @@ impl Epoll {
         0
     }
 
-    fn wait(&self, most: usize, end: Option<Instant>) -> Vec<(u32, u64)> {
+    fn wait(&self, most: usize, end: Option<Instant>) -> Result<Vec<(u32, u64)>, i64> {
         let mut keys = vec![];
         let keys = std::cell::RefCell::new(&mut keys);
         wait(end, || {
@@ -813,7 +619,7 @@ impl Epoll {
                 list.1 = Some(key);
             }
             (!found.is_empty()).then_some(found)
-        }).unwrap_or_default()
+        }).map(Option::unwrap_or_default)
     }
 }
 
@@ -829,7 +635,7 @@ pub unsafe fn epoll_wait(epoll: u64, to: u64, most: u64, end: Option<Instant>) -
     let Some(open) = files::find(epoll) else { return EBADF };
     let What::Epoll(epoll) = &open.what else { return EINVAL };
     if most as i32 <= 0 { return EINVAL; }
-    let found = epoll.wait(most as u32 as usize, end);
+    let found = match epoll.wait(most as u32 as usize, end) { Ok(found) => found, Err(error) => return error };
     for (i, &(events, data)) in found.iter().enumerate() { unsafe { put(to + 12 * i as u64, events); put(to + 12 * i as u64 + 4, data) }; }
     found.len() as i64
 }
@@ -878,11 +684,10 @@ pub unsafe fn tell_timer(number: u64, to: u64) -> i64 {
 
 pub unsafe fn make_signals(number: u64, mask: u64, size: u64, flags: u64) -> i64 {
     if size != 8 || flags & !(CLOSES_ON_EXEC | NONBLOCKING as u64) != 0 { return EINVAL; }
-    let mask = unsafe { get::<u64>(mask) } & !(bit(9) | bit(19));
-    listen_to_others(mask);
-    if number as i32 == -1 { return add(Signals(AtomicU64::new(mask)), 2, flags); }
+    let mask = unsafe { get::<u64>(mask) };
+    if number as i32 == -1 { return add(Signals::new(mask), 2, flags); }
     match files::find(number) {
-        Some(open) => open.object().and_then(|o| o.signals()).map_or(EINVAL, |old| { old.store(mask, SeqCst); SIGNAL_TURN.next(); number as i64 }),
+        Some(open) => open.object().and_then(|o| o.signals()).map_or(EINVAL, |old| { old.change(mask); number as i64 }),
         None => EBADF,
     }
 }
@@ -1059,24 +864,4 @@ mod tests {
             for number in [a, b, reader, writer, epoll, outer] { close(number); }
         }
     }
-
-    #[test]
-    fn a_blocked_signal_waits_until_it_is_read() {
-        let _alone = files::alone();
-        let (mut mask, set) = (!0u64, bit(INTERRUPT) | bit(TERMINATE));
-        let all = make_signals_for(set);
-        // This thread lets them through, and then Windows decides.
-        let none = 0u64;
-        assert_eq!(unsafe { set_mask(&mut mask, 2, &none as *const u64 as u64, 0, 8) }, 0);
-        assert!(!send(INTERRUPT, Sender::Process));
-        assert_eq!(unsafe { set_mask(&mut mask, 0, &set as *const u64 as u64, 0, 8) }, 0);
-        assert_eq!(poll_one(all, IN, 0), 0);
-        assert!(send(TERMINATE, Sender::Process) && send(INTERRUPT, Sender::Process) && send(INTERRUPT, Sender::Process));
-        assert_eq!(poll_one(all, IN, -1), IN);
-        assert_eq!((read(all, 128).unwrap()[0], read(all, 1000).unwrap()[0]), (2, 15));
-        assert_eq!(poll_one(all, IN, 0), 0);
-        mask_changes(mask, !0);
-        close(all);
-    }
-    fn make_signals_for(set: u64) -> u64 { unsafe { make_signals(u32::MAX as u64, &set as *const u64 as u64, 8, 0) as u64 } }
 }

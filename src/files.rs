@@ -3,7 +3,7 @@
 use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
-use crate::{locks, net, system, win::*};
+use crate::{locks, net, signals, system, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -194,6 +194,9 @@ macro_rules! open { ($number:expr) => { match find($number) { Some(open) => open
 macro_rules! any { ($number:expr) => { match find_any($number) { Some(open) => open, None => return EBADF } } }
 macro_rules! handle { ($open:expr) => { match $open.what { What::File(handle) => handle, _ => return EINVAL } } }
 
+/// Another thread ended the call, as there is a signal. No program sees this.
+const INTERRUPTED: i64 = -513;
+
 fn error() -> i64 {
     match unsafe { GetLastError() } {
         2 | 3 | 53 | 123 | 161 | 206 => -2,
@@ -207,6 +210,7 @@ fn error() -> i64 {
         145 => -39,
         267 => -20,
         998 => -14,
+        995 => INTERRUPTED,
         // It's mapped into memory.
         1224 => -26,
         _ => -5,
@@ -225,7 +229,18 @@ fn read_console(handle: Handle, to: &mut [u8]) -> i64 {
     let mut left = LEFT.lock().unwrap();
     if left.is_empty() {
         let (mut text, mut size) = ([0u16; 4096], 0);
-        if unsafe { ReadConsoleW(handle, text.as_mut_ptr(), text.len() as u32, &mut size, std::ptr::null()) } == 0 { return error(); }
+        loop {
+            if signals::interrupts() { return signals::RESTARTS; }
+            unsafe { SetLastError(0) };
+            let result = {
+                let Some(_waits) = signals::waiting_for_windows() else { continue };
+                if unsafe { ReadConsoleW(handle, text.as_mut_ptr(), text.len() as u32, &mut size, std::ptr::null()) } != 0 && size > 0 { break; }
+                error()
+            };
+            if result != INTERRUPTED { return if size == 0 && result == -5 { 0 } else { result }; }
+            // Ctrl+C ends this too, and Windows tells of that on another thread.
+            unsafe { Sleep(10) };
+        }
         const CONTROL_Z: u16 = 26;
         if text[0] == CONTROL_Z { return 0; }
         *left = String::from_utf16_lossy(&text[..size as usize]).replace("\r\n", "\n").into_bytes();
@@ -239,8 +254,13 @@ fn read_console(handle: Handle, to: &mut [u8]) -> i64 {
 pub fn read_handle(handle: Handle, to: &mut [u8]) -> i64 {
     if is_console(handle) { return read_console(handle, to); }
     let mut done = 0;
-    if unsafe { ReadFile(handle, to.as_mut_ptr(), most(to.len() as u64), &mut done, std::ptr::null_mut()) } != 0 { return done as i64; }
-    match error() { -32 => 0, error => error } // The other end of a pipe closed.
+    let may_wait = unsafe { GetFileType(handle) } != 1;
+    loop {
+        if may_wait && signals::interrupts() { return signals::RESTARTS; }
+        let Some(_waits) = (if may_wait { signals::waiting_for_windows().map(Some) } else { Some(None) }) else { continue };
+        if unsafe { ReadFile(handle, to.as_mut_ptr(), most(to.len() as u64), &mut done, std::ptr::null_mut()) } != 0 { return done as i64; }
+        match error() { -32 => return 0, INTERRUPTED => {} error => return error } // The other end of a pipe closed.
+    }
 }
 
 pub unsafe fn read(number: u64, to: u64, size: u64) -> i64 {
@@ -284,7 +304,13 @@ pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
     };
     let (mut done, mut end) = (0, Overlapped { offset: u64::MAX, ..Default::default() });
     let at = if status & APPENDS != 0 { &mut end as *mut _ } else { std::ptr::null_mut() };
-    if unsafe { WriteFile(handle, from as *const u8, most(size), &mut done, at) } != 0 { done as i64 } else { error() }
+    let may_wait = unsafe { GetFileType(handle) } != 1;
+    loop {
+        if may_wait && signals::interrupts() { return signals::RESTARTS; }
+        let Some(_waits) = (if may_wait { signals::waiting_for_windows().map(Some) } else { Some(None) }) else { continue };
+        if unsafe { WriteFile(handle, from as *const u8, most(size), &mut done, at) } != 0 { return done as i64; }
+        match error() { INTERRUPTED if done > 0 => return done as i64, INTERRUPTED => {} error => return error }
+    }
 }
 
 /// Windows moves the file's position even for these, so it is put back.
@@ -1306,6 +1332,7 @@ fn look(pipe: &End, to: &mut [u8], waits: bool) -> i64 {
         let seen = pipe.turn().now();
         if let Some(result) = pipe.take(to, false) { return result; }
         if !waits { return events::AGAIN; }
+        if signals::interrupts() { return signals::RESTARTS; }
         pipe.turn().wait(seen, None);
     }
 }

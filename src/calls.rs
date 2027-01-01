@@ -1,7 +1,8 @@
 //! What each Linux system call does on Windows. A negative result is a Linux error number.
 
 use crate::files::{self, HERE};
-use crate::{context::Context, events, image, memory, net, system, win::*};
+use crate::signals::{self, EINTR, RESTARTS, Sender};
+use crate::{alarms, context::Context, events, image, memory, net, system, win::*};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -17,30 +18,42 @@ pub unsafe fn put<T>(at: u64, value: T) { unsafe { (at as *mut T).write_unaligne
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rw_syscall(context: *mut Context) {
     let c = unsafe { &mut *context };
+    // A call loses these two on Linux.
+    (c.rcx, c.r11) = (c.rip, c.flags);
+    const LEAVES_HANDLER: u64 = 15;
+    while c.rax == LEAVES_HANDLER || !unsafe { one_call(c) } {
+        if c.rax == LEAVES_HANDLER && !unsafe { signals::leave_handler(c) } { return; }
+    }
+}
+
+/// Returns false if the call has to start again.
+unsafe fn one_call(c: &mut Context) -> bool {
     let (call, args) = (c.rax, [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9]);
     if call == 158 && matches!(args[0], 0x1002) { c.set_pointer(args[1]); }
     if call == 218 { c.clears = args[0]; }
     // A thread can't lose the stack that it still runs on, so that waits until it ends.
     if call == 11 && (args[0]..args[0].saturating_add(args[1])).contains(&c.rsp) {
         (c.freed, c.rax) = ([args[0], args[1]], 0);
-        return;
+        return true;
     }
     if call == 60 {
-        unsafe { Context::exit_thread(context) };
+        unsafe { Context::exit_thread(c) };
     }
     if is_traced() && matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441) { eprintln!("[{} call {call} {args:x?} … at {:#x}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::offset(c.rip), c.rsp); }
     let result = unsafe { answer(c, call, args) };
     if result == events::EPIPE {
         const NO_SIGNAL: u64 = 0x4000;
         let (target, flags) = match call { 1 | 18 | 20 | 40 | 296 | 328 => (args[0], 0), 44 => (args[0], args[3]), 46 => (args[0], args[2]), 275 => (args[2], 0), 276 => (args[1], 0), _ => (0, NO_SIGNAL) };
-        if flags & NO_SIGNAL == 0 && files::signals_end(target) { events::pipe_broke(c.mask); }
+        if flags & NO_SIGNAL == 0 && files::signals_end(target) { signals::pipe_broke(); }
     }
     if is_traced() {
         let name = match call { 2 | 4 | 6 | 21 | 76 | 80 | 82..=90 | 137 => args[0], 257 | 258 | 262..=269 | 280 | 316 | 332 | 439 | 452 => args[1], _ => 0 };
         let name = if name == 0 { String::new() } else { format!(" {:?}", unsafe { std::ffi::CStr::from_ptr(name as *const _) }) };
         eprintln!("[{} call {call} {args:x?}{name} = {result}]", unsafe { GetCurrentThreadId() });
     }
+    if result == RESTARTS { return unsafe { signals::deliver(c, Some(call)) }; }
     c.rax = result as u64;
+    true
 }
 
 unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i64 {
@@ -62,8 +75,8 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             10 => memory::protect(a, b, d),
             11 => memory::unmap(a, b),
             12 => 0x1_0000, // Never what was asked for, and then C takes its memory from `mmap`.
-            13 => events::set_action(a, b, d),
-            14 if a <= 2 => events::set_mask(&mut c.mask, a, b, d, e),
+            13 => signals::set_action(a, b, d, e),
+            14 if a <= 2 => signals::set_mask(a, b, d, e),
             14 => if b == 0 || image::on_main_stack(b) { -22 } else { -14 },
             16 => files::device_control(a, b, d),
             17 => files::read_at(a, b, d, e),
@@ -79,8 +92,11 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             28 => memory::advise(a, b, d),
             32 => files::copy_from(a, 0, false),
             33 => files::copy_to(a, b, false),
-            34 => { loop { Sleep(u32::MAX); } }
-            35 => sleep(1, 0, a),
+            34 => signals::pause(),
+            35 => sleep(1, 0, a, b),
+            36 => alarms::tell(a, b),
+            37 => alarms::ring_once(a),
+            38 => alarms::set(a, b, d),
             39 => std::process::id() as i64,
             40 => files::send_file(a, b, d, e),
             41 => net::socket(a as i32, b as i32, d as i32),
@@ -99,7 +115,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             54 => net::set_option(a, b, d, e, f as i32),
             55 => net::get_option(a, b, d, e, f),
             56 if a & 0x1_0100 == 0x1_0100 => c.spawn(a, b, d, e, f).map_or(-11, i64::from),
-            62 if a as u32 == std::process::id() || a == 0 => events::raise(b, events::Sender::Process),
+            62 if a as u32 == std::process::id() || a == 0 => signals::raise(b, Sender::Process, None),
             63 => system::name(a),
             72 => files::control(a, b, d),
             73 => files::lock(a, b),
@@ -129,9 +145,11 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             111 | 121 | 124 => std::process::id() as i64,
             115 => { if a as u32 > 0 { put(b, system::USER); } 1 }
             118 | 120 => { for to in [a, b, d] { put(to, system::USER); } 0 }
-            127 => { put(a, events::pending(c.mask)); 0 }
-            128 => match events::after_span(d) { Ok(end) => events::wait_for_signal(a, b, end), Err(error) => error },
-            131 => 0, // A stack for signals.
+            127 => { put(a, signals::pending()); 0 }
+            128 => match events::after_span(d) { Ok(end) => signals::wait_for(a, b, end), Err(error) => error },
+            129 if a as u32 == std::process::id() => signals::raise_with(b, d, None),
+            130 => signals::with_mask(c, a, b, signals::pause),
+            131 => signals::set_stack(c, a, b),
             132 | 235 | 261 => old_times(call, a, b, d),
             137 => files::disk_of_path(a, b),
             138 => files::disk_of_open(a, b),
@@ -146,18 +164,20 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             162 => 0,
             187 | 221 | 277 => if files::find(a).is_some() { 0 } else { -9 },
             186 | 218 => thread() as i64,
-            200 => events::raise(b, events::Sender::Thread),
+            200 => signals::raise(b, Sender::Thread, Some(a as u32)),
             201 => { let mut now = [0u64; 2]; clock(0, now.as_mut_ptr() as u64); if a != 0 { put(a, now[0]); } now[0] as i64 }
-            234 => events::raise(d, events::Sender::Thread),
+            222..=226 => alarms::control(call, [a, b, d, e]),
+            234 => signals::raise(d, Sender::Thread, Some(b as u32)),
             202 => futex(a, b & 127, d as u32, e, b & 256 != 0),
             204 => affinity(b, d),
             213 => if a as i32 > 0 { events::make_epoll(0) } else { -22 },
             217 => files::read_folder(a, b, d),
             228 => clock(a, b),
             229 => match a { 0..=1 | 4..=7 => { if b != 0 { put(b, [0u64, 100]); } 0 } _ => -22 },
-            230 => sleep(a, b, d),
-            231 => ExitProcess(a as u32 & 0xff),
-            232 | 281 => events::epoll_wait(a, b, d, events::after(e as i32 as i64)),
+            230 => sleep(a, b, d, e),
+            231 => signals::exit(a as u32 & 0xff),
+            232 => events::epoll_wait(a, b, d, events::after(e as i32 as i64)),
+            281 => signals::with_mask(c, f, g, || events::epoll_wait(a, b, d, events::after(e as i32 as i64))),
             233 => events::epoll_control(a, b, d, e),
             257 => files::open(a, b, d),
             258 => files::make_folder(a, b),
@@ -169,8 +189,11 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             267 => files::read_link(a, b, d, e),
             268 | 452 => files::set_mode(a, b, d),
             269 | 439 => files::access(a, b, d),
-            270 => select(a, [b, d, e], f, false),
-            271 => match events::after_span(d) { Ok(end) => events::poll(a, b, end), Err(error) => error },
+            270 => {
+                let [mask, size] = if g == 0 { [0; 2] } else { get(g) };
+                signals::with_mask(c, mask, size, || select(a, [b, d, e], f, false))
+            }
+            271 => match events::after_span(d) { Ok(end) => signals::with_mask(c, e, f, || events::poll(a, b, end)), Err(error) => error },
             275 => files::splice(a, b, d, e, f, g),
             276 => events::copy_between(a, b, d, e),
             280 => files::set_times(a, b, if d == 0 { None } else { Some(get(d)) }),
@@ -186,6 +209,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             291 => events::make_epoll(a),
             292 => if a as u32 == b as u32 || d & !0o200_0000 != 0 { -22 } else { files::copy_to(a, b, d != 0) },
             293 => events::make_pipe(a, b),
+            297 if a as u32 == std::process::id() => signals::raise_with(d, e, Some(b as u32)),
             302 if d != 0 => -1,
             302 => { if e != 0 { put(e, limit(b)); } 0 }
             295 => files::parts_at(a, b, d, e, files::read_at),
@@ -202,7 +226,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             328 => files::parts_at(a, b, d, e, files::write_at),
             332 => files::statx(a, b, d, f),
             436 => files::close_range(a, b, d),
-            441 => match events::after_span(e) { Ok(end) => events::epoll_wait(a, b, d, end), Err(error) => error },
+            441 => match events::after_span(e) { Ok(end) => signals::with_mask(c, f, g, || events::epoll_wait(a, b, d, end)), Err(error) => error },
             _ => {
                 if is_traced() { eprintln!("[call {call} isn't supported]"); }
                 -38
@@ -236,24 +260,26 @@ unsafe fn select(count: u64, sets: [u64; 3], timeout: u64, is_old: bool) -> i64 
     }
 }
 
-/// Nothing ever interrupts this.
-unsafe fn sleep(which: u64, flags: u64, at: u64) -> i64 {
+/// If a signal ends this, it says in `left` how long it should still have been.
+unsafe fn sleep(which: u64, flags: u64, at: u64, left: u64) -> i64 {
     const ABSOLUTE: u64 = 1;
     let mut now = [0u64; 2];
     unsafe {
         if at == 0 { return -14; }
         if clock(which, now.as_mut_ptr() as u64) != 0 { return -22; }
-        match events::after_span(at) {
+        let end = match events::after_span(at) {
             Err(error) => return error,
             Ok(_) if flags & ABSOLUTE != 0 => {
                 let span = |[s, n]: [u64; 2]| Duration::new(s, n as u32);
-                events::sleep_until(Instant::now() + span(get(at)).saturating_sub(span(now)));
+                Instant::now() + span(get(at)).saturating_sub(span(now))
             }
-            Ok(Some(end)) => events::sleep_until(end),
-            Ok(None) => events::sleep_until(Instant::now() + Duration::from_secs(1 << 40)),
-        }
+            Ok(end) => end.unwrap_or_else(|| Instant::now() + Duration::from_secs(1 << 40)),
+        };
+        if events::sleep_until(end) { return 0; }
+        let rest = end.saturating_duration_since(Instant::now());
+        if flags & ABSOLUTE == 0 && left != 0 { put(left, [rest.as_secs(), rest.subsec_nanos() as u64]); }
+        EINTR
     }
-    0
 }
 
 unsafe fn time_of_day(to: u64, zone: u64) -> i64 {
@@ -320,15 +346,18 @@ unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: b
                 if std::ptr::read_volatile(word) != value { return -11; }
                 let limit = if operation == WAIT { milliseconds(timeout) } else { until(timeout, realtime) };
                 let Some(limit) = limit else {
-                    WaitOnAddress(word, &value, 4, u32::MAX);
-                    return 0;
+                    if signals::interrupts() { return RESTARTS; }
+                    if let Some(_waits) = signals::waiting_at(word) { WaitOnAddress(word, &value, 4, u32::MAX); }
+                    return if signals::interrupts() { RESTARTS } else { 0 };
                 };
                 // Windows may give up a clock tick early, and Linux never does.
                 let end = Instant::now() + Duration::from_millis(limit as u64);
                 loop {
                     let left = end.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
                     if left == 0 { return -110; }
-                    if WaitOnAddress(word, &value, 4, left as u32) != 0 { return 0; }
+                    if signals::interrupts() { return EINTR; }
+                    let Some(_waits) = signals::waiting_at(word) else { continue };
+                    if WaitOnAddress(word, &value, 4, left as u32) != 0 { return if signals::interrupts() { EINTR } else { 0 }; }
                 }
             }
             // Windows doesn't say how many threads woke, and Rattle's runtime doesn't ask.
@@ -351,6 +380,14 @@ unsafe fn until(at: u64, realtime: bool) -> Option<u32> {
     Some(left.div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32)
 }
 
+/// How long the process or the calling thread has kept a processor busy.
+pub fn used(only_thread: bool) -> Duration {
+    let (mut kernel, mut user, mut other) = (0u64, 0u64, [0u64; 2]);
+    let [created, ended] = &mut other;
+    unsafe { if only_thread { GetThreadTimes(GetCurrentThread(), created, ended, &mut kernel, &mut user) } else { GetProcessTimes(GetCurrentProcess(), created, ended, &mut kernel, &mut user) } };
+    Duration::from_nanos((kernel + user) * 100)
+}
+
 pub unsafe fn clock(which: u64, to: u64) -> i64 {
     unsafe {
         let time = match which {
@@ -366,6 +403,10 @@ pub unsafe fn clock(which: u64, to: u64) -> i64 {
                 QueryPerformanceFrequency(&mut rate);
                 let (ticks, rate) = (ticks as u64, rate as u64);
                 [ticks / rate, (ticks % rate) as u64 * 1_000_000_000 / rate]
+            }
+            2 | 3 => {
+                let nanoseconds = used(which == 3).as_nanos() as u64;
+                [nanoseconds / 1_000_000_000, nanoseconds % 1_000_000_000]
             }
             _ => return -22,
         };

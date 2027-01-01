@@ -1,7 +1,7 @@
 //! The commands for a Rattle crate: making one, checking its proofs, and making an `.exe` of it or of its tests.
 
 use crate::steps::*;
-use crate::{events, foreign, setup, testing, win::*};
+use crate::{foreign, setup, signals, testing, win::*};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -83,7 +83,7 @@ fn kill(process: &str, signal: &str) -> Result<()> {
     let Ok(id) = process.parse::<u32>() else { return Err(format!("`{process}` isn't the number of a process")) };
     if !(1..32).contains(&number) { return Err(format!("there is no signal {signal}. Known are HUP, INT, QUIT, USR1, USR2 and TERM")); }
     unsafe {
-        let event = OpenEventW(MAY_SET, 0, events::event_name(id, number).as_ptr());
+        let event = OpenEventW(MAY_SET, 0, signals::event_name(id, number).as_ptr());
         if event == 0 { return Err(format!("process {id} doesn't wait for this signal. `taskkill /F /PID {id}` ends a program without asking")); }
         SetEvent(event);
         CloseHandle(event);

@@ -3,6 +3,7 @@
 //! The program's own machine code runs at full speed. Only its requests to Linux are translated, and the way in
 //! which C code finds its thread's data.
 
+mod alarms;
 mod bundle;
 mod calls;
 mod context;
@@ -17,6 +18,7 @@ mod pipes;
 mod project;
 mod rewrite;
 mod setup;
+mod signals;
 mod steps;
 mod system;
 mod testing;
@@ -62,7 +64,7 @@ fn run(file: Vec<u8>, args: &[String]) -> Result<(), String> {
         win::SetConsoleOutputCP(65001);
         win::SetConsoleCP(65001);
         win::AddVectoredExceptionHandler(1, context::on_exception);
-        events::listen_to_console();
+        signals::listen_to_console();
     }
-    context::Context::new(image.entry, stack).run()
+    context::Context::new(image.entry, stack).start(0)
 }

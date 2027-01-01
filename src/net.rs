@@ -1,7 +1,7 @@
 //! Sockets. Windows and Linux agree on most of this, but not on numbers.
 
 use crate::calls::{get, put};
-use crate::events;
+use crate::{events, signals};
 use crate::files::{self, NONBLOCKING, Open, What};
 use crate::win::*;
 use std::sync::{Mutex, Once, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst}};
@@ -300,7 +300,12 @@ pub unsafe fn accept(number: u64, from: u64, from_size: u64, kind: i32) -> i64 {
     let (mut bytes, mut size) = ([0; 128], 128);
     let listener = socket!(number);
     if listener.is_datagram { return -95; }
-    if listener.0.status() & NONBLOCKING == 0 { while listener.phase() == Phase::Listening && !events::is_ready(&listener.0, events::IN) { events::wait_for(&listener.0, events::IN); } }
+    if listener.0.status() & NONBLOCKING == 0 {
+        while listener.phase() == Phase::Listening && !events::is_ready(&listener.0, events::IN) {
+            if signals::interrupts() { return signals::RESTARTS; }
+            events::wait_for(&listener.0, events::IN, None);
+        }
+    }
     if listener.phase() != Phase::Listening { return -22; }
     unsafe {
         let socket = crate::win::accept(listener.handle, bytes.as_mut_ptr(), &mut size);
@@ -359,6 +364,22 @@ const DONT_WAIT: u64 = 0x40;
 
 fn waits(open: &Open, flags: u64) -> bool { flags & DONT_WAIT == 0 && open.status() & NONBLOCKING == 0 }
 
+/// Waits here until a socket is ready, as a signal couldn't end a call to Windows that waits. Returns what the call
+/// has to say if it ends without that. A call with a limit of its own never starts again.
+fn until_ready(socket: &Found, wanted: u32) -> Option<i64> {
+    if !signals::may_interrupt() { return None; }
+    const LIMITS: [i32; 2] = [0x1006, 0x1005];
+    let (mut limit, mut size) = (0u32, 4);
+    unsafe { getsockopt(socket.handle, 0xffff, LIMITS[(wanted != events::IN) as usize], (&raw mut limit).cast(), &mut size) };
+    let end = if limit == 0 { None } else { events::after(limit as i64) };
+    while !events::is_ready(&socket.0, wanted) {
+        if end.is_some_and(|e| e <= std::time::Instant::now()) { return Some(AGAIN); }
+        if signals::interrupts() { return Some(if end.is_some() { signals::EINTR } else { signals::RESTARTS }); }
+        events::wait_for(&socket.0, wanted, end);
+    }
+    None
+}
+
 unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i32) -> i64 {
     if let Some(open) = paired(number) {
         let text: Vec<u8> = buffers.iter().filter(|b| b.len > 0).flat_map(|b| unsafe { std::slice::from_raw_parts(b.buf, b.len as usize) }).copied().collect();
@@ -381,6 +402,7 @@ unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i3
         if socket.phase() == Phase::Connecting && !is_waited_for { return socket.failure().unwrap_or(AGAIN); }
     }
     if flags & DONT_WAIT != 0 && !events::is_ready(&socket.0, events::OUT) { return AGAIN; }
+    if is_waited_for && let Some(result) = until_ready(&socket, events::OUT) { return result; }
     let code = unsafe { WSASendTo(socket.handle, buffers.as_ptr(), buffers.len() as u32, &mut sent, 0, to, if to.is_null() { 0 } else { size }, std::ptr::null(), std::ptr::null()) };
     if code != 0 || (sent as u64) < size_of_all { socket.0.tell(1); }
     socket.sent.fetch_add(sent as u64, SeqCst);
@@ -425,7 +447,7 @@ unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_s
     match socket.phase() {
         // Nothing can arrive as long as it has no port, which another thread may still give it.
         Phase::New if socket.is_datagram && is_shut => return if is_waited_for { 0 } else { AGAIN },
-        Phase::New if socket.is_datagram => loop { if !is_waited_for { return AGAIN; } if socket.phase() != Phase::New { break; } unsafe { Sleep(10) }; },
+        Phase::New if socket.is_datagram => loop { if !is_waited_for { return AGAIN; } if socket.phase() != Phase::New { break; } if signals::interrupts() { return signals::RESTARTS; } unsafe { Sleep(10) }; },
         _ if !socket.is_datagram && socket.is_over.load(SeqCst) => return 0,
         Phase::Connecting if !is_waited_for => return socket.failure().unwrap_or(AGAIN),
         Phase::New | Phase::Bound | Phase::Listening if !socket.is_datagram => return if is_shut { 0 } else { -107 },
@@ -435,6 +457,7 @@ unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_s
     if (flags & DONT_WAIT != 0 || is_shut && socket.is_datagram) && socket.waiting() == Ok(0) && (is_shut || !events::is_ready(&socket.0, events::IN)) {
         return if is_shut && (is_waited_for || !socket.is_datagram) { 0 } else { AGAIN };
     }
+    if is_waited_for && let Some(result) = until_ready(&socket, events::IN) { return result; }
     let room = buffers.iter().map(|b| b.len as i64).sum();
     // Windows can't say how long a message is that doesn't fit, so this takes the rest too.
     let mut rest = vec![0u8; if flags & WHOLE_SIZE != 0 { 1 << 16 } else { 0 }];

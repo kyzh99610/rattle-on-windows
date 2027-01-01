@@ -5,6 +5,33 @@ use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
 
 static START: AtomicU64 = AtomicU64::new(0);
 
+/// Where the stubs are, and the system call or the instruction that each stands for.
+struct Stubs { start: u64, sites: Vec<u64>, patches: Vec<(u64, bool)> }
+static STUBS: OnceLock<Stubs> = OnceLock::new();
+
+/// Whether a thread that stops there runs the program's code, and not ours or Windows' own.
+pub fn is_program(at: u64) -> bool {
+    const FROM_A_FILE_OF_WINDOWS: u32 = 0x100_0000;
+    let mut info = MemoryInfo::default();
+    unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MemoryInfo>()) != 0 && info.kind != FROM_A_FILE_OF_WINDOWS && info.state == MEM_COMMIT }
+}
+
+/// The instruction that a stub stands for, and whether the thread has made the system call there already.
+fn in_stub(at: u64) -> Option<(u64, bool)> {
+    let stubs = STUBS.get()?;
+    let from = usize::try_from(at.checked_sub(stubs.start)?).ok()?;
+    if let Some(&site) = stubs.sites.get(from / STUB) { return Some((site, false)); }
+    let from = from - stubs.sites.len() * STUB;
+    let &(site, is_call) = stubs.patches.get(from / rewrite::STUB)?;
+    Some((site, is_call && from % rewrite::STUB >= 64))
+}
+
+/// Where the program would be on Linux, which has no stubs. C libraries look at this in their handlers.
+pub fn shown(at: u64) -> u64 { in_stub(at).map_or(at, |(site, is_done)| if is_done { site + 2 } else { site }) }
+
+/// The system call that comes back to `at`.
+pub fn shown_call(at: u64) -> u64 { in_stub(at).map_or(at - 2, |s| s.0) }
+
 /// How far into the program an address is, for messages.
 pub fn offset(at: u64) -> u64 { at.wrapping_sub(START.load(Relaxed)) }
 
@@ -85,6 +112,11 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         let code = rewrite::assemble(patch, base, stub, &context::slots(), context::entry_address())?;
         unsafe { put_jump(base + patch.at, patch.length, stub, &code) };
     }
+    let call = |p: &rewrite::Patch| match &p.what {
+        rewrite::What::Call { before, .. } => (base + p.at + before.iter().map(|i| i.len() as u64).sum::<u64>(), true),
+        rewrite::What::Access(_) => (base + p.at, false),
+    };
+    let _ = STUBS.set(Stubs { start: base + size, sites: sites.iter().map(|s| base + s.0 + s.1 as u64 - 2).collect(), patches: found.patches.iter().map(call).collect() });
     for &at in &found.traps { unsafe { ((base + at) as *mut [u8; 2]).write_unaligned([0x0f, 0x0b]) }; }
     found.traps.sort_unstable();
 
