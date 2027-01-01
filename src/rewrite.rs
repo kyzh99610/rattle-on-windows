@@ -41,8 +41,9 @@ const JUMP: usize = 5;
 /// No stub is longer than this.
 pub const STUB: usize = 128;
 
-/// Before a jump to an address that it has itself, the prefix means nothing.
-fn touches_pointer(i: &Instruction) -> bool { i.segment_prefix() == Register::FS && i.op0_kind() != OpKind::NearBranch64 }
+/// Before a jump to an address that it has itself, the prefix means nothing. No compiler copies strings with it, but the
+/// bytes of "dl" in a text look like that.
+fn touches_pointer(i: &Instruction) -> bool { i.segment_prefix() == Register::FS && i.op_kinds().any(|kind| kind == OpKind::Memory) }
 
 fn is_movable(i: &Instruction) -> bool {
     i.flow_control() == FlowControl::Next && !touches_pointer(i) && i.mnemonic() != Mnemonic::Syscall && !i.is_invalid()
@@ -148,6 +149,143 @@ pub fn read_plain(code: &[u8], address: u64, found: &mut Found) -> Result<(), St
     Ok(())
 }
 
+/// Code between two addresses. If nobody says that it's a function, there may be a table in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region { pub start: u64, pub end: u64, pub is_function: bool }
+
+/// Reads code whose functions are known, several at a time.
+///
+/// An instruction that is long enough for a jump needs no neighbours, and then it doesn't matter what jumps there. That
+/// is so in nearly all libraries but C's own, and only for those this looks at every jump.
+pub fn read_regions(code: &[u8], address: u64, regions: &[Region], found: &mut Found) -> Result<(), String> {
+    const NEAR: usize = 5;
+    const PART: u64 = 1 << 17;
+    let bytes = |r: &Region| &code[(r.start - address) as usize..(r.end - address) as usize];
+    let decode = |r: &Region| Decoder::with_ip(64, bytes(r), r.start, DecoderOptions::NONE);
+    // Parts of about the same size, as functions are anything from a few bytes to many pages.
+    let split = |regions: &[Region]| {
+        let (mut parts, mut size) = (vec![vec![]], 0);
+        for &r in regions {
+            if size >= PART { parts.push(vec![]); size = 0; }
+            parts.last_mut().unwrap().push(r);
+            size += r.end - r.start;
+        }
+        parts
+    };
+    let (worth, rest): (Vec<Region>, Vec<Region>) = regions.iter().partition(|r| is_worth_reading(bytes(r)));
+    let targets: Vec<AtomicU64> = (0..code.len() / 64 + 1).map(|_| AtomicU64::new(0)).collect();
+    let note = |i: &Instruction| if i.op0_kind() == OpKind::NearBranch64 && let Some(to) = i.near_branch_target().checked_sub(address).filter(|&to| to < code.len() as u64) {
+        targets[to as usize / 64].fetch_or(1 << (to % 64), SeqCst);
+    };
+    let mut windows: Vec<(Vec<Instruction>, usize)> = side_by_side(&split(&worth), |part| {
+        let mut windows = vec![];
+        for r in part {
+            let list: Vec<Instruction> = decode(r).into_iter().collect();
+            list.iter().for_each(&note);
+            for (n, _) in list.iter().enumerate().filter(|&(n, i)| is_ours(i) && (r.is_function || is_surely_code(&list, n))) {
+                let first = n.saturating_sub(NEAR);
+                windows.push((list[first..list.len().min(n + NEAR + 1)].to_vec(), n - first));
+            }
+        }
+        windows
+    }).into_iter().flatten().collect();
+    if windows.iter().any(|(list, n)| list[*n].len() < JUMP) {
+        side_by_side(&split(&rest), |part| for r in part { decode(r).into_iter().for_each(|i| note(&i)) });
+    }
+    windows.sort_by_key(|(list, n)| list[*n].ip());
+    let is_target = |at: u64| at.checked_sub(address).is_some_and(|to| targets.get(to as usize / 64).is_some_and(|t| t.load(SeqCst) >> (to % 64) & 1 != 0));
+    let mut taken = 0;
+    for (list, n) in windows { add_patch(&list, n, &is_target, &mut taken, found)?; }
+    Ok(())
+}
+
+/// Does something with each part, several at a time, and keeps the order.
+fn side_by_side<T: Sync, R: Send>(parts: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let (next, done) = (AtomicUsize::new(0), Mutex::new(vec![]));
+    std::thread::scope(|scope| {
+        let work = || while let n = next.fetch_add(1, SeqCst) && n < parts.len() {
+            let result = run(&parts[n]);
+            done.lock().unwrap().push((n, result));
+        };
+        for _ in 1..workers().min(parts.len()) { scope.spawn(work); }
+        work();
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_unstable_by_key(|one| one.0);
+    done.into_iter().map(|one| one.1).collect()
+}
+
+/// Whether this can hardly be a part of a table: a call right after its number was set, or a field of the thread's data
+/// at a fixed place.
+fn is_surely_code(list: &[Instruction], n: usize) -> bool {
+    let i = &list[n];
+    if touches_pointer(i) {
+        return i.memory_base() == Register::None && i.memory_index() == Register::None && (i.memory_displacement64() as i32).unsigned_abs() < 1 << 16;
+    }
+    list[n.saturating_sub(6)..n].iter().any(|i| i.op0_kind() == OpKind::Register && i.op0_register().full_register() == Register::RAX && i.op1_kind() != OpKind::Memory)
+}
+
+/// The numbers in a program's file.
+fn word(file: &[u8], at: usize, size: usize) -> Option<u64> {
+    let mut w = [0; 8];
+    w[..size].copy_from_slice(file.get(at..at.checked_add(size)?)?);
+    Some(u64::from_le_bytes(w))
+}
+
+/// The functions that the table for exceptions tells of, in order. C compilers make one for all functions, and so do
+/// those who write in assembly with care.
+fn in_exception_table(file: &[u8]) -> Option<Vec<(u64, u64)>> {
+    const LOADED: u64 = 1;
+    const EXCEPTIONS: u64 = 0x6474_e550;
+    let (table, count) = (word(file, 32, 8)? as usize, word(file, 56, 2)? as usize);
+    let segments: Vec<[u64; 4]> = (0..count).filter_map(|n| { let at = table + n * 56; Some([word(file, at, 4)?, word(file, at + 8, 8)?, word(file, at + 16, 8)?, word(file, at + 32, 8)?]) }).collect();
+    let offset = |address: u64| segments.iter().find(|s| s[0] == LOADED && address >= s[2] && address - s[2] < s[3]).map(|s| (address - s[2] + s[1]) as usize);
+    let start = segments.iter().find(|s| s[0] == EXCEPTIONS)?[2];
+    let at = offset(start)?;
+    // All common linkers write the table in this one form: places as seen from here, in order.
+    if file.get(at..at + 4)? != [1, 0x1b, 3, 0x3b] { return None; }
+    let near = |at: usize, from: u64| Some(from.wrapping_add_signed(word(file, at, 4)? as u32 as i32 as i64));
+    let mut all: Vec<(u64, u64)> = vec![];
+    for n in 0..word(file, at + 8, 4)? as usize {
+        let (function, entry) = (near(at + 12 + n * 8, start)?, near(at + 16 + n * 8, start)?);
+        let about = offset(entry)?;
+        if near(about + 8, entry + 8)? != function { return None; }
+        // glibc says that the code which ends a signal handler starts one byte early, for the sake of some debuggers.
+        let length = word(file, about + 12, 4)?;
+        let ends_handler = |from: usize| [&b"\x48\xc7\xc0\x0f\0\0\0\x0f\x05"[..], b"\xb8\x0f\0\0\0\x0f\x05"].iter().any(|code| file.get(from..).is_some_and(|all| all.starts_with(code)));
+        let early = (length <= 16 && offset(function + 1).is_some_and(ends_handler)) as u64;
+        let (function, length) = (function + early, length.saturating_sub(early));
+        // And that the one which makes a thread ends right before its call.
+        let ends_early = offset(function + length).is_some_and(|from| file.get(from..from + 2) == Some(&[0x0f, 0x05]));
+        let length = length + if ends_early { 2 } else { 0 };
+        if let Some(before) = all.last_mut() && before.1 > function { before.1 = function; }
+        all.push((function, function.checked_add(length)?));
+    }
+    Some(all)
+}
+
+/// Splits code into its functions and what lies between them. None, if most of the code isn't in the table. Then it's
+/// best to take all of it for instructions, as in C libraries that leave the table out.
+pub fn regions(file: &[u8], code: &[(u64, u64)]) -> Option<Vec<Region>> {
+    let functions = in_exception_table(file)?;
+    let (mut all, mut known, mut whole) = (vec![], 0, 0);
+    for &(start, end) in code {
+        let mut at = start;
+        let first = functions.partition_point(|f| f.1 <= start);
+        for &(from, to) in functions[first..].iter().take_while(|f| f.0 < end) {
+            let (from, to) = (from.max(at), to.min(end));
+            if from >= to { continue; }
+            if from > at { all.push(Region { start: at, end: from, is_function: false }); }
+            all.push(Region { start: from, end: to, is_function: true });
+            known += to - from;
+            at = to;
+        }
+        if at < end { all.push(Region { start: at, end, is_function: false }); }
+        whole += end - start;
+    }
+    (known >= whole / 2).then_some(all)
+}
+
 /// Where an instruction starts at `at` or soon after it. None is longer than 15 bytes, so one of 15 places in a row is
 /// a true start. Reading from each of them soon leads to the same places, and those are true starts too. If it doesn't,
 /// this part is read along with the one before.
@@ -208,7 +346,7 @@ pub fn assemble(patch: &Patch, base: u64, stub: u64, slots: &Slots, entry: u64) 
     let wrap = |e: iced_x86::IcedError| problem(e.to_string());
     let slot = |offset: u32| MemoryOperand::new(Register::None, Register::None, 1, offset as i64, 4, false, Register::GS);
     let mut code: Vec<Instruction> = Vec::new();
-    let back = base + patch.at + patch.length as u64;
+    let back = base.wrapping_add(patch.at + patch.length as u64);
     let move_to_base = |i: &Instruction| {
         // Only what an instruction refers to beside itself changes with the place where the program was loaded.
         let mut i = *i;
@@ -301,11 +439,7 @@ pub struct Function { pub start: u64, pub end: u64, has_size: bool }
 /// starts in there, but common compilers put only instructions in it, one after the other. Rattle has tables between its
 /// functions. Its programs have names in their sections that no others do, with C code or without.
 pub fn plain_code(file: &[u8]) -> Option<Vec<(u64, u64)>> {
-    let word = |at: usize, size: usize| -> Option<u64> {
-        let mut w = [0; 8];
-        w[..size].copy_from_slice(file.get(at..at.checked_add(size)?)?);
-        Some(u64::from_le_bytes(w))
-    };
+    let word = |at: usize, size: usize| word(file, at, size);
     let (table, size, count) = (word(40, 8)? as usize, word(58, 2)? as usize, word(60, 2)? as usize);
     let names = word(table.checked_add(word(62, 2)? as usize * size)? + 24, 8)?;
     let mut all = Vec::new();
@@ -323,11 +457,7 @@ pub fn plain_code(file: &[u8]) -> Option<Vec<(u64, u64)>> {
 /// The program's functions in order, from its symbol table. This leaves out the section with Rattle's own code, which
 /// has tables between its functions and makes every system call in the same way.
 pub fn functions(file: &[u8]) -> Option<Vec<Function>> {
-    let word = |at: usize, size: usize| -> Option<u64> {
-        let mut w = [0; 8];
-        w[..size].copy_from_slice(file.get(at..at.checked_add(size)?)?);
-        Some(u64::from_le_bytes(w))
-    };
+    let word = |at: usize, size: usize| word(file, at, size);
     let (table, size, count) = (word(40, 8)? as usize, word(58, 2)? as usize, word(60, 2)? as usize);
     let (mut named, mut ends) = (Vec::new(), Vec::new());
     let names = word(table.checked_add(word(62, 2)? as usize * size)? + 24, 8)?;

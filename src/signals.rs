@@ -62,7 +62,7 @@ pass!(Info { signal, code, more });
 
 impl Info {
     pub fn new(signal: u32, sender: Sender) -> Info {
-        let own = family::number() as u64 | (system::USER as u64) << 32;
+        let own = family::number() as u64 | (system::ids(false)[0] as u64) << 32;
         let (code, by) = match sender { Sender::Kernel => (0x80, 0), Sender::OtherProcess => (0, 0), own_one => (own_one as i32, own) };
         Info { signal, code, more: [by, 0, 0, 0] }
     }

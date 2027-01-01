@@ -4,7 +4,7 @@ use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
 use crate::shared::{Pass, Process, Shared, pass};
-use crate::{family, locks, net, rules, signals, system, terminal, win::*};
+use crate::{family, locks, net, proc, rules, signals, system, terminal, tree, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -129,7 +129,7 @@ static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     if let Some(table) = RECEIVED.lock().unwrap().take() { return Mutex::new(table); }
     Mutex::new((0..3).map(|i| Some((describe_new(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
 });
-const MOST_NUMBERS: usize = 1 << 20;
+pub const MOST_NUMBERS: usize = 1 << 20;
 
 /// The numbers of the program, or of the child that the thread plays.
 pub fn table() -> &'static Mutex<Table> { family::acting().map_or(&*TABLE, |child| &child.table) }
@@ -221,6 +221,23 @@ pub unsafe fn path_of(folder: u64, name: u64) -> Result<PathBuf, i64> { unsafe {
 pub fn resolve(name: &str) -> Result<PathBuf, i64> {
     let name = std::ffi::CString::new(name).map_err(|_| ENOENT)?;
     unsafe { path_of(HERE, name.as_ptr() as u64) }
+}
+/// What the link in `/proc/self/fd` says for a number.
+pub fn describe_number(number: u64) -> Option<String> {
+    let open = find_any(number)?;
+    Some(match open.kind() {
+        Kind::File | Kind::Folder => { let What::File(handle) = open.what else { return None }; linux_name(&full_name(handle)?) }
+        Kind::Stream if matches!(open.what, What::File(handle) if is_console(handle)) => "/dev/tty".into(),
+        Kind::Stream => format!("{}:[{number}]", if matches!(open.what, What::Socket(_)) { "socket" } else { "pipe" }),
+        Kind::Device => "/dev/null".into(),
+        _ => format!("anon_inode:[{number}]"),
+    })
+}
+
+/// The name of an open file, without its folder.
+pub fn name_of(open: &Open) -> String {
+    let What::File(handle) = open.what else { return String::new() };
+    full_name(handle).map_or(String::new(), |name| tree::decode(name.rsplit('\\').next().unwrap_or_default()))
 }
 pub fn place_of(number: u64) -> Result<PathBuf, i64> {
     let open = find_any(number).ok_or(EBADF)?;
@@ -501,16 +518,23 @@ pub unsafe fn parts_at(number: u64, list: u64, count: u64, offset: u64, run: uns
 
 /// `/c/Users` is `C:\Users`, and `/tmp` is the user's folder for temporary files. Windows paths and relative ones
 /// work as they are. A relative one starts at `folder`.
-unsafe fn path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
+unsafe fn path(folder: u64, at: u64) -> Result<Vec<u16>, i64> { unsafe { checked_path(folder, at, true) } }
+
+/// The same, but a link at the end stands for itself.
+unsafe fn own_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> { unsafe { checked_path(folder, at, false) } }
+
+unsafe fn checked_path(folder: u64, at: u64, follows: bool) -> Result<Vec<u16>, i64> {
     unsafe {
-        let name = plain_path(folder, at)?;
+        let name = find_path(folder, at, follows)?;
         if ending(at).1 && exists(&name) == Some(false) { return Err(ENOTDIR); }
         Ok(name)
     }
 }
 
 /// The same for what may not exist yet, where a slash at the end says nothing.
-unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
+unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> { unsafe { find_path(folder, at, false) } }
+
+unsafe fn find_path(folder: u64, at: u64, follows: bool) -> Result<Vec<u16>, i64> {
     if at == 0 { return Err(-14); }
     let text = unsafe { CStr::from_ptr(at as *const _) }.to_str().map_err(|_| ENOENT)?;
     if text.is_empty() { return Err(ENOENT); }
@@ -518,18 +542,19 @@ unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
     let drive = (0..text.len()).rev().find(|&at| matches!(&text.as_bytes()[at..], [b'/', drive, b':'] | [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()));
     let text = drive.map_or(text, |at| &text[at + 1..]);
     let bytes = text.as_bytes();
+    // In a tree, names may have what Windows doesn't allow. Elsewhere, `\` is more likely a part of a Windows path.
+    let coded = |place: &str| if tree::has(place) { tree::encode_path(text) } else if tree::root().is_some() { tree::encode_path(&text.replace('\\', "/")) } else { text.to_string() };
+    let is_whole = matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic() && (tree::root().is_none() || matches!(bytes.get(2), None | Some(b'/' | b'\\'))));
     let text = match bytes {
         b"/dev/null" => "NUL".to_string(),
         b"/proc/self/exe" => system::program(),
-        [b'/', drive, rest @ ..] if drive.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/')) => {
-            format!("{}:{}", *drive as char, if rest.is_empty() { "/" } else { &text[2..] })
-        }
-        [b'/', b't', b'm', b'p', rest @ ..] if matches!(rest.first(), None | Some(b'/')) => {
-            format!("{}{}", std::env::temp_dir().to_string_lossy().trim_end_matches('\\'), &text[4..])
-        }
-        [b'/' | b'\\', ..] | [_, b':', ..] => text.to_string(),
+        [b'/', b'/', ..] if tree::root().is_none() => text.to_string(),
+        [b'/', ..] => tree::absolute(text),
+        [b'\\', ..] if tree::root().is_none() => text.to_string(),
+        _ if is_whole => text.to_string(),
         _ if folder as i32 == HERE as i32 => match family::acting().and_then(|child| child.folder.lock().unwrap().clone()) {
-            Some(own) => format!("{}\\{text}", own.display()),
+            Some(own) => { let own = own.to_string_lossy(); format!("{own}\\{}", coded(&own)) }
+            None if tree::root().is_some() => { let own = std::env::current_dir().map_or(String::new(), |d| d.to_string_lossy().into_owned()); format!("{}\\{}", own.trim_end_matches('\\'), coded(&own)) }
             None => text.to_string(),
         },
         _ => {
@@ -538,19 +563,29 @@ unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> {
             if open.kind() != Kind::Folder { return Err(ENOTDIR); }
             // A folder that was deleted while it's open has a name like this.
             let full = full_name(handle).filter(|full| !full.contains(r"\$Extend\$Deleted\")).ok_or(ENOENT)?;
-            format!("{full}\\{text}")
+            let full = full.strip_prefix(r"\\?\").filter(|f| f.as_bytes().get(1) == Some(&b':')).unwrap_or(&full);
+            format!("{}\\{}", full.trim_end_matches('\\'), coded(full))
         }
     };
     let mut text = text.replace('/', "\\");
     while text.len() > 1 && text.ends_with('\\') && !text.ends_with(":\\") { text.pop(); }
-    // Windows takes `a\..` for nothing at all, even if there is no `a`.
-    for (at, _) in text.match_indices("\\..").filter(|(at, _)| matches!(text.as_bytes().get(at + 3), None | Some(b'\\'))) {
-        let before: Vec<u16> = text[..at].encode_utf16().chain([0]).collect();
-        match exists(&before) { Some(true) => {} Some(false) => return Err(ENOTDIR), None if at == 0 => {} None => return Err(missing(&before)) }
+    // Windows takes `a\..` for nothing at all, even if there is no `a`. In a tree, `follow` looks at each part.
+    if !tree::has(&text) {
+        for (at, _) in text.match_indices("\\..").filter(|(at, _)| matches!(text.as_bytes().get(at + 3), None | Some(b'\\'))) {
+            let before: Vec<u16> = text[..at].encode_utf16().chain([0]).collect();
+            match exists(&before) { Some(true) => {} Some(false) if tree::link_of(&text[..at]).is_some() => {} Some(false) => return Err(ENOTDIR), None if at == 0 => {} None => return Err(missing(&before)) }
+        }
     }
+    let text = if text == "NUL" { text } else { tree::follow(text, follows || unsafe { ending(at) }.1)? };
     let name: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let length = name.len() + std::env::current_dir().map_or(0, |d| d.as_os_str().len());
     Ok(if length < 240 || text.starts_with("\\\\") || text == "NUL" { name } else { long_path(&name).unwrap_or(name) })
+}
+
+/// What a symbolic link says, if this is one, in Linux's form.
+fn link_at(name: &[u16]) -> Option<String> {
+    let path = as_path(name);
+    tree::link_of(&path.to_string_lossy()).or_else(|| std::fs::read_link(&path).ok().map(|target| linux_name(&target.to_string_lossy())))
 }
 
 /// The last part of a name as the program wrote it, and whether a slash follows.
@@ -591,7 +626,7 @@ fn folder_error(name: &[u16]) -> Option<i64> {
 unsafe fn is_device(at: u64) -> bool { at != 0 && matches!(unsafe { CStr::from_ptr(at as *const _) }.to_bytes(), b"/dev/null" | b"/dev/zero" | b"/dev/full" | b"/dev/random" | b"/dev/urandom" | b"/dev/tty") }
 
 /// The text of a file that only Linux has.
-unsafe fn text_of(at: u64) -> Option<String> { if at == 0 { None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok().and_then(system::text) } }
+unsafe fn text_of(at: u64) -> Option<Vec<u8>> { if at == 0 { None } else { unsafe { CStr::from_ptr(at as *const _) }.to_str().ok().and_then(proc::text) } }
 
 fn as_path(name: &[u16]) -> PathBuf { OsString::from_wide(&name[..name.len() - 1]).into() }
 
@@ -611,9 +646,13 @@ fn long_path(name: &[u16]) -> Option<Vec<u16>> {
 }
 
 macro_rules! path { ($folder:expr, $at:expr) => { match path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
+macro_rules! own_path { ($folder:expr, $at:expr) => { match own_path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
 macro_rules! plain_path { ($folder:expr, $at:expr) => { match plain_path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
 
-pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
+pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 { unsafe { open_new(folder, name, flags, 0o666) } }
+
+/// `open`, with the permissions for the file if this makes a new one.
+pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     const SHARE_ALL: u32 = 7;
     const ALLOW_FOLDERS: u32 = 0x0200_0000;
     const ONLY_FOLDERS: u64 = 0o20_0000;
@@ -621,6 +660,7 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
     const NAMELESS: u64 = 0o2000_0000;
     /// These are for opening only, and nobody asks for them later.
     const PASSING: u64 = 0o1700 | CLOSES_ON_EXEC;
+    const ALREADY_EXISTS: u32 = 183;
     let is_place = flags & PLACE as u64 != 0;
     let flags = if is_place { flags & (PLACE as u64 | ONLY_FOLDERS | NOT_THROUGH_LINKS | CLOSES_ON_EXEC) } else { flags };
     let (creates, fresh, empties, wants_folder) = (flags & 0o100 != 0, flags & 0o200 != 0, flags & 0o1000 != 0, flags & ONLY_FOLDERS != 0);
@@ -631,27 +671,32 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
         let closes = flags & CLOSES_ON_EXEC != 0;
         if name == 0 { return -14; }
         if let Ok(text) = CStr::from_ptr(name as *const _).to_str() {
-            let (own, device) = (system::text(text), system::device(text));
+            let (own, device) = (proc::text(text), system::device(text));
             if own.is_some() || device.is_some() || is_device(name) {
                 if creates && fresh { return EEXIST; }
                 if wants_folder { return ENOTDIR; }
-                if own.is_some() && flags & 3 != 0 { return -13; }
+                if own.is_some() && flags & 3 != 0 && tree::root().is_none() { return -13; }
             }
-            if let Some(text) = own { return passing(&text, 0, closes); }
+            if let Some(text) = own.filter(|_| flags & 3 == 0) { return passing(&text, 0, closes); }
             if let Some(device) = device { return add(What::Object(device), status, closes); }
             if text == "/dev/tty" { return terminal::open().map_or(-6, |handle| add(What::File(handle), status, closes)); }
             let number = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/")).and_then(|n| n.parse().ok());
             let number = number.or(match text { "/dev/stdin" => Some(0), "/dev/stdout" => Some(1), "/dev/stderr" => Some(2), _ => None });
             if let Some(number) = number { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
         }
-        let (at, name) = (name, if creates { plain_path!(folder, name) } else { path!(folder, name) });
+        let is_link_itself = flags & NOT_THROUGH_LINKS != 0 || creates && fresh;
+        let (at, name) = (name, if creates { match find_path(folder, name, !is_link_itself) { Ok(path) => path, Err(error) => return error } } else if is_link_itself { own_path!(folder, name) } else { path!(folder, name) });
         if creates && (ending(at).1 || ends_in_dots(at)) { return folder_error(&name).unwrap_or(if fresh && !ending(at).1 { EEXIST } else { EISDIR }); }
-        if flags & NOT_THROUGH_LINKS != 0 && !is_place && std::fs::read_link(as_path(&name)).is_ok() { return -40; }
+        let is_link = is_link_itself && link_at(&name).is_some();
+        if is_link && !is_place { return if creates && fresh { EEXIST } else { -40 }; }
         // Linux also empties a file that is only opened for reading.
-        let access = match flags & 3 { _ if is_place => 0, 0 if !empties => 0x8000_0000, 1 => 0x4000_0000, _ => 0xc000_0000 };
+        const MAY_SEE_MODE: u32 = 8;
+        let access = match flags & 3 { _ if is_place => MAY_SEE_MODE | 0x80, 0 if !empties => 0x8000_0000, 1 => 0x4000_0000 | MAY_SEE_MODE, _ => 0xc000_0000 };
         // A file that should have been a folder is refused below, and mustn't be emptied before.
         let how = match (creates, fresh, empties) { _ if is_device(at) || wants_folder => 3, (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
-        let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, ALLOW_FOLDERS, 0);
+        SetLastError(0);
+        let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, if is_link { ITSELF } else { ALLOW_FOLDERS }, 0);
+        let is_new = creates && GetLastError() != ALREADY_EXISTS;
         if handle == INVALID {
             if let Some(id) = named_pipe(&name) {
                 if creates && fresh { return EEXIST; }
@@ -674,9 +719,14 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
                 return if is_folder { EISDIR } else { ENOTDIR };
             }
         }
+        let mode = new_mode(mode);
+        if is_new && mode != 0o644 { tree::set_mode(handle, 0o100000, mode); }
         add(What::File(handle), status, closes)
     }
 }
+
+/// The permissions of something new.
+fn new_mode(wanted: u64) -> u32 { wanted as u32 & 0o7777 & !crate::calls::UMASK.load(SeqCst) }
 
 /// Shells look for a program in each folder of `PATH`, and only Windows says `.exe`.
 fn program_of_windows(name: &[u16]) -> Option<PathBuf> {
@@ -733,7 +783,7 @@ pub unsafe fn make_node(folder: u64, name: u64, mode: u64) -> i64 {
 const HAS_NO_NAME: u32 = 1 << 31;
 
 /// Opens a file with this text that is gone once it's closed.
-pub fn passing(text: &str, status: u32, closes: bool) -> i64 {
+pub fn passing(text: &[u8], status: u32, closes: bool) -> i64 {
     let folder: Vec<u16> = std::env::temp_dir().into_os_string().encode_wide().chain([0]).collect();
     let mut name = [0u16; 300];
     unsafe {
@@ -854,7 +904,7 @@ unsafe fn describe_as(mode: u32, index: u64, size: u64, to: u64) {
         put(to + 8, index);
         put(to + 16, 1u64);
         put(to + 24, mode);
-        put(to + 28, [system::USER; 2]);
+        put(to + 28, system::owner());
         put(to + 48, size);
         put(to + 56, 4096u64);
     }
@@ -865,9 +915,11 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
     unsafe {
         if is_device(name) { describe_as(0o020666, 5, 0, to); return 0; }
         if let Some(text) = text_of(name) { describe_as(0o100444, 6, text.len() as u64, to); return 0; }
-        let name = path!(folder, name);
-        let link = if follows { None } else { std::fs::read_link(as_path(&name)).ok() };
-        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, if link.is_some() { 0x0220_0000 } else { 0x0200_0000 }, 0);
+        let name = if follows { path!(folder, name) } else { own_path!(folder, name) };
+        let link = if follows { None } else { link_at(&name) };
+        const MAY_SEE_ALL: u32 = 0x88;
+        let open = |rights| CreateFileW(name.as_ptr(), rights, 7, std::ptr::null(), 3, if link.is_some() { ITSELF } else { 0x0200_0000 }, 0);
+        let handle = match open(MAY_SEE_ALL) { INVALID if GetLastError() == 5 => open(0), handle => handle };
         if handle == INVALID {
             if let Some(program) = program_of_windows(&name) {
                 let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
@@ -891,10 +943,10 @@ pub unsafe fn stat_at(folder: u64, name: u64, to: u64, flags: u64) -> i64 {
     unsafe { if flags & 0x1000 != 0 && (name == 0 || get::<u8>(name) == 0) { fstat(folder, to) } else { stat(folder, name, to, flags & 0x100 == 0) } }
 }
 
-unsafe fn describe(handle: Handle, to: u64, link: Option<PathBuf>) -> i64 {
+unsafe fn describe(handle: Handle, to: u64, link: Option<String>) -> i64 {
     unsafe {
         put(to, [0u8; 144]);
-        put(to + 28, [system::USER; 2]);
+        put(to + 28, system::owner());
         put(to + 56, 4096u64);
         let kind = GetFileType(handle);
         if kind != 1 {
@@ -904,12 +956,13 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<PathBuf>) -> i64 {
         }
         let mut info = FileInfo::default();
         if GetFileInformationByHandle(handle, &mut info) == 0 { return error(); }
-        let size = link.as_ref().map_or((info.size_high as u64) << 32 | info.size_low as u64, |l| l.to_string_lossy().len() as u64);
+        let size = link.as_ref().map_or((info.size_high as u64) << 32 | info.size_low as u64, |l| l.len() as u64);
         put(to, info.volume as u64);
         put(to + 8, (info.index_high as u64) << 32 | info.index_low as u64);
         put(to + 16, info.links as u64);
         let writable = if info.attributes & 1 != 0 { !0o222 } else { !0 };
-        put(to + 24, if link.is_some() { 0o120777 } else if info.attributes & 0x10 != 0 { 0o040755u32 } else { 0o100644 & writable });
+        let kind = if info.attributes & 0x10 != 0 { 0o040000 } else { 0o100000 };
+        put(to + 24, if link.is_some() { 0o120777 } else { kind | tree::mode(handle).unwrap_or(if info.attributes & 0x10 != 0 { 0o755u32 } else { 0o644 }) & writable });
         put(to + 48, size);
         put(to + 64, size.div_ceil(512));
         for (at, [low, high]) in [(72, info.accessed), (88, info.written), (104, info.written)] {
@@ -953,7 +1006,7 @@ fn list(handle: Handle) -> Option<Vec<Entry>> {
     for (index, entry) in std::fs::read_dir(full_name(handle)?).ok()?.enumerate() {
         let entry = entry.ok()?;
         let kind = entry.file_type().map_or(0, |t| if t.is_dir() { 4 } else if t.is_symlink() { 10 } else { 8 });
-        entries.push(Entry { name: entry.file_name().into_string().ok()?, kind, index: index as u64 + 2 });
+        entries.push(Entry { name: tree::decode(&entry.file_name().into_string().ok()?), kind, index: index as u64 + 2 });
     }
     entries.reverse();
     Some(entries)
@@ -986,11 +1039,14 @@ pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
 
 pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
     unsafe {
-        let name = if name != 0 && CStr::from_ptr(name as *const _) == c"/proc/self/exe" { None } else { Some(path!(folder, name)) };
-        let target = match name {
-            None => linux_name(&system::program()),
-            Some(name) if exists(&name).is_none() => return name_error(&name),
-            Some(name) => match std::fs::read_link(as_path(&name)) { Ok(target) => linux_name(&target.to_string_lossy()), Err(_) => return EINVAL },
+        let special = if name == 0 { None } else { CStr::from_ptr(name as *const _).to_str().ok().and_then(proc::link) };
+        let target = match special {
+            Some(text) => text,
+            None => {
+                let name = own_path!(folder, name);
+                if exists(&name).is_none() { return name_error(&name); }
+                match link_at(&name) { Some(target) => target, None => return EINVAL }
+            }
         };
         let size = target.len().min(size as usize);
         std::ptr::copy_nonoverlapping(target.as_ptr(), to as *mut u8, size);
@@ -1000,6 +1056,7 @@ pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
 
 /// `C:\Users` as `/c/Users`, and a relative path with `/`.
 pub fn linux_name(name: &str) -> String {
+    if let Some(name) = tree::name_of(name) { return name; }
     let text = name.trim_start_matches(r"\\?\").replace('\\', "/");
     if text.as_bytes().get(1) == Some(&b':') { format!("/{}{}", text[..1].to_lowercase(), &text[2..]) } else { text }
 }
@@ -1135,12 +1192,15 @@ pub fn enter_open_folder(number: u64) -> i64 {
     }
 }
 
-pub unsafe fn make_folder(folder: u64, name: u64) -> i64 {
+pub unsafe fn make_folder(folder: u64, name: u64, mode: u64) -> i64 {
     unsafe {
         let path = plain_path!(folder, name);
         if is_device(name) { return EEXIST; }
         if ends_in_dots(name) { return folder_error(&path).unwrap_or(EEXIST); }
-        if CreateDirectoryW(path.as_ptr(), std::ptr::null()) != 0 { 0 } else { name_error(&path) }
+        if CreateDirectoryW(path.as_ptr(), std::ptr::null()) == 0 { return name_error(&path); }
+        let mode = new_mode(mode);
+        if mode != 0o755 { tree::set_mode_of(&path, 0o040000, mode); }
+        0
     }
 }
 
@@ -1148,10 +1208,10 @@ pub unsafe fn remove(folder: u64, name: u64, is_folder: bool) -> i64 {
     unsafe {
         let (at, name) = (name, plain_path!(folder, name));
         if is_device(at) { return -13; }
-        let ((last, slash), attributes, path) = (ending(at), GetFileAttributesW(name.as_ptr()), as_path(&name));
+        let ((last, slash), attributes) = (ending(at), GetFileAttributesW(name.as_ptr()));
         if attributes == u32::MAX { return name_error(&name); }
         match last { b"." if is_folder => return EINVAL, b".." if is_folder => return -39, b"." | b".." => return EISDIR, _ => {} }
-        let is_link = attributes & 0x400 != 0 && std::fs::read_link(&path).is_ok();
+        let is_link = attributes & 0x400 != 0 && link_at(&name).is_some();
         if is_folder {
             if attributes & 0x10 == 0 || is_link { return ENOTDIR; }
             return result(RemoveDirectoryW(name.as_ptr()));
@@ -1223,7 +1283,7 @@ fn is_same_file(a: &[u16], b: &[u16]) -> bool {
 /// A second name for a file.
 pub unsafe fn link(from_folder: u64, from: u64, to_folder: u64, to: u64) -> i64 {
     unsafe {
-        let old = path!(from_folder, from);
+        let old = own_path!(from_folder, from);
         let old_kind = if is_device(from) { Some(false) } else { exists(&old) };
         if old_kind.is_none() { return name_error(&old); }
         let new = plain_path!(to_folder, to);
@@ -1237,18 +1297,26 @@ pub unsafe fn link(from_folder: u64, from: u64, to_folder: u64, to: u64) -> i64 
     }
 }
 
-/// Windows allows this to administrators, or to everyone once its developer mode is on.
+/// Windows allows its own links only to administrators, or to everyone once its developer mode is on. Without that, and
+/// in a tree, this makes one of Linux's. Programs of Windows can't use those.
 pub unsafe fn symbolic_link(target: u64, folder: u64, name: u64) -> i64 {
     const WITHOUT_RIGHTS: u32 = 2;
     unsafe {
-        let Ok(text) = CStr::from_ptr(target as *const _).to_str() else { return -2 };
-        let name = path!(folder, name);
-        // A relative target counts from the link's folder, and stays as it is.
-        let target = if text.starts_with('/') { path!(HERE, target) } else { text.replace('/', "\\").encode_utf16().chain([0]).collect() };
-        let is_folder = as_path(&name).parent().is_some_and(|p| p.join(as_path(&target)).is_dir());
-        if CreateSymbolicLinkW(name.as_ptr(), target.as_ptr(), WITHOUT_RIGHTS | is_folder as u32) as u8 != 0 { return 0; }
-        const NO_RIGHT: u32 = 1314;
-        if GetLastError() == NO_RIGHT { -1 } else { error() }
+        let Ok(text) = CStr::from_ptr(target as *const _).to_str() else { return ENOENT };
+        if text.is_empty() { return ENOENT; }
+        let (at, name) = (name, plain_path!(folder, name));
+        if let Some(error) = folder_error(&name) { return error; }
+        if exists(&name).is_some() || ends_in_dots(at) { return EEXIST; }
+        let place = as_path(&name);
+        if !tree::has(&place.to_string_lossy()) {
+            // A relative target counts from the link's folder, and stays as it is.
+            let target = if text.starts_with('/') { path!(HERE, target) } else { text.replace('/', "\\").encode_utf16().chain([0]).collect() };
+            let is_folder = place.parent().is_some_and(|p| p.join(as_path(&target)).is_dir());
+            if CreateSymbolicLinkW(name.as_ptr(), target.as_ptr(), WITHOUT_RIGHTS | is_folder as u32) as u8 != 0 { return 0; }
+            const NO_RIGHT: u32 = 1314;
+            if GetLastError() != NO_RIGHT { return error(); }
+        }
+        match tree::make_link(text, &place.to_string_lossy()) { Ok(()) => 0, Err(why) => { SetLastError(why); error() } }
     }
 }
 
@@ -1266,12 +1334,15 @@ pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
     }
 }
 
-/// Of Linux's permissions, Windows has one that fits here: whether a file can be written to.
+/// Of Linux's permissions, Windows has one that fits here: whether a file can be written to. The others are only kept.
 unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
     unsafe {
         let attributes = GetFileAttributesW(name.as_ptr());
         if attributes == u32::MAX { return name_error(name); }
-        if attributes & 0x10 != 0 { return 0; }
+        let is_folder = attributes & 0x10 != 0;
+        tree::set_mode_of(name, if is_folder { 0o040000 } else { 0o100000 }, mode as u32);
+        // Whoever is root on Linux may write to every file, and in a tree the program is.
+        if is_folder || tree::root().is_some() { return 0; }
         result(SetFileAttributesW(name.as_ptr(), if mode & 0o200 != 0 { attributes & !1 } else { attributes | 1 }))
     }
 }
@@ -1285,7 +1356,7 @@ pub unsafe fn set_open_mode(number: u64, mode: u64) -> i64 {
 }
 
 /// Sets when a file was last read and written. `times` has the seconds and nanoseconds of both.
-pub unsafe fn set_times(folder: u64, name: u64, times: Option<[[i64; 2]; 2]>) -> i64 {
+pub unsafe fn set_times(folder: u64, name: u64, times: Option<[[i64; 2]; 2]>, follows: bool) -> i64 {
     const NOW: i64 = (1 << 30) - 1;
     const AS_IT_IS: i64 = (1 << 30) - 2;
     let mut now = 0u64;
@@ -1302,17 +1373,17 @@ pub unsafe fn set_times(folder: u64, name: u64, times: Option<[[i64; 2]; 2]>) ->
             let open = open!(folder);
             let Some(full) = full_name(handle!(open)) else { return EINVAL };
             let full: Vec<u16> = full.encode_utf16().chain([0]).collect();
-            return set_times_of(&full, at(&ticks[0]), at(&ticks[1]));
+            return set_times_of(&full, at(&ticks[0]), at(&ticks[1]), ITSELF);
         }
         if is_device(name) { return -1; }
-        set_times_of(&path!(folder, name), at(&ticks[0]), at(&ticks[1]))
+        if follows { set_times_of(&path!(folder, name), at(&ticks[0]), at(&ticks[1]), 0x0200_0000) } else { set_times_of(&own_path!(folder, name), at(&ticks[0]), at(&ticks[1]), ITSELF) }
     }
 }
 
-unsafe fn set_times_of(name: &[u16], read: *const u64, written: *const u64) -> i64 {
+unsafe fn set_times_of(name: &[u16], read: *const u64, written: *const u64, how: u32) -> i64 {
     const SET_ATTRIBUTES: u32 = 0x100;
     unsafe {
-        let handle = CreateFileW(name.as_ptr(), SET_ATTRIBUTES, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        let handle = CreateFileW(name.as_ptr(), SET_ATTRIBUTES, 7, std::ptr::null(), 3, how, 0);
         if handle == INVALID { return name_error(name); }
         let done = result(SetFileTime(handle, std::ptr::null(), read, written));
         CloseHandle(handle);
@@ -1503,7 +1574,7 @@ pub unsafe fn splice(from: u64, from_at: u64, to: u64, to_at: u64, size: u64, fl
 }
 
 /// A file that only this program has, and that is gone once it's closed.
-pub unsafe fn memory_file(flags: u64) -> i64 { if flags & !0x1f != 0 { EINVAL } else { passing("", 2, flags & 1 != 0) } }
+pub unsafe fn memory_file(flags: u64) -> i64 { if flags & !0x1f != 0 { EINVAL } else { passing(b"", 2, flags & 1 != 0) } }
 
 #[cfg(test)]
 mod tests {
@@ -1516,7 +1587,7 @@ mod tests {
     fn numbers_share_a_file_as_on_linux() {
         let _alone = alone();
         unsafe {
-            let a = passing("hello world", 2, true) as u64;
+            let a = passing(b"hello world", 2, true) as u64;
             let b = copy_from(a, 40, false) as u64;
             assert_eq!((b, control(a, 1, 0), control(b, 1, 0)), (40, 1, 0));
             let mut text = [0u8; 6];
@@ -1525,11 +1596,11 @@ mod tests {
             assert_eq!(control(b, 4, APPENDS as u64), 0);
             assert_eq!((write(b, b"!".as_ptr() as u64, 1), seek(b, 0, 2)), (1, 12));
             assert_eq!((copy_to(b, 41, false), close_range(40, 41, 0), seek(41, 0, 1)), (41, 0, EBADF));
-            let (from, to) = (passing("0123456789", 0, false) as u64, passing("", 2, false) as u64);
+            let (from, to) = (passing(b"0123456789", 0, false) as u64, passing(b"", 2, false) as u64);
             let mut start = 4u64;
             assert_eq!((copy(from, &raw mut start as u64, to, 0, 3), start), (3, 7));
             assert_eq!((copy(from, 0, to, 0, 99), seek(to, 0, 1)), (10, 13));
-            let pipe = passing("", 2, false) as u64;
+            let pipe = passing(b"", 2, false) as u64;
             assert_eq!((lock(pipe, 2), lock(pipe, 1 | 4), lock(pipe, 8)), (0, 0, 0));
             for number in [from, to, pipe] { close(number); }
         }
@@ -1552,7 +1623,7 @@ mod tests {
             assert_eq!(call("inner/a.txt", |from| call("b.txt", |to| link(at, from, at, to))), 0);
             assert_eq!(call("b.txt", |n| set_mode(at, n, 0o444)), 0);
             assert_eq!((call("b.txt", |n| access(at, n, 2)), call("b.txt", |n| access(at, n, 4)), call("c", |n| access(at, n, 0))), (-13, 0, -2));
-            assert_eq!(call("b.txt", |n| set_times(at, n, Some([[1_000_000_000, 500], [1_000_000_001, 0]]))), 0);
+            assert_eq!(call("b.txt", |n| set_times(at, n, Some([[1_000_000_000, 500], [1_000_000_001, 0]]), true)), 0);
             let mut info = [0u64; 18];
             assert_eq!(call("b.txt", |n| stat(at, n, info.as_mut_ptr() as u64, true)), 0);
             assert_eq!((info[2], info[3] as u32, info[6], info[9], info[11]), (2, 0o100444, 4, 1_000_000_000, 1_000_000_001));

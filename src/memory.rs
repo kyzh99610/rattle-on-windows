@@ -17,7 +17,7 @@
 
 use crate::files::{self, Giving, Open};
 use crate::shared::pass;
-use crate::{rules, win::*};
+use crate::{image, rules, win::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,10 +45,16 @@ pub static LIMIT: LazyLock<u64> = LazyLock::new(|| {
 
 pub fn taken() -> u64 { ARENA.lock().unwrap().taken }
 
+/// The start and the end of all that the program got.
+pub fn in_use() -> Vec<(u64, u64)> { ARENA.lock().unwrap().used.clone() }
+
 /// `used` has the start and end of every piece of memory in use, in order. `placed` has the reservations outside the range
 /// by where they start.
 /// `views` says which of those are views of files. They don't count as `taken`.
-struct Arena { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
+///
+/// What is `asleep` is in use, and nothing can be read or written there yet. Many programs reserve more like that than the
+/// computer has, so it doesn't count as `taken` either, and Windows only keeps the addresses.
+struct Arena { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
 
 /// A part of a file in memory. Only the first `there` bytes are in the file, and `left` has what the program didn't
 /// give back yet. What Windows put into memory starts at `base`. The file stays open as long, and keeps its locks.
@@ -72,7 +78,7 @@ static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
     const USUAL_PLACE: u64 = 0x1234_0000_0000;
     let start = somewhere(USUAL_PLACE, SPACE, MEM_RESERVE);
     assert!(start != 0, "Windows refused the address space");
-    Mutex::new(Arena { start, next: start, taken: 0, used: vec![], placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
+    Mutex::new(Arena { start, next: start, taken: 0, used: vec![], asleep: vec![], placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
 });
 
 /// New memory at this address, or at another one if that is taken.
@@ -117,8 +123,8 @@ pub fn copy_from(process: Handle, low: u64, high: u64, from: u64) -> bool {
 }
 
 /// What a copy of this program needs to have the same memory.
-pub struct Given { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
-pass!(Given { start, next, taken, used, placed, files });
+pub struct Given { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
+pass!(Given { start, next, taken, used, asleep, placed, files });
 struct GivenView { numbers: [u64; 7], left: Vec<(u64, u64)>, is_private: bool, open: Option<u32> }
 pass!(GivenView { numbers, left, is_private, open });
 
@@ -136,11 +142,11 @@ pub fn give(held: &Held, to: &mut Giving) -> Result<Given, i64> {
         let open = file.open.as_ref().map(|open| to.index(open)).transpose()?;
         all.push(GivenView { numbers: [file.base, file.at, file.size, file.there, section as u64, file.offset, file.shown], left: file.left.clone(), is_private: file.is_private, open });
     }
-    Ok(Given { start: arena.start, next: arena.next, taken: arena.taken, used: arena.used.clone(), placed: arena.placed.clone(), files: all })
+    Ok(Given { start: arena.start, next: arena.next, taken: arena.taken, used: arena.used.clone(), asleep: arena.asleep.clone(), placed: arena.placed.clone(), files: all })
 }
 
 pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
-    let Given { start, next, taken, used, placed, files: views } = given;
+    let Given { start, next, taken, used, asleep, placed, files: views } = given;
     if !reserve_at(start, SPACE) || !copy_from(from, start, start + SPACE, 0) { return false; }
     for (&at, &size) in &placed { if !reserve_at(at, size) || !copy_from(from, at, at + size, 0) { return false; } }
     let mut files = vec![];
@@ -157,7 +163,7 @@ pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
         if !is_private { ANY_SHARED.store(true, Ordering::Relaxed); }
         files.push(file);
     }
-    *RECEIVED.lock().unwrap() = Some(Arena { start, next, taken, used, placed, views: BTreeSet::new(), may_view: false, files });
+    *RECEIVED.lock().unwrap() = Some(Arena { start, next, taken, used, asleep, placed, views: BTreeSet::new(), may_view: false, files });
     true
 }
 
@@ -168,9 +174,9 @@ pub fn is_shared(at: u64) -> bool { ANY_SHARED.load(Ordering::Relaxed) && ARENA.
 
 fn pages(size: u64) -> Option<u64> { rules::whole_pages(size).filter(|&s| s != 0 && s <= SPACE) }
 
-pub fn commit(at: u64, size: u64) -> bool {
-    !unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
-}
+pub fn commit(at: u64, size: u64) -> bool { commit_as(at, size, PAGE_READWRITE) }
+
+fn commit_as(at: u64, size: u64, rights: u32) -> bool { !unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_COMMIT, rights) }.is_null() }
 
 fn decommit(at: u64, size: u64) { unsafe { VirtualFree(at as *mut _, size as usize, MEM_DECOMMIT) }; }
 
@@ -264,12 +270,55 @@ impl Arena {
         self.used = rules::added(&self.used, (at, at + size));
     }
 
-    /// Returns how much of this was in use.
+    /// Keeps addresses, and nothing else.
+    fn add_asleep(&mut self, at: u64, size: u64) {
+        self.used = rules::added(&self.used, (at, at + size));
+        self.asleep = rules::added(&self.asleep, (at, at + size));
+    }
+
+    /// Returns how much of this was in use and awake.
     fn remove(&mut self, at: u64, size: u64) -> u64 {
         let bytes = |parts: &[(u64, u64)]| parts.iter().map(|part| part.1 - part.0).sum::<u64>();
-        let before = std::mem::take(&mut self.used);
-        self.used = rules::removed(&before, (at, at + size));
-        bytes(&before) - bytes(&self.used)
+        let lose = |list: &mut Vec<(u64, u64)>| {
+            let before = std::mem::take(list);
+            *list = rules::removed(&before, (at, at + size));
+            bytes(&before) - bytes(list)
+        };
+        lose(&mut self.used) - lose(&mut self.asleep)
+    }
+
+    /// Where a piece of memory sleeps, and where it doesn't.
+    fn sleeping(&self, at: u64, size: u64) -> [Vec<(u64, u64)>; 2] {
+        let asleep: Vec<(u64, u64)> = self.asleep.iter().map(|part| (part.0.max(at), part.1.min(at + size))).filter(|part| part.0 < part.1).collect();
+        let awake = asleep.iter().fold(vec![(at, at + size)], |left, &part| rules::removed(&left, part));
+        [asleep, awake]
+    }
+
+    /// Gives memory in use these rights, which wakes it up if there are any.
+    fn set_rights(&mut self, at: u64, size: u64, rights: u32) -> bool {
+        let [asleep, awake] = self.sleeping(at, size);
+        if rights != PAGE_NOACCESS && !asleep.is_empty() {
+            let more = asleep.iter().map(|part| part.1 - part.0).sum();
+            if !self.has_room(more) || !asleep.iter().all(|&(start, end)| commit_as(start, end - start, rights)) { return false; }
+            self.asleep = rules::removed(&self.asleep, (at, at + size));
+            self.taken += more;
+        }
+        awake.iter().all(|&(start, end)| unsafe { VirtualProtect(start as *mut _, (end - start) as usize, rights, &mut 0) } != 0)
+    }
+
+    /// New memory where something else may have been. Its addresses stay kept for the program.
+    fn renew(&mut self, parts: &[(u64, u64)], rights: u32) -> bool {
+        for &(at, size) in parts {
+            self.forget_code(at, size);
+            decommit(at, size);
+            self.taken -= self.remove(at, size);
+        }
+        parts.iter().all(|&(at, size)| {
+            if rights == PAGE_NOACCESS { self.add_asleep(at, size); return true; }
+            let is_done = self.has_room(size) && commit_as(at, size, rights);
+            if is_done { self.add(at, size); }
+            is_done
+        })
     }
 
     fn in_range(&self, at: u64, size: u64) -> bool { at >= self.start && at.checked_add(size).is_some_and(|end| end <= self.end()) }
@@ -289,8 +338,17 @@ impl Arena {
         Some(out)
     }
 
+    /// Forgets what was known about code there, and frees what belonged to it.
+    fn forget_code(&mut self, at: u64, size: u64) {
+        for (start, end) in image::forget(at, at + size) {
+            decommit(start, end - start);
+            self.taken -= self.remove(start, end - start);
+        }
+    }
+
     /// Gives memory back, and the reservations outside the range that nothing is left of.
     fn free(&mut self, parts: &[(u64, u64)]) {
+        for &(at, size) in parts { self.forget_code(at, size); }
         for &(at, size) in parts {
             let is_view = self.view_at(at).is_some();
             let removed = self.remove(at, size);
@@ -353,7 +411,7 @@ fn rights(protection: u64) -> u32 {
 pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
     let Some(size) = pages(size) else { return if size == 0 { 0 } else { ENOMEM } };
     if at % PAGE != 0 { return EINVAL; }
-    let arena = ARENA.lock().unwrap();
+    let mut arena = ARENA.lock().unwrap();
     if let Some(file) = arena.file_at(at) {
         let wanted = match rights(protection) { PAGE_READWRITE if file.is_private => PAGE_WRITECOPY, PAGE_READWRITE if !file.can_write() => return -13, other => other };
         if !file.left.iter().any(|&(start, end)| start <= at && at + size <= end) { return ENOMEM; }
@@ -362,16 +420,20 @@ pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
     }
     let parts = arena.parts(at, size);
     if parts.is_some() && !arena.is_used(at, size) { return ENOMEM; }
-    for (at, size) in parts.unwrap_or(vec![(at, size)]) {
-        let mut old = 0;
-        if unsafe { VirtualProtect(at as *mut _, size as usize, rights(protection), &mut old) } == 0 { return ENOMEM; }
-    }
-    0
+    let is_done = parts.unwrap_or(vec![(at, size)]).into_iter().all(|(at, size)| arena.set_rights(at, size, rights(protection)));
+    if is_done { 0 } else { ENOMEM }
 }
 
 pub fn map(size: u64, protection: u64) -> i64 {
+    if protection == 0 && let Some(size) = pages(size) {
+        let mut arena = ARENA.lock().unwrap();
+        let Some(at) = arena.find(size) else { return ENOMEM };
+        arena.add_asleep(at, size);
+        arena.next = at + size;
+        return at as i64;
+    }
     let at = map_writable(size);
-    if at > 0 && protection & 3 != 3 { protect(at as u64, size, protection); }
+    if at > 0 && protection & 7 != 3 { protect(at as u64, size, protection); }
     at
 }
 
@@ -381,13 +443,18 @@ fn map_writable(size: u64) -> i64 {
 }
 
 /// `mmap` of a file. What others write to it shows up here too, and what this writes to a shared one reaches the file.
-pub fn map_file(size: u64, protection: u64, flags: u64, number: u64, offset: u64) -> i64 {
+pub fn map_file(at: u64, size: u64, protection: u64, flags: u64, number: u64, offset: u64) -> i64 {
     const SHARED: u64 = 1;
     const FIXED: u64 = 0x10;
     let is_private = flags & SHARED == 0;
     let (open, length) = match files::for_mapping(number, !is_private && protection & 2 != 0) { Ok(found) => found, Err(error) => return error };
     let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
-    if offset % PAGE != 0 || flags & 3 == 0 || flags & FIXED != 0 { return EINVAL; }
+    if offset % PAGE != 0 || flags & 3 == 0 { return EINVAL; }
+    // What goes over other memory, or what may be a library, is a copy that can be changed.
+    if is_private && let Some(whole) = Whole::of(&open, length as u64) && (flags & FIXED != 0 || whole.starts_with(b"\x7fELF") || protection & 4 != 0) {
+        return map_copy((flags & FIXED != 0).then_some(at), size, protection, &whole, offset, &open);
+    }
+    if flags & FIXED != 0 { return ENOMEM; }
     // The program may map more than the file has, and then can't touch the rest. Linux shows what the file grows by.
     let there = ((length as u64).saturating_sub(offset).div_ceil(PAGE) * PAGE).min(size);
     // Windows wants to start at a whole step of the file.
@@ -396,6 +463,73 @@ pub fn map_file(size: u64, protection: u64, flags: u64, number: u64, offset: u64
     // The size mustn't pass the file's end. Windows fills the last page up by itself.
     let shown = if there == 0 { 0 } else { part.min(length as u64 - (offset - before)) };
     add_view(FileView { base: 0, at: before, size, there, left: vec![], is_private, open: Some(open), section: 0, offset: offset - before, shown }, protection)
+}
+
+/// All of a file, to read from.
+struct Whole { at: *const u8, size: usize }
+
+impl Whole {
+    fn of(open: &Open, size: u64) -> Option<Whole> {
+        const MAY_READ: u32 = 4;
+        if size == 0 { return Some(Whole { at: std::ptr::NonNull::dangling().as_ptr(), size: 0 }); }
+        unsafe {
+            let section = CreateFileMappingW(files::handle_of(open), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+            let at = if section == 0 { std::ptr::null_mut() } else { MapViewOfFile(section, MAY_READ, 0, 0, 0) };
+            if section != 0 { CloseHandle(section); }
+            (!at.is_null()).then_some(Whole { at: at.cast(), size: size as usize })
+        }
+    }
+}
+
+impl std::ops::Deref for Whole { type Target = [u8]; fn deref(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.at, self.size) } } }
+impl Drop for Whole { fn drop(&mut self) { if self.size != 0 { unsafe { UnmapViewOfFile(self.at.cast()) }; } } }
+
+/// Copies a part of a file into memory, over what is at `at` or anywhere. `ld.so` puts libraries together from such
+/// parts. If it's code, it is rewritten before it can run.
+fn map_copy(at: Option<u64>, size: u64, protection: u64, file: &[u8], offset: u64, open: &Open) -> i64 {
+    let to = {
+        let mut arena = ARENA.lock().unwrap();
+        match at {
+            Some(at) if at % PAGE != 0 => return EINVAL,
+            Some(at) => {
+                let Some(parts) = arena.parts(at, size).filter(|parts| !parts.iter().any(|p| arena.view_at(p.0).is_some())) else { return ENOMEM };
+                if arena.is_used(at, size) && arena.sleeping(at, size)[0].is_empty() {
+                    for (at, size) in parts {
+                        arena.forget_code(at, size);
+                        if !arena.set_rights(at, size, PAGE_READWRITE) { return ENOMEM; }
+                    }
+                } else if !arena.renew(&parts, PAGE_READWRITE) { return ENOMEM; }
+                at
+            }
+            None => match arena.take(size) { Some(at) => at, None => return ENOMEM },
+        }
+    };
+    let from = file.get(usize::try_from(offset).unwrap_or(usize::MAX)..).unwrap_or_default();
+    let from = &from[..from.len().min(size as usize)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(from.as_ptr(), to as *mut u8, from.len());
+        if at.is_some() { std::ptr::write_bytes((to as *mut u8).add(from.len()), 0, size as usize - from.len()); }
+    }
+    if protection & 4 != 0 && file.starts_with(b"\x7fELF") {
+        let name = files::name_of(open);
+        if let Err(problem) = image::rewrite_mapped(file, &name, to, size, offset) {
+            eprintln!("rattle-win: {name} can't be used: {problem}");
+            return ENOMEM;
+        }
+    }
+    if protection & 7 != 3 { protect(to, size, protection); }
+    to as i64
+}
+
+/// New memory that a jump from this code can reach.
+pub fn beside(at: u64, size: u64, wanted: u64) -> Option<u64> {
+    const REACH: u64 = (1 << 31) - (1 << 20);
+    let mut arena = ARENA.lock().unwrap();
+    let (low, high) = ((at + size).saturating_sub(REACH).max(arena.start), (at + REACH).min(arena.end()));
+    let to = [at + size, low].into_iter().find_map(|from| rules::place(&arena.used, from, wanted, high))?;
+    if !arena.has_room(wanted) || !commit(to, wanted) { return None; }
+    arena.add(to, wanted);
+    Some(to)
 }
 
 /// Memory that stays the same for this program and for those that it starts with `fork`.
@@ -414,7 +548,7 @@ fn add_view(mut file: FileView, protection: u64) -> i64 {
     if !file.is_private { ANY_SHARED.store(true, Ordering::Relaxed); }
     (file.base, file.at, file.left) = (base, at, vec![(at, at + size)]);
     ARENA.lock().unwrap().files.push(file);
-    if protection & 3 != 3 || protection & 4 != 0 { protect(at, size, protection); }
+    if protection & 7 != 3 { protect(at, size, protection); }
     at as i64
 }
 
@@ -454,13 +588,12 @@ pub fn map_over(at: u64, size: u64, protection: u64) -> i64 {
     let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
     let mut arena = ARENA.lock().unwrap();
     if at % PAGE != 0 { return EINVAL; }
-    if !arena.in_range(at, size) { return ENOMEM; }
-    arena.free(&[(at, size)]);
-    if !arena.has_room(size) || !commit(at, size) { return ENOMEM; }
-    arena.add(at, size);
-    drop(arena);
-    if protection & 3 != 3 { protect(at, size, protection); }
-    at as i64
+    let Some(parts) = arena.parts(at, size) else {
+        drop(arena);
+        return match map_at(at, size, protection) { EEXIST => ENOMEM, done => done };
+    };
+    if parts.iter().any(|p| arena.view_at(p.0).is_some()) { return ENOMEM; }
+    if arena.renew(&parts, rights(protection)) { at as i64 } else { ENOMEM }
 }
 
 /// `MAP_FIXED_NOREPLACE`: memory at this address, or none. Rattle's proof checker grows its tables like this when memory
@@ -471,16 +604,14 @@ pub fn map_at(at: u64, size: u64, protection: u64) -> i64 {
     let mut arena = ARENA.lock().unwrap();
     // Windows can't reserve this, and a program has to be ready for an address that is taken.
     if at % STEP != 0 || size % STEP != 0 || at.checked_add(size).is_none() { return EEXIST; }
-    if !arena.has_room(size) { return ENOMEM; }
+    if protection != 0 && !arena.has_room(size) { return ENOMEM; }
     if unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_RESERVE, PAGE_READWRITE) }.is_null() { return EEXIST; }
-    if !commit(at, size) {
+    arena.placed.insert(at, size);
+    if !arena.renew(&[(at, size)], rights(protection)) {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        arena.placed.remove(&at);
         return ENOMEM;
     }
-    arena.placed.insert(at, size);
-    arena.add(at, size);
-    drop(arena);
-    if protection & 3 != 3 { protect(at, size, protection); }
     at as i64
 }
 
@@ -505,6 +636,7 @@ pub fn remap(at: u64, old: u64, new: u64, may_move: bool) -> i64 {
         }
         return at as i64;
     }
+    if !arena.sleeping(at, old)[0].is_empty() { return ENOMEM; }
     if arena.in_range(at, old) && arena.has_room(new - old) {
         let (start, more) = (at + old, new - old);
         if arena.in_range(start, more) && rules::is_free(&arena.used, (start, start + more)) && commit(start, more) {
@@ -527,8 +659,19 @@ pub fn advise(at: u64, size: u64, advice: u64) -> i64 {
     if arena.file_at(at).is_some() { return 0; }
     let Some(parts) = arena.parts(at, size) else { return EINVAL };
     if !arena.is_used(at, size) { return ENOMEM; }
-    for (at, size) in parts {
+    for (at, end) in parts.into_iter().flat_map(|(at, size)| arena.sleeping(at, size)[1].clone()) {
+        let size = end - at;
+        // The contents go, and the rights stay. Compilers inside of programs count on that.
+        let (mut rights, mut next) = (vec![], at);
+        while next < at + size {
+            let mut info = MemoryInfo::default();
+            if unsafe { VirtualQuery(next as *const _, &mut info, size_of::<MemoryInfo>()) } == 0 { break; }
+            let end = (info.at + info.size).min(at + size);
+            if info.state == MEM_COMMIT && info.rights != PAGE_READWRITE { rights.push((next, end - next, info.rights)); }
+            next = end;
+        }
         if !arena.clear(at, size) { return ENOMEM; }
+        for (at, size, rights) in rights { unsafe { VirtualProtect(at as *mut _, size as usize, rights, &mut 0) }; }
     }
     0
 }
@@ -539,6 +682,40 @@ mod tests {
 
     /// Both tests count all memory.
     static ALONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn what_sleeps_costs_nothing_until_it_gets_rights() {
+        let _alone = ALONE.lock().unwrap();
+        let (before, huge) = (taken(), 1 << 40);
+        let at = map(huge, 0) as u64;
+        assert!(at as i64 > 0 && taken() == before);
+        // Some of it wakes up, in two ways, and the rest still sleeps.
+        assert_eq!(protect(at + 16 * PAGE, 4 * PAGE, 3), 0);
+        assert_eq!(map_over(at + 20 * PAGE, 2 * PAGE, 3) as u64, at + 20 * PAGE);
+        unsafe { ((at + 19 * PAGE) as *mut u64).write(7) };
+        assert_eq!(taken(), before + 6 * PAGE);
+        // Its content stays when it loses its rights for a while, and goes when it's mapped anew.
+        assert_eq!((protect(at, 64 * PAGE, 0), protect(at + 19 * PAGE, PAGE, 1)), (0, 0));
+        assert_eq!(unsafe { ((at + 19 * PAGE) as *const u64).read() }, 7);
+        assert_eq!(map_over(at + 19 * PAGE, PAGE, 0) as u64, at + 19 * PAGE);
+        assert_eq!(taken(), before + 5 * PAGE);
+        assert_eq!((unmap(at, huge), taken()), (0, before));
+    }
+
+    #[test]
+    fn memory_at_a_chosen_address_can_be_replaced_in_parts() {
+        let _alone = ALONE.lock().unwrap();
+        let (before, size) = (taken(), 64 * STEP);
+        let Some(at) = (1..100).map(|n| n << 32).find(|&at| map_at(at, size, 0) as u64 == at) else { panic!("no address is free") };
+        assert_eq!(map_over(at + STEP, 2 * STEP, 3) as u64, at + STEP);
+        unsafe { ((at + STEP) as *mut u64).write(7) };
+        assert_eq!(map_over(at, size, 0) as u64, at);
+        assert_eq!(taken(), before);
+        assert_eq!(map_over(at + STEP, PAGE, 3) as u64, at + STEP);
+        assert_eq!(unsafe { ((at + STEP) as *const u64).read() }, 0);
+        assert_eq!((unmap(at, size), taken()), (0, before));
+        assert_eq!(protect(at, PAGE, 1), ENOMEM);
+    }
 
     #[test]
     fn reservations_count_and_are_limited() {

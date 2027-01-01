@@ -1,57 +1,60 @@
 //! What programs ask Linux about the computer, about themselves and about the network, in files and in calls.
 
 use crate::events::{IN, OUT, Object, Turn};
-use crate::{calls::put, memory, shared::Pass, win::*};
+use crate::{calls::put, files, shared::Pass, tree, win::*};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{LazyLock, OnceLock};
 
-/// The user and the group that everything belongs to.
-pub const USER: u32 = 1000;
+/// The user and the group that the program runs as: the real one, the one that counts, and one that it may go back to.
+/// Everything belongs to one user. In a Linux tree that is root, as everywhere where such trees are unpacked.
+static IDS: LazyLock<[[AtomicU32; 3]; 2]> = LazyLock::new(|| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(owner()[0]))));
+
+pub fn owner() -> [u32; 2] { [if tree::root().is_some() { 0 } else { 1000 }; 2] }
+
+pub fn ids(of_group: bool) -> [u32; 3] { std::array::from_fn(|n| IDS[of_group as usize][n].load(SeqCst)) }
+
+pub fn set_ids(all: [[u32; 3]; 2]) { for (to, from) in IDS.iter().flatten().zip(all.iter().flatten()) { to.store(*from, SeqCst); } }
+
+/// Lets the program run as somebody else, where -1 means no change. Only root may become anybody.
+pub fn become_one(of_group: bool, wanted: [u64; 3], sets_all_for_root: bool) -> i64 {
+    let (now, is_root) = (ids(of_group), ids(false)[1] == 0);
+    let wanted = wanted.map(|id| id as u32);
+    if !is_root && wanted.iter().any(|id| *id != u32::MAX && !now.contains(id)) { return -1; }
+    let all = if sets_all_for_root && !is_root { [u32::MAX, wanted[1], u32::MAX] } else { wanted };
+    for (to, id) in IDS[of_group as usize].iter().zip(all) { if id != u32::MAX { to.store(id, SeqCst); } }
+    0
+}
+
+/// `chown`. Windows has other users than Linux, so this only says whether Linux would let the program.
+pub unsafe fn give_away(call: u64, [a, b, c, d, e]: [u64; 5]) -> i64 {
+    const NOT_THROUGH_LINKS: u64 = 0x100;
+    const ITSELF: u64 = 0x1000;
+    let mut about = [0u8; 144];
+    let to = about.as_mut_ptr() as u64;
+    let found = unsafe { match call {
+        93 => files::fstat(a, to),
+        92 | 94 => files::stat(files::HERE, a, to, call == 92),
+        _ => files::stat_at(a, b, to, e & (NOT_THROUGH_LINKS | ITSELF)),
+    } };
+    if found < 0 { return found; }
+    let wanted = if call == 260 { [c, d] } else { [b, c] };
+    let is_allowed = ids(false)[1] == 0 || wanted.iter().zip([false, true]).all(|(&id, of_group)| id as u32 == u32::MAX || ids(of_group)[1] == id as u32);
+    if is_allowed { 0 } else { -1 }
+}
 
 /// The program that is running, which Linux calls `/proc/self/exe`.
 pub static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn program() -> String { PROGRAM.get().map_or(String::new(), |p| p.to_string_lossy().into_owned()) }
 
-fn computer() -> String { std::env::var("COMPUTERNAME").map_or("windows".into(), |n| n.to_lowercase()) }
-
-/// What such a file says, if it's one of those that can be answered.
-pub fn text(name: &str) -> Option<String> {
-    if !name.starts_with("/proc/") && !name.starts_with("/etc/") { return None; }
-    let mut memory = MemoryStatus { length: size_of::<MemoryStatus>() as u32, ..Default::default() };
-    let mut own = MemoryUse { length: size_of::<MemoryUse>() as u32, ..Default::default() };
-    unsafe {
-        GlobalMemoryStatusEx(&mut memory);
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.length);
-    }
-    let line = |name: &str, bytes: u64| format!("{:<16}{:>8} kB\n", format!("{name}:"), bytes / 1024);
-    Some(match name {
-        "/proc/meminfo" => line("MemTotal", memory.total) + &line("MemFree", memory.free) + &line("MemAvailable", memory.free),
-        "/proc/self/status" => line("VmSize", memory::taken()) + &line("VmHWM", own.most as u64) + &line("VmRSS", own.now as u64),
-        "/proc/self/limits" => {
-            let line = |name: &str, soft: &str, hard: &str| format!("{name:<26}{soft:<21}{hard:<21}{:<10}\n", "bytes");
-            let most = memory::LIMIT.to_string();
-            format!("{:<26}{:<21}{:<21}{:<10}\n", "Limit", "Soft Limit", "Hard Limit", "Units")
-                + &line("Max data size", "unlimited", "unlimited")
-                + &line("Max stack size", &(*crate::STACK_BYTES).to_string(), "unlimited")
-                + &line("Max address space", &most, &most)
-        }
-        "/proc/uptime" => { let ms = unsafe { GetTickCount64() }; format!("{0}.{1:02} {0}.{1:02}\n", ms / 1000, ms % 1000 / 10) }
-        "/etc/hostname" => computer() + "\n",
-        "/etc/resolv.conf" => name_servers(&adapters()).iter().map(|server| format!("nameserver {server}\n")).collect(),
-        "/etc/hosts" => {
-            let own = std::env::var("SystemRoot").ok().and_then(|root| std::fs::read(format!("{root}\\System32\\drivers\\etc\\hosts")).ok());
-            format!("127.0.0.1 localhost\n::1 localhost\n{}", String::from_utf8_lossy(&own.unwrap_or_default()).replace('\r', ""))
-        }
-        _ => return None,
-    })
-}
+pub fn computer() -> String { std::env::var("COMPUTERNAME").map_or("windows".into(), |n| n.to_lowercase()) }
 
 /// A way out of this computer: how soon Windows takes it, and who it asks for names there.
-struct Adapter { order: (bool, u32), servers: Vec<IpAddr> }
+pub struct Adapter { order: (bool, u32), servers: Vec<IpAddr> }
 
-fn adapters() -> Vec<Adapter> {
+pub fn adapters() -> Vec<Adapter> {
     const SKIP_ADDRESSES: u32 = 1 | 2 | 4;
     const WITH_GATEWAYS: u32 = 0x80;
     const OVERFLOW: u32 = 111;
@@ -88,7 +91,7 @@ fn adapters() -> Vec<Adapter> {
 
 /// Linux takes at most three. Windows lists some IPv6 addresses for every network that nobody answers at, and those
 /// that only work together with the number of an adapter.
-fn name_servers(adapters: &[Adapter]) -> Vec<IpAddr> {
+pub fn name_servers(adapters: &[Adapter]) -> Vec<IpAddr> {
     let mut sorted: Vec<&Adapter> = adapters.iter().collect();
     sorted.sort_by_key(|a| a.order);
     let mut all: Vec<IpAddr> = vec![];
@@ -131,8 +134,11 @@ impl Object for Device {
     }
 }
 
+/// The version of Linux whose calls these are, and ours.
+pub const RELEASE: &str = concat!("6.1.0-rattle-win-", env!("CARGO_PKG_VERSION"));
+
 pub unsafe fn name(to: u64) -> i64 {
-    let fields = ["Linux", &computer(), concat!("6.1.0-rattle-win-", env!("CARGO_PKG_VERSION")), "#1 on Windows", "x86_64", "(none)"];
+    let fields = ["Linux", &computer(), RELEASE, "#1 on Windows", "x86_64", "(none)"];
     for (index, field) in fields.into_iter().enumerate() {
         let mut text = [0u8; 65];
         let size = field.len().min(64);
@@ -143,7 +149,7 @@ pub unsafe fn name(to: u64) -> i64 {
 }
 
 /// The time that the program spent, in units of 100 ns: its own and Windows' for it.
-fn time_spent() -> [u64; 2] {
+pub fn time_spent() -> [u64; 2] {
     let (mut created, mut ended, mut kernel, mut user) = (0, 0, 0, 0);
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) };
     [user, kernel]
@@ -171,18 +177,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_is_reported_in_the_linux_form() {
-        let number = |file: &str, name: &str| -> u64 {
-            let text = text(file).unwrap();
-            let line = text.lines().find(|l| l.starts_with(name)).unwrap();
-            line.strip_prefix(name).unwrap().trim().strip_suffix(" kB").unwrap().parse().unwrap()
-        };
-        let (total, free, own) = (number("/proc/meminfo", "MemTotal:"), number("/proc/meminfo", "MemAvailable:"), number("/proc/self/status", "VmRSS:"));
-        assert!(0 < own && own < total && free <= total);
-        assert!(text("/proc/self/maps").is_none());
-    }
-
-    #[test]
     fn name_servers_come_from_the_adapter_that_windows_prefers() {
         let adapter = |order, servers: &[&str]| Adapter { order, servers: servers.iter().map(|s| s.parse().unwrap()).collect() };
         let all = [
@@ -191,8 +185,5 @@ mod tests {
             adapter((false, 20), &["fe80::1", "192.168.1.1", "2606:4700:4700::1111"]),
         ];
         assert_eq!(name_servers(&all).iter().map(|s| s.to_string()).collect::<Vec<_>>(), ["192.168.1.1", "2606:4700:4700::1111", "1.1.1.1"]);
-        // This computer's own have to be readable too.
-        assert!(text("/etc/resolv.conf").unwrap().lines().all(|l| l.strip_prefix("nameserver ").is_some_and(|a| a.parse::<IpAddr>().is_ok())));
-        assert!(text("/etc/hosts").unwrap().starts_with("127.0.0.1 localhost\n"));
     }
 }

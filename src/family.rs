@@ -17,7 +17,7 @@ use crate::events::{self, EINVAL, Object, Turn};
 use crate::files::{self, Giving, Open, Receiver, Table, What};
 use crate::shared::{self, Pass, Process, Shared, State, pass};
 use crate::signals::{self, Info, Sender};
-use crate::{image, memory, system, win::*};
+use crate::{image, memory, system, tree, win::*};
 use std::ffi::{CStr, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -129,7 +129,7 @@ fn about_end(number: u32, status: u32) -> Info {
     const ENDED: i32 = 1;
     const KILLED: i32 = 2;
     let (code, value) = if status & 0x7f == 0 { (ENDED, status >> 8) } else { (KILLED, status & 0x7f) };
-    Info { signal: signals::CHILD, code, more: [number as u64 | (system::USER as u64) << 32, value as u64, 0, 0] }
+    Info { signal: signals::CHILD, code, more: [number as u64 | (system::ids(false)[0] as u64) << 32, value as u64, 0, 0] }
 }
 
 /// This program ends now, in this way.
@@ -372,10 +372,11 @@ struct Birth {
     files: files::Given,
     signals: signals::Given,
     umask: u32,
+    ids: [[u32; 3]; 2],
     copy: Option<Copied>,
     program: Option<Program>,
 }
-pass!(Birth { number, has_seat, files, signals, umask, copy, program });
+pass!(Birth { number, has_seat, files, signals, umask, ids, copy, program });
 
 struct Copied { parent: u64, context: context::Given, memory: memory::Given, image: image::Given, program: String, number_to: u64 }
 pass!(Copied { parent, context, memory, image, program, number_to });
@@ -438,6 +439,7 @@ const CANT_LOAD: u32 = 126;
 pub fn born() {
     if std::env::var_os(BIRTH).is_none() { return; }
     unsafe { std::env::remove_var(BIRTH) };
+    tree::start();
     let id = std::process::id();
     let text = unsafe {
         let section = CreateFileMappingW(INVALID, std::ptr::null(), PAGE_READWRITE, 0, 8, shared::name(&format!("birth-{id}")).as_ptr());
@@ -450,10 +452,11 @@ pub fn born() {
     };
     // Without that, nobody started this one for it.
     if text.is_empty() { std::process::exit(CANT_LOAD as i32); }
-    let Birth { number, has_seat, files, signals, umask, copy, program } = Pass::take(&mut &text[..]);
+    let Birth { number, has_seat, files, signals, umask, ids, copy, program } = Pass::take(&mut &text[..]);
     drop(text);
     NUMBER.store(number, SeqCst);
     crate::calls::UMASK.store(umask, SeqCst);
+    system::set_ids(ids);
     crate::prepare();
     // Linux programs that run each other expect that nothing of this fails, and the parent says so if it does.
     let fails = |what: &str| -> ! { eprintln!("rattle-win: {what}"); unsafe { ExitProcess(CANT_LOAD) } };
@@ -476,7 +479,7 @@ pub fn born() {
             (_, Some(Program { path, args, env })) => {
                 let _ = system::PROGRAM.set(path.clone().into());
                 let loaded = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|file| image::load(&file));
-                let stack = loaded.and_then(|image| Ok((image.entry, image::make_stack(&image, &args, &env, *crate::STACK_BYTES)?)));
+                let stack = loaded.and_then(|image| Ok((image.start, image::make_stack(&image, &args, &env, *crate::STACK_BYTES)?)));
                 match stack { Ok((entry, stack)) => Context::new(entry, stack), Err(problem) => fails(&format!("{path}: {problem}")) }
             }
             _ => fails("there is nothing to run"),
@@ -507,7 +510,7 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), to.handle, &mut parent, MAY_READ, 0, 0) };
         let copy = Copied { parent: parent as u64, context: registers, memory, image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
         its_seat = Some(new_seat(to, parent_group, parent_session, true));
-        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), copy: Some(copy), program: None })
+        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: Some(copy), program: None })
     });
     drop(held);
     match started {
@@ -564,7 +567,15 @@ fn in_path(name: &str) -> Option<PathBuf> {
 pub fn variables() -> Vec<Vec<u8>> {
     let all: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| !k.starts_with('=')).collect();
     let of = |name: &str| std::env::var(name).ok();
-    let mut text: Vec<String> = all.iter().map(|(name, value)| if name.eq_ignore_ascii_case("PATH") { format!("PATH={}", linux_path(value)) } else { format!("{name}={value}") }).collect();
+    let mut text: Vec<String> = all.iter().map(|(name, value)| if name.eq_ignore_ascii_case("PATH") { format!("PATH={}{}", if tree::root().is_some() { format!("{OWN_PATH}:") } else { String::new() }, linux_path(value)) } else { format!("{name}={value}") }).collect();
+    if tree::root().is_some() {
+        // A Linux system has a home and users of its own.
+        let own = ["HOME=/root", "USER=root", "LOGNAME=root", "LANG=C.UTF-8", "SHELL=/bin/sh"];
+        text.retain(|one| !own.iter().any(|o| one.split('=').next() == o.split('=').next()) && !one.starts_with(tree::VARIABLE) && !one.starts_with("PWD=") && !one.starts_with("OLDPWD="));
+        text.extend(own.map(String::from));
+        if of("TERM").is_none() { text.push("TERM=xterm-256color".into()); }
+        return text.into_iter().map(String::into_bytes).collect();
+    }
     for (name, value) in [("HOME", of("USERPROFILE").map(|home| files::linux_name(&home))), ("USER", of("USERNAME")), ("TERM", Some("xterm-256color".into()))] {
         if of(name).is_none() && let Some(value) = value { text.push(format!("{name}={value}")); }
     }
@@ -578,20 +589,36 @@ fn windows_path(path: &str) -> String {
     path.split(':').filter(|p| !p.is_empty()).filter_map(folder).collect::<Vec<_>>().join(";")
 }
 
+/// Finds a program of a Linux system by its name, as a shell in there would.
+pub fn locate(args: &[String]) -> Result<(PathBuf, Vec<Vec<u8>>), String> {
+    let name = &args[0];
+    let paths = if name.contains('/') { vec![name.clone()] } else { OWN_PATH.split(':').map(|folder| format!("{folder}/{name}")).collect() };
+    let found = paths.iter().find(|path| files::resolve(path).is_ok_and(|p| p.is_file())).ok_or_else(|| format!("there is no program {name} in this Linux system"))?;
+    match find(found, files::resolve(found), args.iter().map(|a| a.clone().into_bytes()).collect(), 0) {
+        Ok(Target::Linux(path, args)) => Ok((path, args)),
+        _ => Err(format!("{name} isn't a Linux program")),
+    }
+}
+
+/// Where the programs of a Linux system are.
+const OWN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Finds the program behind a name, and how to run it.
 fn find(name: &str, path: Result<PathBuf, i64>, args: Vec<Vec<u8>>, depth: u32) -> Result<Target, i64> {
     const SHELLS: [&str; 6] = ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/dash", "/usr/bin/env"];
     let last = name.rsplit('/').next().unwrap_or(name);
-    if SHELLS.contains(&name) && !name.ends_with("env") && args.len() > 2 && args[1] == b"-c" {
+    let is_own = tree::root().is_some() && path.as_ref().is_ok_and(|p| p.is_file());
+    if !is_own && SHELLS.contains(&name) && !name.ends_with("env") && args.len() > 2 && args[1] == b"-c" {
         let text = if args[2] == b"--" { args.get(3) } else { args.get(2) };
         return Ok(Target::Shell(text.map_or(String::new(), |t| String::from_utf8_lossy(t).into_owned())));
     }
-    if name.ends_with("/env") && SHELLS.contains(&name) && args.len() > 1 {
+    if !is_own && name.ends_with("/env") && SHELLS.contains(&name) && args.len() > 1 {
         let (program, args) = (String::from_utf8_lossy(&args[1]).into_owned(), args[1..].to_vec());
         return find(&program, in_path(&program).ok_or(ENOENT), args, depth);
     }
-    let found = path.ok().and_then(|p| if p.is_dir() { Some(p) } else { with_ending(&p) });
-    let is_lost = || name.rsplit_once('/').is_some_and(|(folder, _)| ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"].contains(&folder));
+    // In a Linux system every name means just what it says. Elsewhere, Windows' programs stand in for those of Linux.
+    let found = path.ok().and_then(|p| if p.is_dir() || is_own { Some(p) } else if tree::has(&p.to_string_lossy()) { None } else { with_ending(&p) });
+    let is_lost = || tree::root().is_none() && name.rsplit_once('/').is_some_and(|(folder, _)| ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"].contains(&folder));
     let (found, called) = match found {
         Some(found) => (found, name.to_string()),
         None if is_lost() => { let found = in_path(last).ok_or(ENOENT)?; let called = found.to_string_lossy().into_owned(); (found, called) }
@@ -639,7 +666,7 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
         let giving = Giving::new(to);
         match &its_seat { None => its_seat = Some(new_seat(to, group, session, false)), Some(seat) => { seat.give(to.process, [1, 0]); } }
         let program = Program { path: path.to_string_lossy().into_owned(), args, env };
-        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), copy: None, program: Some(program) })
+        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: None, program: Some(program) })
     });
     drop(table);
     match started {

@@ -369,6 +369,7 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
         let fault = signals::fault(code, *rip, how, address);
         if let Some(fault) = fault.filter(|f| signals::hears(f.info.signal)) {
             (*context).take(registers);
+            if crate::calls::is_traced() { eprintln!("[{} fault {code:#x} at {}, address {address:#x}]", GetCurrentThreadId(), image::place_of(*rip)); }
             // Linux says where the next instruction is, and Windows where this one.
             if code == BREAKPOINT { (*context).rip += 1; }
             (*context).fault = Some(fault);
@@ -431,6 +432,6 @@ extern "C" fn crashed(code: u32, rip: u64) -> ! {
         0xc000_008d..=0xc000_0095 => (136, "the program divided by zero, or did something similar"),
         _ => (134, "the program crashed"),
     };
-    eprintln!("rattle-win: {what} (at {:#x}, Windows code {code:#x})", crate::image::offset(rip));
+    eprintln!("rattle-win: {what} (at {}, Windows code {code:#x})", crate::image::place_of(rip));
     signals::end(status - 128)
 }

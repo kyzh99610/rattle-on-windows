@@ -16,7 +16,11 @@ rattle-win run [FOLDER] [-- ARGS]     the same, and run it
 rattle-win test [FOLDER] [-- WORD]    prove the #[test] functions and run them, or only those with WORD in their name
 rattle-win watch [FOLDER]             check again each time that you save a file
 rattle-win rattle ARGS                run Rattle's compiler itself
-rattle-win PROGRAM [ARGS]             run a static Linux program, whether Rattle's compiler made it or not
+rattle-win PROGRAM [ARGS]             run a Linux program, whether Rattle's compiler made it or not
+rattle-win setup alpine               download Alpine Linux, a small system with shared libraries. Or `ubuntu`
+rattle-win alpine [PROGRAM ARGS]      run a program in there, or its shell. Or `ubuntu`
+rattle-win unpack ARCHIVE FOLDER      unpack another Linux system, such as one for containers
+rattle-win in FOLDER [PROGRAM ARGS]   run a program in there, or its shell
 rattle-win kill PID [SIGNAL]          send TERM or another signal to a running program that waits for it
 
   --release     with build and run: optimize fully, which takes longer
@@ -61,9 +65,11 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(0) }
         "--version" | "-V" => { println!("rattle-win {}", env!("CARGO_PKG_VERSION")); Ok(0) }
         "setup" if matches!(args.len(), 2 | 3) && args[1] == "zig" => setup::setup_zig(args.get(2).map(String::as_str)).map(|()| 0),
+        "setup" if matches!(args.len(), 2 | 3) && setup::tree_folder(&args[1]).is_some() => setup::setup_tree(&args[1], args.get(2).map(String::as_str)).map(|()| 0),
+        "unpack" if args.len() == 3 => crate::unpack::unpack(Path::new(&args[1]), Path::new(&args[2])).map(|count| { println!("{count} files. Now try:\n  rattle-win in {}", args[2]); 0 }),
         "setup" if args.len() < 3 => setup::setup(args.get(1).map(String::as_str)).map(|()| 0),
         "new" if args.len() == 2 => new(Path::new(&args[1])).map(|()| 0),
-        "setup" | "new" => Err(format!("too many or too few words\n\n{HELP}")),
+        "setup" | "new" | "unpack" => Err(format!("too many or too few words\n\n{HELP}")),
         "check" => request(args, "", false).and_then(|r| check(&r.folder)).map(|()| 0),
         "build" => request(args, "release unproved", false).and_then(|r| make(&r)).map(|exe| { println!("{}", exe.to_string_lossy().replace('/', "\\")); 0 }),
         "run" => request(args, "release unproved", true).and_then(|r| {
@@ -73,6 +79,8 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
         "test" => request(args, "unproved", true).and_then(|r| test(&r)),
         "watch" => request(args, "unproved", false).and_then(|r| watch(&r)),
         "rattle" => toolchain().and_then(|t| compiler(&t, None).args(&args[1..]).status().map_err(|e| e.to_string())).map(|s| s.code().unwrap_or(1)),
+        // Not for everyday use.
+        "places" if args.len() == 2 => std::fs::read(&args[1]).map_err(|e| e.to_string()).and_then(|file| crate::image::list_places(&file)).map(|all| { for (at, what) in all { println!("{at:x} {what}"); } 0 }),
         "kill" if matches!(args.len(), 2 | 3) => kill(&args[1], args.get(2).map_or("TERM", String::as_str)).map(|()| 0),
         _ => return None,
     })

@@ -150,6 +150,8 @@ unsafe extern "system" {
     pub fn GetProcessTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     pub fn GetCurrentProcessorNumber() -> u32;
     pub fn GetTickCount64() -> u64;
+    pub fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    pub fn GetLogicalDrives() -> u32;
     pub fn ExitProcess(code: u32) -> !;
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -221,6 +223,9 @@ unsafe extern "system" {
     pub fn NtCreateFile(h: *mut Handle, access: u32, about: *const ObjectAttributes, status: *mut [usize; 2], size: *const i64, attributes: u32, share: u32, how: u32, options: u32, more: *const c_void, count: u32) -> i32;
     pub fn NtDeviceIoControlFile(h: Handle, event: Handle, run: usize, with: usize, status: *mut [usize; 2], what: u32, from: *const c_void, size: u32, to: *mut c_void, room: u32) -> i32;
     pub fn NtCancelIoFileEx(h: Handle, which: *const [usize; 2], status: *mut [usize; 2]) -> i32;
+    pub fn NtQueryInformationFile(h: Handle, status: *mut [u64; 2], to: *mut c_void, size: u32, what: u32) -> i32;
+    pub fn NtSetInformationFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32, what: u32) -> i32;
+    pub fn NtSetEaFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32) -> i32;
 }
 
 #[link(name = "iphlpapi", kind = "raw-dylib")]

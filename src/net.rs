@@ -529,6 +529,32 @@ pub unsafe fn receive_message(number: u64, message: u64, flags: u64) -> i64 {
 }
 
 /// Linux's `FIONBIO`.
+/// Sends or receives several messages at once. Returns how many, unless the first one failed already.
+pub unsafe fn many(count: u64, messages: u64, one: impl Fn(u64, bool) -> i64) -> i64 {
+    const SIZE: u64 = 64;
+    const MOST: u64 = 1024;
+    for n in 0..count.min(MOST) {
+        let at = messages + n * SIZE;
+        let done = one(at, n == 0);
+        if done < 0 { return if n == 0 { done } else { n as i64 }; }
+        unsafe { put(at + 56, done as u32) };
+    }
+    count.min(MOST) as i64
+}
+
+pub unsafe fn receive_many(number: u64, messages: u64, count: u64, flags: u64, timeout: u64) -> i64 {
+    const WAIT_FOR_ONE: u64 = 0x1_0000;
+    unsafe {
+        let end = match events::after_span(timeout) { Ok(end) => end, Err(error) => return error };
+        many(count, messages, |at, is_first| {
+            // Linux looks at the time only after each message.
+            let is_late = !is_first && end.is_some_and(|end| std::time::Instant::now() >= end);
+            if is_late { return -11; }
+            receive_message(number, at, flags & !WAIT_FOR_ONE | if !is_first && flags & WAIT_FOR_ONE != 0 { DONT_WAIT } else { 0 })
+        })
+    }
+}
+
 pub unsafe fn set_blocking(number: u64, value: u64) -> i64 {
     unsafe { result(ioctlsocket(socket!(number).handle, 0x8004_667eu32 as i32, &mut (get::<u32>(value) != 0).into())) }
 }
@@ -603,7 +629,7 @@ fn option(level: u64, name: u64) -> Option<(i32, i32)> {
 
 /// Windows already lets a server reuse its port, and its own option means something else. An acknowledgement that
 /// goes out at once isn't for the program to choose. Both are remembered only.
-fn is_remembered(level: u64, name: u64) -> bool { matches!((level, name), (1, 2 | 15) | (6, 12)) }
+fn is_remembered(level: u64, name: u64) -> bool { matches!((level, name), (1, 2 | 15) | (6, 12) | (0, 10 | 11) | (41, 23 | 25)) }
 
 const NO_SUCH_OPTION: i64 = -92;
 
