@@ -324,13 +324,13 @@ pub fn actions() -> Actions { *ACTIONS.lock().unwrap() }
 pub struct Given { actions: Actions, mask: u64 }
 pass!(Given { actions, mask });
 
-/// Another program doesn't have the handlers of this one, be it in its place or in that of the child that it plays.
-pub fn give(another: Option<Option<&family::Newborn>>) -> Given {
-    let (mut actions, mask) = match another.flatten() {
+/// Another program doesn't have the handlers of this one. A copy does.
+pub fn give(is_another: bool) -> Given {
+    let (mut actions, mask) = match family::acting() {
         Some(child) => (*child.actions.lock().unwrap(), child.mask.load(SeqCst)),
         None => (actions(), me().map_or(0, Thread::mask)),
     };
-    if another.is_some() { for action in &mut actions { if action.handler > 1 { *action = Action::default(); } } }
+    if is_another { for action in &mut actions { if action.handler > 1 { *action = Action::default(); } } }
     Given { actions, mask }
 }
 

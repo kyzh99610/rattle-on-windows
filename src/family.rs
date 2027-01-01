@@ -60,13 +60,30 @@ fn seat() -> &'static Arc<Shared<Seat>> {
 /// One that this program started. Another program of Windows has no seat.
 struct Child { number: u32, process: Process, handle: Handle, seat: Option<Arc<Shared<Seat>>>, group: u32, killed: Option<u32>, status: Option<u32> }
 
+impl Drop for Child { fn drop(&mut self) { if self.handle != 0 { unsafe { CloseHandle(self.handle) }; } } }
+
 static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 static CHANGED: Turn = Turn::new();
+
+/// The children of the program, or of the child that the thread plays.
+fn children() -> &'static Mutex<Vec<Child>> { acting().map_or(&CHILDREN, |child| &child.children) }
+
+/// Finds out which of them have ended since the last time.
+fn update(children: &mut Vec<Child>, gone: &[Process]) -> Vec<(u32, u32)> {
+    let mut ended = vec![];
+    for child in children.iter_mut().filter(|c| c.status.is_none()) {
+        let said = child.seat.as_ref().and_then(|seat| seat.lock().status);
+        let is_over = || gone.contains(&child.process) || child.handle != 0 && unsafe { WaitForSingleObject(child.handle, 0) } == 0;
+        child.status = said.or_else(|| is_over().then(|| child.killed.unwrap_or_else(|| status_of(child.handle))));
+        if let Some(status) = child.status { ended.push((child.number, status)); }
+    }
+    ended
+}
 
 fn add_child(number: u32, from: Receiver, seat: Option<Arc<Shared<Seat>>>, group: u32) {
     shared::watch(from.process);
     shared::listen();
-    CHILDREN.lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None });
+    children().lock().unwrap().push(Child { number, process: from.process, handle: from.handle, seat, group, killed: None, status: None });
     // It may have ended before it was in the list.
     look(&[]);
 }
@@ -87,17 +104,12 @@ fn status_of(handle: Handle) -> u32 {
 
 /// Something happened to other processes, or they changed what this one shares with them.
 pub fn look(gone: &[Process]) {
-    let mut ended = vec![];
-    {
+    let ended = {
         let mut children = CHILDREN.lock().unwrap();
-        for child in children.iter_mut().filter(|c| c.status.is_none()) {
-            let said = child.seat.as_ref().and_then(|seat| seat.lock().status);
-            let is_over = || gone.contains(&child.process) || child.handle != 0 && unsafe { WaitForSingleObject(child.handle, 0) } == 0;
-            child.status = said.or_else(|| is_over().then(|| child.killed.unwrap_or_else(|| status_of(child.handle))));
-            if let Some(status) = child.status { ended.push((child.number, status)); }
-        }
+        let ended = update(&mut children, gone);
         if !ended.is_empty() && signals::forgets_children() { children.retain(|c| c.status.is_none()); }
-    }
+        ended
+    };
     for (number, status) in ended {
         CHANGED.next();
         signals::post(about_end(number, status), None);
@@ -134,24 +146,23 @@ fn next_ended(wants: impl Fn(&Child) -> bool, waits: bool, keeps: bool) -> Resul
     loop {
         let seen = CHANGED.now();
         {
-            let mut children = CHILDREN.lock().unwrap();
+            let mut children = children().lock().unwrap();
+            if acting().is_some() { update(&mut children, &[]); }
             if let Some(at) = children.iter().position(|c| wants(c) && c.status.is_some()) {
                 let child = &children[at];
                 let (mut other, mut kernel, mut user) = ([0u64; 2], 0, 0);
                 let [created, ended] = &mut other;
                 unsafe { GetProcessTimes(child.handle, created, ended, &mut kernel, &mut user) };
                 let found = (child.number, child.status.unwrap_or(0), [user, kernel]);
-                if !keeps {
-                    let child = children.remove(at);
-                    if child.handle != 0 { unsafe { CloseHandle(child.handle) }; }
-                }
+                if !keeps { children.remove(at); }
                 return Ok(Some(found));
             }
             if !children.iter().any(&wants) { return Err(ECHILD); }
         }
         if !waits { return Ok(None); }
         if signals::interrupts() { return Err(signals::RESTARTS); }
-        CHANGED.wait(seen, None);
+        // Nobody else looks after the children of a child.
+        CHANGED.wait(seen, acting().map(|_| Instant::now() + Duration::from_millis(5)));
     }
 }
 
@@ -206,7 +217,7 @@ pub fn parent() -> i64 { if acting().is_some() { number() as i64 } else { SEAT.g
 /// What another program says of itself, if this finds it.
 fn ask<T>(which: u32, run: impl Fn(&mut Seat) -> T) -> Option<T> {
     if which == 0 || which == number() { return Some(run(&mut seat().lock())); }
-    let known = CHILDREN.lock().unwrap().iter().find(|c| c.number == which).and_then(|c| c.seat.clone());
+    let known = children().lock().unwrap().iter().find(|c| c.number == which).and_then(|c| c.seat.clone());
     Some(run(&mut known.or_else(|| Shared::open(seat_of(which)))?.lock()))
 }
 
@@ -245,7 +256,7 @@ pub fn kill(to: i32, signal: u64) -> i64 {
     if to > 0 { return send(to as u32, info); }
     let (own, group) = (own_group(), to.unsigned_abs());
     let group = if group == 0 { own } else { group };
-    let members: Vec<u32> = CHILDREN.lock().unwrap().iter().filter(|c| is_in(c, group)).map(|c| c.number).collect();
+    let members: Vec<u32> = children().lock().unwrap().iter().filter(|c| is_in(c, group)).map(|c| c.number).collect();
     let mut result = if members.is_empty() { ESRCH } else { 0 };
     for number in members { send(number, info); }
     if group == own { result = signals::raise(signal, Sender::Process, None); }
@@ -256,7 +267,7 @@ pub fn kill(to: i32, signal: u64) -> i64 {
 pub fn send(to: u32, info: Info) -> i64 {
     const MOST_MAIL: usize = 200;
     let seat = {
-        let mut children = CHILDREN.lock().unwrap();
+        let mut children = children().lock().unwrap();
         match children.iter_mut().find(|c| c.number == to) {
             Some(child) if child.status.is_some() || info.signal == 0 => return 0,
             Some(child) => match &child.seat {
@@ -282,6 +293,9 @@ pub fn send(to: u32, info: Info) -> i64 {
 
 /// What the thread that plays a child has for itself, and the registers that it gets back as the parent.
 pub struct Newborn {
+    /// The child that the thread already played, if that one divides in turn.
+    outer: Option<Box<Newborn>>,
+    children: Mutex<Vec<Child>>,
     pub table: Mutex<Table>,
     pub folder: Mutex<Option<PathBuf>>,
     pub actions: Mutex<signals::Actions>,
@@ -303,13 +317,15 @@ pub unsafe fn divide(c: &mut Context, flags: u64, stack: u64, parent_to: u64, ch
     const SAME_MEMORY: u64 = 0x100;
     const SETS_POINTER: u64 = 0x8_0000;
     const TELLS_PARENT: u64 = 0x10_0000;
-    if c.newborn.is_some() { return EAGAIN; }
     let parent_to = if flags & TELLS_PARENT != 0 { parent_to } else { 0 };
     if flags & SAME_MEMORY == 0 { return unsafe { fork(c, flags, stack, parent_to, child_to, pointer) }; }
     let Some(thread) = signals::me() else { return EAGAIN };
-    let table = files::table().lock().unwrap().clone();
+    let (table, outer) = (files::table().lock().unwrap().clone(), c.newborn.take());
     let newborn = Newborn {
-        table: Mutex::new(table), folder: Mutex::default(), actions: Mutex::new(signals::actions()), mask: thread.mask().into(),
+        folder: Mutex::new(outer.as_ref().and_then(|child| child.folder.lock().unwrap().clone())),
+        actions: Mutex::new(outer.as_ref().map_or_else(signals::actions, |child| *child.actions.lock().unwrap())),
+        mask: outer.as_ref().map_or(thread.mask(), |child| child.mask.load(SeqCst)).into(),
+        outer, children: Mutex::default(), table: Mutex::new(table),
         group: SAME_GROUP.into(), has_session: 0.into(), parent: c.give(), parent_mask: thread.mask(), number_to: parent_to,
     };
     // The child's handlers would be the parent's, so nothing comes through until it's the parent again.
@@ -322,7 +338,8 @@ pub unsafe fn divide(c: &mut Context, flags: u64, stack: u64, parent_to: u64, ch
 
 /// The thread is the parent again, which hears the number of its child.
 fn become_parent(c: &mut Context, number: u32) -> i64 {
-    let Some(newborn) = c.newborn.take() else { return 0 };
+    let Some(mut newborn) = c.newborn.take() else { return 0 };
+    c.newborn = newborn.outer.take();
     c.restore(&newborn.parent);
     if newborn.number_to != 0 { unsafe { put(newborn.number_to, number) }; }
     if let Some(thread) = signals::me() { thread.set_mask(newborn.parent_mask); }
@@ -339,7 +356,7 @@ pub fn child_ends(c: &mut Context, code: u32) -> i64 {
     let (number, status) = (NUMBERS.fetch_add(4, SeqCst), (code & 0xff) << 8);
     let result = become_parent(c, number);
     if !signals::forgets_children() {
-        CHILDREN.lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status) });
+        children().lock().unwrap().push(Child { number, process: Process { id: number, started: 0 }, handle: 0, seat: None, group: own_group(), killed: None, status: Some(status) });
     }
     CHANGED.next();
     signals::post(about_end(number, status), None);
@@ -482,14 +499,15 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
     let (own, table, held) = (seat(), files::table().lock().unwrap().clone(), memory::hold());
     let (parent_group, parent_session) = { let own = own.lock(); (own.group, own.session) };
     let mut its_seat = None;
-    let started = start(&system::program(), None, |to| {
+    let folder = acting().and_then(|child| child.folder.lock().unwrap().clone());
+    let started = start(&system::program(), folder.as_deref(), |to| {
         let mut giving = Giving::new(to);
         let memory = memory::give(&held, &mut giving)?;
         let mut parent = 0;
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), to.handle, &mut parent, MAY_READ, 0, 0) };
         let copy = Copied { parent: parent as u64, context: registers, memory, image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
-        its_seat = Some(new_seat(to, parent_group, parent_session));
-        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(None), umask: crate::calls::UMASK.load(SeqCst), copy: Some(copy), program: None })
+        its_seat = Some(new_seat(to, parent_group, parent_session, true));
+        Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), copy: Some(copy), program: None })
     });
     drop(held);
     match started {
@@ -503,11 +521,13 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
     }
 }
 
-fn new_seat(to: &Receiver, group: u32, session: u32) -> Arc<Shared<Seat>> {
+fn new_seat(to: &Receiver, group: u32, session: u32, is_copy: bool) -> Arc<Shared<Seat>> {
     // It may want to send something to this one.
     seat();
     let id = to.process.id;
-    let seat = Seat { process: to.process, parent: number(), parent_process: Process::own(), group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, status: None, mail: vec![] };
+    // A child that the thread plays soon ends or becomes another process, and leaves its own children behind.
+    let (parent, parent_process) = if acting().is_some_and(|child| is_copy || child.outer.is_some()) { (1, Process { id: 1, started: 0 }) } else { (number(), Process::own()) };
+    let seat = Seat { process: to.process, parent, parent_process, group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, status: None, mail: vec![] };
     let seat = Shared::with_id(seat_of(id), seat, [1, 0]);
     seat.give(to.process, [1, 0]);
     seat
@@ -602,17 +622,17 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     let (number, mut its_seat) = if acting.is_some() { (0, None) } else { (number(), Some(seat().clone())) };
     let started = start(&text, folder.as_deref(), |to| {
         let giving = Giving::new(to);
-        match &its_seat { None => its_seat = Some(new_seat(to, group, session)), Some(seat) => { seat.give(to.process, [1, 0]); } }
+        match &its_seat { None => its_seat = Some(new_seat(to, group, session, false)), Some(seat) => { seat.give(to.process, [1, 0]); } }
         let program = Program { path: path.to_string_lossy().into_owned(), args, env };
-        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(Some(acting)), umask: crate::calls::UMASK.load(SeqCst), copy: None, program: Some(program) })
+        Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), copy: None, program: Some(program) })
     });
     drop(table);
     match started {
         Err(error) => error,
         Ok(to) if c.newborn.is_some() => {
-            let number = to.process.id;
+            let (number, result) = (to.process.id, become_parent(c, to.process.id));
             add_child(number, to, its_seat, group);
-            become_parent(c, number)
+            result
         }
         Ok(to) => stand_in(to.handle, vec![], true),
     }
@@ -722,8 +742,9 @@ fn run_on_windows(c: &mut Context, target: Target, env: &[Vec<u8>], table: &Tabl
     })).collect();
     if let Some(newborn) = c.newborn.as_deref() {
         let group = match newborn.group.load(SeqCst) { SAME_GROUP => own_group(), 0 => id, group => group };
+        let result = become_parent(c, id);
         add_child(id, Receiver { handle: own, process: Process::of(own, id) }, None, group);
-        return become_parent(c, id);
+        return result;
     }
     // If somebody ends this process, the program in its place has to end too. Those that it started may go on.
     unsafe {
