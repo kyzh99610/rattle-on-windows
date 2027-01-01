@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文 &nbsp; [![Release](https://img.shields.io/github/v/release/kyzh99610/rattle-on-windows?label=release&color=1f7338)](https://github.com/kyzh99610/rattle-on-windows/releases/latest) [![Checks](https://img.shields.io/github/actions/workflow/status/kyzh99610/rattle-on-windows/check.yml?branch=main&label=proves%20%26%20runs)](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1f7338)](LICENSE)
 
-[Rattle](https://github.com/anthropics/rattle) 是一门类似 Rust 的语言，编译器会检查你为代码写的证明。Anthropic 只发布了 Linux 版，光是构建编译器就要四到六个小时。**在这里，只要下载 350 MB。我们从开始下载到第一个经过证明的程序在 Windows 上跑起来，用了 31 秒。**
+[Rattle](https://github.com/anthropics/rattle) 是一门类似 Rust 的语言，编译器会检查你为代码写的证明。Anthropic 只发布了 Linux 版，光是构建编译器就要四到六个小时。**在这里，只要下载 350 MB。我们从开始下载到第一个经过证明的程序在 Windows 上跑起来，用了 24 秒。**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark-zh.svg">
