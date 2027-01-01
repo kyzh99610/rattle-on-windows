@@ -102,7 +102,7 @@ $env:PATH = "$PWD\bin;$env:PATH"
   <img src="docs/shell-light.svg" width="880" alt="A session in BusyBox's shell on Windows. uname -sm prints Linux x86_64, cmd.exe /c ver prints the version of Windows, the numbers from 1 to 1000 add up to 500500, and where.exe finds cmd.exe.">
 </picture>
 
-In that shell, Linux and Windows programs work together, as in `cmd.exe /c ver | tail -n 1`. Line editing, Ctrl+C, `vi` and `less` work too.
+In that shell, Linux and Windows programs work together. Line editing, Ctrl+C, `vi` and `less` work too.
 
 We also tried jq, ripgrep, fd, fzf, hyperfine and Task, so programs in C, Rust and Go. To start a program takes about 6 ms. This is a side effect of what Rattle's C code needed, and not a replacement for WSL: programs that need shared libraries don't run, and [some things are missing](#what-it-doesnt-do).
 
@@ -125,7 +125,7 @@ jobs:
             test my-crate
 ```
 
-Each line under `run` is a command as above, without the `rattle-win`. Your repository needs a `.gitattributes` with `* text=auto eol=lf`, or Git on Windows changes the line ends and the proof checker refuses the files.
+Each line under `run` is one of the [commands](#commands), without the `rattle-win`. Your repository needs a `.gitattributes` with `* text=auto eol=lf`, or Git on Windows changes the line ends and the proof checker refuses the files.
 
 ## Commands
 

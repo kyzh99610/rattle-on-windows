@@ -102,7 +102,7 @@ $env:PATH = "$PWD\bin;$env:PATH"
   <img src="docs/shell-light-zh.svg" width="880" alt="在 Windows 上使用 BusyBox 的 shell。uname -sm 显示 Linux x86_64，cmd.exe /c ver 显示 Windows 的版本，1 到 1000 相加得 500500，where.exe 找到了 cmd.exe。">
 </picture>
 
-在这个 shell 里，Linux 程序和 Windows 程序可以混着用，例如 `cmd.exe /c ver | tail -n 1`。命令行编辑、Ctrl+C、`vi` 和 `less` 也都能用。
+在这个 shell 里，Linux 程序和 Windows 程序可以混着用。命令行编辑、Ctrl+C、`vi` 和 `less` 也都能用。
 
 我们还试过 jq、ripgrep、fd、fzf、hyperfine 和 Task，这些工具有用 C 写的，有用 Rust 写的，也有用 Go 写的。启动一个程序大约要 6 毫秒。这本来是为了 Rattle 里的 C 代码做的，顺带有了这个用处，并不能代替 WSL：依赖动态库的程序运行不了，[也还有些功能没做](#做不到的事)。
 
@@ -125,7 +125,7 @@ jobs:
             test my-crate
 ```
 
-`run` 下面每行一条命令，写法和上面一样，只是不用写 `rattle-win`。仓库里要有一个 `.gitattributes`，内容是 `* text=auto eol=lf`，不然 Git 在 Windows 上会改掉换行符，证明检查器就不收这些文件了。
+`run` 下面每行写一条[命令](#命令)，只是不用写 `rattle-win`。仓库里要有一个 `.gitattributes`，内容是 `* text=auto eol=lf`，不然 Git 在 Windows 上会改掉换行符，证明检查器就不收这些文件了。
 
 ## 命令
 
