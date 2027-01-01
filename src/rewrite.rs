@@ -41,7 +41,8 @@ const JUMP: usize = 5;
 /// No stub is longer than this.
 pub const STUB: usize = 128;
 
-fn touches_pointer(i: &Instruction) -> bool { i.segment_prefix() == Register::FS }
+/// Before a jump to an address that it has itself, the prefix means nothing.
+fn touches_pointer(i: &Instruction) -> bool { i.segment_prefix() == Register::FS && i.op0_kind() != OpKind::NearBranch64 }
 
 fn is_movable(i: &Instruction) -> bool {
     i.flow_control() == FlowControl::Next && !touches_pointer(i) && i.mnemonic() != Mnemonic::Syscall && !i.is_invalid()
@@ -297,7 +298,8 @@ fn encode(code: &[Instruction], at: u64) -> Result<Vec<u8>, String> {
 pub struct Function { pub start: u64, pub end: u64, has_size: bool }
 
 /// All code of a program that Rattle didn't make, as its sections tell. Nobody can say from outside where a function
-/// starts in there, but common compilers put only instructions in it, one after the other.
+/// starts in there, but common compilers put only instructions in it, one after the other. Rattle has tables between its
+/// functions. Its programs have names in their sections that no others do, with C code or without.
 pub fn plain_code(file: &[u8]) -> Option<Vec<(u64, u64)>> {
     let word = |at: usize, size: usize| -> Option<u64> {
         let mut w = [0; 8];
@@ -309,7 +311,8 @@ pub fn plain_code(file: &[u8]) -> Option<Vec<(u64, u64)>> {
     let mut all = Vec::new();
     for n in 0..count {
         let at = table.checked_add(n * size)?;
-        if file.get(names.checked_add(word(at, 4)?)? as usize..)?.starts_with(b".rattle") { return None; }
+        let name = file.get(names.checked_add(word(at, 4)?)? as usize..)?;
+        if [&b".rattle"[..], b".bss.tables\0", b".bss.thread\0"].iter().any(|own| name.starts_with(own)) { return None; }
         let (kind, flags, start, length) = (word(at + 4, 4)?, word(at + 8, 8)?, word(at + 16, 8)?, word(at + 32, 8)?);
         const HAS_NO_BYTES: u64 = 8;
         if flags & 4 != 0 && kind != HAS_NO_BYTES { all.push((start, start.checked_add(length)?)); }
