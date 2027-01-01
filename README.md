@@ -22,7 +22,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 .\rattle-win run hello
 ```
 
-The 31 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
+The 31 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory.
 
 Then run `.\rattle-win watch hello`, open `hello\src\main.rt` and change something. Each time you save, it tells you within seconds whether the proof still holds. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
@@ -72,7 +72,7 @@ A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with 
 
 Rattle's proof checker refuses files with Windows line ends. `rattle-win new` adds a `.gitattributes` that keeps Git from making them. For other repositories, run `git config --global core.autocrlf input` before you clone.
 
-Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried.
+Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried. If the optimizer's tables don't fit, they go into temporary files. They are mostly empty, and Windows deletes them afterwards.
 
 ## How it works
 

@@ -9,6 +9,10 @@ pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
+/// Address space that's kept for a view of a file.
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x40000;
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 2;
 pub const PAGE_NOACCESS: u32 = 1;
 pub const PAGE_READONLY: u32 = 2;
 pub const PAGE_READWRITE: u32 = 4;
@@ -46,6 +50,9 @@ pub struct WsaPollFd { pub socket: usize, pub events: i16, pub revents: i16 }
 unsafe extern "system" {
     pub fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     pub fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
+    pub fn UnmapViewOfFile(at: *const c_void) -> i32;
+    pub fn CreateFileMappingW(file: Handle, sec: *const c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> Handle;
+    pub fn DeviceIoControl(h: Handle, what: u32, from: *const c_void, size: u32, to: *mut c_void, room: u32, done: *mut u32, o: *mut Overlapped) -> i32;
     pub fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     pub fn FlushInstructionCache(process: Handle, at: *const c_void, size: usize) -> i32;
     pub fn GetCurrentProcess() -> Handle;
@@ -95,6 +102,13 @@ unsafe extern "system" {
 
 #[repr(C)]
 pub struct ExceptionPointers { pub record: *mut u32, pub context: *mut u8 }
+
+#[link(name = "kernelbase", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn VirtualAlloc2(process: Handle, at: *mut c_void, size: usize, kind: u32, protect: u32, more: *const c_void, count: u32) -> *mut c_void;
+    pub fn MapViewOfFile3(section: Handle, process: Handle, at: *mut c_void, from: u64, size: usize, kind: u32, protect: u32, more: *const c_void, count: u32) -> *mut c_void;
+    pub fn UnmapViewOfFile2(process: Handle, at: *const c_void, flags: u32) -> i32;
+}
 
 #[link(name = "synchronization")]
 unsafe extern "system" {

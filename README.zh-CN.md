@@ -22,7 +22,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 .\rattle-win run hello
 ```
 
-31 秒是在[一台快电脑](#测试结果)、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。内存越多越好：如果 Rattle 自己能用的不到 12 GB 左右，它会跳过一部分优化，并给出提示。
+31 秒是在[一台快电脑](#测试结果)、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。
 
 然后运行 `.\rattle-win watch hello`，打开 `hello\src\main.rt` 改点什么。每次保存后，几秒钟就能知道证明还成不成立。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
 
@@ -72,7 +72,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 
 Rattle 的证明检查器不接受 Windows 换行符。`rattle-win new` 会加一个 `.gitattributes`，防止 Git 改换行符。克隆别的仓库之前，先运行 `git config --global core.autocrlf input`。
 
-检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。
+检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。如果优化器的表放不下，就会放进临时文件。这些表大部分是空的，用完后 Windows 会自动删除。
 
 ## 原理
 

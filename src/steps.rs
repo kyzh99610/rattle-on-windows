@@ -53,7 +53,7 @@ fn identity(toolchain: &Path) -> Result<String> {
 /// Rattle's compiler, run by this same program. `in_folder` is where its paths start, if that isn't here.
 pub fn compiler(toolchain: &Path, in_folder: Option<&Path>) -> Command {
     let mut run = Command::new(std::env::current_exe().expect("Windows knows where this program is"));
-    run.arg(toolchain.join(BUILT).join("rattle"));
+    run.arg(toolchain.join(BUILT).join("rattle")).env(crate::memory::MAY_VIEW, "1");
     if let Some(folder) = in_folder { run.current_dir(folder); }
     run
 }
