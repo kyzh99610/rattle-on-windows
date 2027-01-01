@@ -678,6 +678,18 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
     }
 }
 
+/// Shells look for a program in each folder of `PATH`, and only Windows says `.exe`.
+fn program_of_windows(name: &[u16]) -> Option<PathBuf> {
+    static FOLDERS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()).collect());
+    // Whoever asks still needs to know why the name itself led nowhere.
+    let why = unsafe { GetLastError() };
+    let name = as_path(name);
+    let is_in_path = name.extension().is_none() && name.parent().is_some_and(|folder| FOLDERS.iter().any(|f| f.as_os_str().eq_ignore_ascii_case(folder)));
+    let found = is_in_path.then(|| ["exe", "cmd", "bat", "com"].iter().map(|ending| name.with_extension(ending)).find(|p| p.is_file())).flatten();
+    unsafe { SetLastError(why) };
+    found
+}
+
 /// What WSL puts on a file that stands for a pipe with a name. Windows refuses to open such a file in the usual way.
 const NAMED_PIPE: u32 = 0x8000_0024;
 const ITSELF: u32 = 0x0220_0000;
@@ -857,6 +869,13 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
         let link = if follows { None } else { std::fs::read_link(as_path(&name)).ok() };
         let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, if link.is_some() { 0x0220_0000 } else { 0x0200_0000 }, 0);
         if handle == INVALID {
+            if let Some(program) = program_of_windows(&name) {
+                let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+                let handle = CreateFileW(program.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+                let result = describe(handle, to, None);
+                CloseHandle(handle);
+                return result;
+            }
             let Some(id) = named_pipe(&name) else { return name_error(&name) };
             describe_as(0o010644, id, 0, to);
             return 0;
@@ -980,7 +999,7 @@ pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
 }
 
 /// `C:\Users` as `/c/Users`, and a relative path with `/`.
-fn linux_name(name: &str) -> String {
+pub fn linux_name(name: &str) -> String {
     let text = name.trim_start_matches(r"\\?\").replace('\\', "/");
     if text.as_bytes().get(1) == Some(&b':') { format!("/{}{}", text[..1].to_lowercase(), &text[2..]) } else { text }
 }
@@ -1242,7 +1261,8 @@ pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
         if text_of(name).is_some() { return if mode & 3 != 0 { -13 } else { 0 }; }
         let name = path!(folder, name);
         let attributes = GetFileAttributesW(name.as_ptr());
-        if attributes == u32::MAX { name_error(&name) } else if mode & WRITES != 0 && attributes & 0x11 == 1 { -13 } else { 0 }
+        if attributes == u32::MAX { return if mode & WRITES == 0 && program_of_windows(&name).is_some() { 0 } else { name_error(&name) }; }
+        if mode & WRITES != 0 && attributes & 0x11 == 1 { -13 } else { 0 }
     }
 }
 

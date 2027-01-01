@@ -145,20 +145,28 @@ static GONE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 
 /// Notices when that process ends.
 pub fn watch(process: Process) {
-    static WATCHED: Mutex<Vec<Process>> = Mutex::new(Vec::new());
+    /// Each with its handle, and with what waits for it.
+    static WATCHED: Mutex<Vec<(Process, Handle, Handle)>> = Mutex::new(Vec::new());
     unsafe extern "system" fn ends(which: *mut c_void, _timed_out: u8) {
-        GONE.lock().unwrap().push(unsafe { *which.cast::<Process>() });
+        let process = *unsafe { Box::from_raw(which.cast::<Process>()) };
+        // It's in the list, as nobody else gets at that before it is. A shell watches many, so nothing may be left of it.
+        WATCHED.lock().unwrap().retain(|&(other, handle, wait)| {
+            if other == process { unsafe { UnregisterWait(wait); CloseHandle(handle); } }
+            other != process
+        });
+        GONE.lock().unwrap().push(process);
         Process::own().ring();
     }
     let mut watched = WATCHED.lock().unwrap();
-    if process == Process::own() || watched.contains(&process) { return; }
-    watched.push(process);
+    if process == Process::own() || watched.iter().any(|w| w.0 == process) { return; }
     let Some(handle) = process.open() else {
         GONE.lock().unwrap().push(process);
         return Process::own().ring();
     };
     const ONCE: u32 = 8;
-    unsafe { RegisterWaitForSingleObject(&mut 0, handle, ends, Box::into_raw(Box::new(process)).cast(), u32::MAX, ONCE) };
+    let mut wait = 0;
+    unsafe { RegisterWaitForSingleObject(&mut wait, handle, ends, Box::into_raw(Box::new(process)).cast(), u32::MAX, ONCE) };
+    watched.push((process, handle, wait));
 }
 
 // What they share

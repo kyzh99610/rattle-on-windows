@@ -559,9 +559,24 @@ fn in_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).find_map(|folder| with_ending(&folder.join(name)))
 }
 
-/// C libraries cut `PATH` at each `:`, and Windows has a `;` there. What comes out is no folder, but shows that the
-/// program looked there.
-fn is_piece_of_path(folder: &str) -> bool { std::env::var("PATH").is_ok_and(|path| path.split(':').any(|piece| piece == folder)) }
+/// Windows' variables as Linux programs expect them. A `PATH` there has `:` between its folders, so none can have that
+/// in its name.
+pub fn variables() -> Vec<Vec<u8>> {
+    let all: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| !k.starts_with('=')).collect();
+    let of = |name: &str| std::env::var(name).ok();
+    let mut text: Vec<String> = all.iter().map(|(name, value)| if name.eq_ignore_ascii_case("PATH") { format!("PATH={}", linux_path(value)) } else { format!("{name}={value}") }).collect();
+    for (name, value) in [("HOME", of("USERPROFILE").map(|home| files::linux_name(&home))), ("USER", of("USERNAME")), ("TERM", Some("xterm-256color".into()))] {
+        if of(name).is_none() && let Some(value) = value { text.push(format!("{name}={value}")); }
+    }
+    text.into_iter().map(String::into_bytes).collect()
+}
+
+fn linux_path(path: &str) -> String { path.split(';').filter(|p| !p.is_empty()).map(files::linux_name).collect::<Vec<_>>().join(":") }
+
+fn windows_path(path: &str) -> String {
+    let folder = |p: &str| files::resolve(p).ok().map(|p| p.to_string_lossy().into_owned());
+    path.split(':').filter(|p| !p.is_empty()).filter_map(folder).collect::<Vec<_>>().join(";")
+}
 
 /// Finds the program behind a name, and how to run it.
 fn find(name: &str, path: Result<PathBuf, i64>, args: Vec<Vec<u8>>, depth: u32) -> Result<Target, i64> {
@@ -576,7 +591,7 @@ fn find(name: &str, path: Result<PathBuf, i64>, args: Vec<Vec<u8>>, depth: u32) 
         return find(&program, in_path(&program).ok_or(ENOENT), args, depth);
     }
     let found = path.ok().and_then(|p| if p.is_dir() { Some(p) } else { with_ending(&p) });
-    let is_lost = || SHELLS.contains(&name) || name.rsplit_once('/').is_some_and(|(folder, _)| is_piece_of_path(folder) || depth > 0 && folder.starts_with('/'));
+    let is_lost = || name.rsplit_once('/').is_some_and(|(folder, _)| ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"].contains(&folder));
     let (found, called) = match found {
         Some(found) => (found, name.to_string()),
         None if is_lost() => { let found = in_path(last).ok_or(ENOENT)?; let called = found.to_string_lossy().into_owned(); (found, called) }
@@ -720,7 +735,7 @@ fn run_on_windows(c: &mut Context, target: Target, env: &[Vec<u8>], table: &Tabl
     };
     command.env_clear();
     for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] { if let Some(value) = std::env::var_os(name) { command.env(name, value); } }
-    for one in env { if let Some((name, value)) = String::from_utf8_lossy(one).split_once('=') && !name.is_empty() { command.env(name, value); } }
+    for one in env { if let Some((name, value)) = String::from_utf8_lossy(one).split_once('=') && !name.is_empty() { command.env(name, if name == "PATH" { windows_path(value) } else { value.to_string() }); } }
     if let Some(folder) = folder { command.current_dir(folder); }
     let mut pumps = vec![];
     command.stdin(for_windows(table, 0, &mut pumps)).stdout(for_windows(table, 1, &mut pumps)).stderr(for_windows(table, 2, &mut pumps)).creation_flags(window());
@@ -768,11 +783,12 @@ mod tests {
     fn programs_are_found_as_windows_and_as_linux_would() {
         let of = |name: &str, args: &[&str]| find(name, Ok(PathBuf::from(name)), args.iter().map(|a| a.as_bytes().to_vec()).collect(), 0);
         assert!(matches!(of("/bin/sh", &["sh", "-c", "echo 1"]), Ok(Target::Shell(text)) if text == "echo 1"));
-        let path = std::env::var("PATH").unwrap();
-        let first = path.split(':').next().unwrap();
-        for name in [format!("{first}/cmd"), format!("{first}/cmd.exe")] {
-            assert!(matches!(of(&name, &["cmd", "/c", "x"]), Ok(Target::Windows(path, args)) if path.ends_with("cmd.exe") && args == ["/c", "x"]));
+        let path = linux_path(&std::env::var("PATH").unwrap());
+        let windows = path.split(':').find(|p| p.to_lowercase().ends_with("/system32")).unwrap();
+        for name in [format!("{windows}/cmd"), format!("{windows}/cmd.exe")] {
+            assert!(matches!(find(&name, files::resolve(&name), vec![b"cmd".to_vec(), b"/c".to_vec()], 0), Ok(Target::Windows(path, args)) if path.ends_with("cmd.exe") && args == ["/c"]));
         }
+        assert_eq!(windows_path("/c/Windows:/c/a b"), "c:\\Windows;c:\\a b");
         assert!(matches!(of("/usr/bin/env", &["env", "cmd", "/c"]), Ok(Target::Windows(_, args)) if args == ["/c"]));
         assert!(matches!(of("/nowhere/cmd", &["cmd"]), Err(ENOENT)));
         assert!(matches!(of("C:/Windows", &["x"]), Err(-13)));

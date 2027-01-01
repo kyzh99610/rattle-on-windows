@@ -64,15 +64,17 @@ pub fn open_named(id: u64, reads: bool, writes: bool, waits: bool) -> Result<(Op
     const NOBODY_READS: i64 = -6;
     let fresh = Content { pages: VecDeque::new(), limit: 16, keeps_packets: false, has_reader: false, has_writer: false, news: [0; 2], opened: [0; 2], wanted: None };
     let sides = [reads as u32, writes as u32];
-    let mut before = [0; 2];
+    let (mut before, mut is_met) = ([0; 2], false);
     let pipe = Shared::join(id, fresh, sides, |content| {
         before = content.opened;
+        // Whoever is there now may be gone by the time that this one looks again.
+        is_met = if reads { content.has_writer } else { content.has_reader };
         (content.has_reader, content.has_writer) = (content.has_reader || reads, content.has_writer || writes);
         for side in 0..2 { content.opened[side] += sides[side]; }
     }).ok_or(-12)?;
     pipe.turn.next();
     let ends = (reads.then(|| End { pipe: pipe.clone(), writes: false }), writes.then(|| End { pipe: pipe.clone(), writes: true }));
-    if reads && writes { return Ok(ends); }
+    if reads && writes || is_met { return Ok(ends); }
     loop {
         let seen = pipe.turn.now();
         {

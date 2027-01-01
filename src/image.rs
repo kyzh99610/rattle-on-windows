@@ -252,11 +252,6 @@ fn set_rights(at: u64, size: u64, protect: u32) -> Result<(), String> {
     Err("Windows refused to set the program's memory rights".into())
 }
 
-/// The variables that Windows gave to this process.
-pub fn variables() -> Vec<Vec<u8>> {
-    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| !k.starts_with('=')).map(|(k, v)| format!("{k}={v}").into_bytes()).collect()
-}
-
 /// Builds the stack that Linux gives a new program. Returns where `rsp` starts.
 pub fn make_stack(image: &Image, args: &[Vec<u8>], env: &[Vec<u8>], size: u64) -> Result<u64, String> {
     let mut strings = Vec::new();

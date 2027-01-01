@@ -113,6 +113,7 @@ unsafe extern "system" {
     pub fn QueryPerformanceFrequency(t: *mut i64) -> i32;
     pub fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     pub fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
+    pub fn UnregisterWait(wait: Handle) -> i32;
     pub fn RegisterWaitForSingleObject(new: *mut Handle, h: Handle, run: OnWait, with: *mut c_void, ms: u32, flags: u32) -> i32;
     pub fn CreateEventW(sec: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
     pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;

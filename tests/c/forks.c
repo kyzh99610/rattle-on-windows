@@ -94,12 +94,15 @@ int main(void) {
     if (!child) {
         *private = 4;
         for (int i = 0; i < 100; i++) { sem_wait(&shared->ping); shared->number += i; sem_post(&shared->pong); }
+        sem_wait(&shared->ping);
         for (int i = 0; i < 20000; i++) { pthread_mutex_lock(&shared->lock); shared->turn++; pthread_mutex_unlock(&shared->lock); }
         pthread_mutex_lock(&shared->lock), shared->number = -1, pthread_cond_signal(&shared->news), pthread_mutex_unlock(&shared->lock);
         _exit(*private);
     }
     int seen = 0;
     for (int i = 0; i < 100; i++) { sem_post(&shared->ping); sem_wait(&shared->pong); seen = shared->number; }
+    // Only now may the other one change the number for good.
+    sem_post(&shared->ping);
     for (int i = 0; i < 20000; i++) { pthread_mutex_lock(&shared->lock); shared->turn++; pthread_mutex_unlock(&shared->lock); }
     pthread_mutex_lock(&shared->lock);
     while (shared->number != -1) pthread_cond_wait(&shared->news, &shared->lock);

@@ -63,7 +63,7 @@ fn run(file: Vec<u8>, args: &[String]) -> Result<(), String> {
         eprintln!("[loaded at {:#x}: {}]", image.base, image.summary);
     }
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.clone().into_bytes()).collect();
-    let stack = image::make_stack(&image, &args, &image::variables(), STACK_BYTES)?;
+    let stack = image::make_stack(&image, &args, &family::variables(), STACK_BYTES)?;
     prepare();
     context::Context::new(image.entry, stack).start(0)
 }
