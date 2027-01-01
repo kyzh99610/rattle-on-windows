@@ -1,0 +1,26 @@
+name: How it went on my PC / 在我电脑上的结果
+description: Tell us whether the first program worked. This is the most useful help. / 告诉我们第一个程序有没有跑通，这是最有用的帮助
+title: "[PC] "
+labels: ["tested PC"]
+body:
+  - type: input
+    id: pc
+    attributes:
+      label: Processor and memory / 处理器和内存
+      placeholder: "Core i5-13600K, 32 GB"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version / Windows 版本
+      placeholder: "Windows 11 25H2"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What `rattle-win run hello` printed / `rattle-win run hello` 打印的内容
+      render: text
+    validations:
+      required: true

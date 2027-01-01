@@ -1,0 +1,35 @@
+name: Something doesn't work / 出问题了
+description: An error, a crash, or a program that behaves differently than on Linux / 报错、崩溃，或者程序的表现和 Linux 上不一样
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everyone can read this, so please leave out personal details, such as the names of your folders.
+        这里所有人都能看到，请不要写个人信息，例如你电脑上的文件夹名。
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you run, and what happened? / 运行了什么，发生了什么？
+      description: The command and everything that it printed / 命令和它打印的全部内容
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: program
+    attributes:
+      label: The program, if it's about one / 如果和某个程序有关，请贴上代码
+      render: rust
+  - type: textarea
+    id: trace
+    attributes:
+      label: The system calls / 系统调用
+      description: If a program stops or hangs, run it again with RATTLE_WIN_TRACE=1 and paste the last 30 lines / 如果程序中途停下或卡住，设置 RATTLE_WIN_TRACE=1 再运行一次，贴上最后 30 行
+      render: text
+  - type: input
+    id: pc
+    attributes:
+      label: Windows version, processor and memory / Windows 版本、处理器和内存
+      placeholder: "Windows 11 25H2, Ryzen 7 7800X3D, 32 GB"
+    validations:
+      required: true

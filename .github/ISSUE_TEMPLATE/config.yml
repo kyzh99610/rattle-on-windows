@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas / 提问和想法
+    url: https://github.com/kyzh99610/rattle-on-windows/discussions
+    about: Ask anything, or show what you proved / 随便问，也欢迎展示你证明的程序
+  - name: The Rattle language itself / 关于 Rattle 语言本身
+    url: https://github.com/anthropics/rattle
+    about: Its guide and documentation. This project isn't part of it / 官方指南和文档。本项目不属于它
