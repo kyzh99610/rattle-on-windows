@@ -3,10 +3,10 @@
 use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
-use crate::shared::{Pass, Process, Shared, pass};
+use crate::shared::{Pass, Process, Shared, pass, with_anchors};
 use crate::{family, locks, net, proc, rules, signals, system, terminal, tree, win::*};
 use std::ffi::{CStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::MetadataExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -54,6 +54,7 @@ pub const HERE: u64 = -100i64 as u64;
 
 impl Description {
     pub fn status(&self) -> u32 { self.status.load(SeqCst) }
+    pub fn set_status(&self, status: u32) { self.status.store(status, SeqCst); }
     fn pipe(&self) -> Option<&End> { self.object()?.pipe() }
     pub fn object(&self) -> Option<&dyn Object> { match &self.what { What::Object(object) => Some(&**object), _ => None } }
 
@@ -127,7 +128,7 @@ static RECEIVED: Mutex<Option<Table>> = Mutex::new(None);
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     if let Some(table) = RECEIVED.lock().unwrap().take() { return Mutex::new(table); }
-    Mutex::new((0..3).map(|i| Some((describe_new(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
+    Mutex::new((0..3).map(|i| Some((new_open(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
 });
 pub const MOST_NUMBERS: usize = 1 << 20;
 
@@ -143,8 +144,10 @@ pub fn let_go() { let all = std::mem::take(&mut *TABLE.lock().unwrap()); drop(al
 pub struct Receiver { pub handle: Handle, pub process: Process }
 
 /// What each number stands for, in a form that another process understands.
+#[derive(Clone)]
 pub struct Given { numbers: Vec<Option<(u32, bool)>>, opens: Vec<GivenOpen> }
 pass!(Given { numbers, opens });
+#[derive(Clone)]
 struct GivenOpen { kind: u8, status: u32, options: u32, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
 pass!(GivenOpen { kind, status, options, news, pump, rest });
 
@@ -194,6 +197,15 @@ impl Giving<'_> {
 
 /// Takes all that over. Returns what belongs to each place in the list, even if no number stands for it.
 pub fn receive(given: Given) -> Vec<Open> {
+    let (opens, table) = unpack(&given);
+    // The loader's own messages go to the same place as the program's.
+    const ERRORS: u32 = -12i32 as u32;
+    if let Some(Some((open, _))) = table.get(2) && let What::File(handle) = open.what { unsafe { SetStdHandle(ERRORS, handle) }; }
+    *RECEIVED.lock().unwrap() = Some(table);
+    opens
+}
+
+fn unpack(given: &Given) -> (Vec<Open>, Table) {
     let opens: Vec<Open> = given.opens.iter().map(|one| {
         let what = match one.kind {
             FILE => What::File(u64::take(&mut &one.rest[..]) as Handle),
@@ -207,11 +219,40 @@ pub fn receive(given: Given) -> Vec<Open> {
     }).collect();
     for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
     let table: Table = given.numbers.iter().map(|n| n.map(|(at, closes)| (opens[at as usize].clone(), closes))).collect();
-    // The loader's own messages go to the same place as the program's.
-    const ERRORS: u32 = -12i32 as u32;
-    if let Some(Some((open, _))) = table.get(2) && let What::File(handle) = open.what { unsafe { SetStdHandle(ERRORS, handle) }; }
-    *RECEIVED.lock().unwrap() = Some(table);
-    opens
+    (opens, table)
+}
+
+/// Open files on their way to another process. They are in the hands of one already, and go from there to whoever asks.
+#[derive(Clone)]
+pub struct Parcel { pub id: u64, pub keeper: Process, pub wanted_by: Option<Process>, given: Given, anchors: Vec<u64> }
+pass!(Parcel { id, keeper, wanted_by, given, anchors });
+
+impl Parcel {
+    pub fn pack(opens: &[Open], keeper: Process) -> Result<Parcel, i64> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        const MAY_GIVE: u32 = 0x40;
+        const GONE: i64 = -111;
+        let handle = keeper.open_to(MAY_GIVE).ok_or(GONE)?;
+        let to = Receiver { handle, process: keeper };
+        let (given, anchors) = with_anchors(handle, || {
+            let mut giving = Giving::new(&to);
+            let numbers = opens.iter().map(|open| Ok(Some((giving.index(open)?, false)))).collect::<Result<_, i64>>()?;
+            Ok::<Given, i64>(Given { numbers, opens: giving.given })
+        });
+        unsafe { CloseHandle(handle) };
+        Ok(Parcel { id: (std::process::id() as u64) << 32 | COUNT.fetch_add(1, SeqCst) as u64, keeper, wanted_by: None, given: given?, anchors })
+    }
+
+    pub fn is_here(&self) -> bool { self.keeper == Process::own() }
+    /// Whether no other process has asked for it.
+    pub fn is_free(&self) -> bool { self.wanted_by.is_none_or(|process| process == Process::own()) }
+
+    /// Takes the files. Only the process that keeps them can do that, and only once.
+    pub fn open(self) -> Vec<Open> {
+        let (_, table) = unpack(&self.given);
+        for anchor in self.anchors { unsafe { CloseHandle(anchor as Handle) }; }
+        table.into_iter().flatten().map(|(open, _)| open).collect()
+    }
 }
 
 pub fn handle_of(open: &Open) -> Handle { if let What::File(handle) = open.what { handle } else { 0 } }
@@ -253,7 +294,7 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|failed| failed.into_inner())
 }
 
-fn describe_new(what: What, status: u32) -> Open {
+pub fn new_open(what: What, status: u32) -> Open {
     Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into() })
 }
 
@@ -310,7 +351,10 @@ fn place(open: Open, from: usize, closes: bool) -> i64 {
     free as i64
 }
 
-pub fn add(what: What, status: u32, closes: bool) -> i64 { place(describe_new(what, status), 0, closes) }
+/// Gives a number to something that came from another process.
+pub fn add_open(open: Open, closes: bool) -> i64 { place(open, 0, closes) }
+
+pub fn add(what: What, status: u32, closes: bool) -> i64 { place(new_open(what, status), 0, closes) }
 
 macro_rules! open { ($number:expr) => { match find($number) { Some(open) => open, None => return EBADF } } }
 macro_rules! any { ($number:expr) => { match find_any($number) { Some(open) => open, None => return EBADF } } }
@@ -699,9 +743,11 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, if is_link { ITSELF } else { ALLOW_FOLDERS }, 0);
         let is_new = creates && GetLastError() != ALREADY_EXISTS;
         if handle == INVALID {
-            if let Some(id) = named_pipe(&name) {
+            if let Some(Special { kind, id, .. }) = special(&name) {
+                const NOBODY_CAN: i64 = -6;
                 if creates && fresh { return EEXIST; }
                 if wants_folder { return ENOTDIR; }
+                if kind != NAMED_PIPE { return NOBODY_CAN; }
                 let (reads, writes) = (flags & 3 != 1, flags & 3 != 0);
                 return match pipes::open_named(id, reads, writes, status & NONBLOCKING == 0) {
                     Ok((Some(reader), Some(writer))) => add(What::Object(Box::new(pipes::BothEnds(reader, writer))), status, closes),
@@ -741,42 +787,75 @@ fn program_of_windows(name: &[u16]) -> Option<PathBuf> {
     found
 }
 
-/// What WSL puts on a file that stands for a pipe with a name. Windows refuses to open such a file in the usual way.
+/// What WSL puts on a file that stands for a pipe with a name, or for a socket. Windows refuses to open such a file in
+/// the usual way.
 const NAMED_PIPE: u32 = 0x8000_0024;
+const NAMED_SOCKET: u32 = 0x8000_0023;
 const ITSELF: u32 = 0x0220_0000;
 
-/// A number for the pipe with this name that is the same in all processes, if it is one.
-fn named_pipe(name: &[u16]) -> Option<u64> {
+/// A file that stands for something else, with a number for it that is the same in all processes.
+struct Special { kind: u32, id: u64, mode: u32 }
+
+/// What kept a file from being opened, if it's one of those.
+fn special(name: &[u16]) -> Option<Special> {
     const CANT_ACCESS: u32 = 1920;
+    const MAY_SEE_MODE: u32 = 0x88;
     if unsafe { GetLastError() } != CANT_ACCESS { return None; }
     unsafe {
-        let handle = CreateFileW(name.as_ptr(), 0, 7, std::ptr::null(), 3, ITSELF, 0);
+        let handle = CreateFileW(name.as_ptr(), MAY_SEE_MODE, 7, std::ptr::null(), 3, ITSELF, 0);
         let (mut tag, mut info) = ([0u32; 2], FileInfo::default());
         const ATTRIBUTES_AND_TAG: i32 = 9;
-        let is_one = GetFileInformationByHandleEx(handle, ATTRIBUTES_AND_TAG, tag.as_mut_ptr().cast(), 8) != 0 && tag[1] == NAMED_PIPE && GetFileInformationByHandle(handle, &mut info) != 0;
+        let is_known = GetFileInformationByHandleEx(handle, ATTRIBUTES_AND_TAG, tag.as_mut_ptr().cast(), 8) != 0 && GetFileInformationByHandle(handle, &mut info) != 0;
+        let (type_bits, usual) = match tag[1] { NAMED_PIPE => (0o010000, 0o644), NAMED_SOCKET => (0o140000, 0o755), _ => (0, 0) };
+        let mode = type_bits | tree::mode(handle).unwrap_or(usual);
         CloseHandle(handle);
         SetLastError(CANT_ACCESS);
         // The numbers of processes, which other names start with, are smaller.
-        is_one.then(|| 1 << 63 | ((info.volume as u64) << 48 ^ (info.index_high as u64) << 32 ^ info.index_low as u64) & !(1 << 63))
+        let id = 1 << 63 | ((info.volume as u64) << 48 ^ (info.index_high as u64) << 32 ^ info.index_low as u64) & !(1 << 63);
+        (is_known && type_bits != 0).then_some(Special { kind: tag[1], id, mode })
     }
 }
 
-/// `mknod`, for files and for pipes with a name. Devices need special rights.
+/// `mknod`, for files, for pipes with a name, and for sockets. Devices need special rights.
 pub unsafe fn make_node(folder: u64, name: u64, mode: u64) -> i64 {
-    const SET_REPARSE_POINT: u32 = 0x9_00a4;
     match mode >> 12 & 15 {
         0 | 8 => { let number = unsafe { open(folder, name, 0o301) }; if number < 0 { number } else { close(number as u64); 0 } }
-        1 => unsafe {
-            let (at, name) = (name, plain_path!(folder, name));
-            if ending(at).1 { return if exists(&name).is_some() { EEXIST } else { ENOENT }; }
-            let handle = CreateFileW(name.as_ptr(), 0x4001_0000, 7, std::ptr::null(), 1, ITSELF, 0);
-            if handle == INVALID { return name_error(&name); }
-            let result = result(DeviceIoControl(handle, SET_REPARSE_POINT, [NAMED_PIPE, 0].as_ptr().cast(), 8, std::ptr::null_mut(), 0, &mut 0, std::ptr::null_mut()));
-            CloseHandle(handle);
-            if result < 0 { DeleteFileW(name.as_ptr()); }
-            result
-        },
+        1 => unsafe { make_special(folder, name, NAMED_PIPE, mode) },
+        12 => unsafe { make_special(folder, name, NAMED_SOCKET, mode) },
         _ => -1,
+    }
+}
+
+unsafe fn make_special(folder: u64, name: u64, kind: u32, mode: u64) -> i64 {
+    const SET_REPARSE_POINT: u32 = 0x9_00a4;
+    unsafe {
+        let (at, name) = (name, plain_path!(folder, name));
+        if ending(at).1 { return if exists(&name).is_some() { EEXIST } else { ENOENT }; }
+        let handle = CreateFileW(name.as_ptr(), 0x4001_0000, 7, std::ptr::null(), 1, ITSELF, 0);
+        if handle == INVALID { return name_error(&name); }
+        tree::set_mode(handle, if kind == NAMED_PIPE { 0o010000 } else { 0o140000 }, new_mode(mode));
+        let result = result(DeviceIoControl(handle, SET_REPARSE_POINT, [kind, 0].as_ptr().cast(), 8, std::ptr::null_mut(), 0, &mut 0, std::ptr::null_mut()));
+        CloseHandle(handle);
+        if result < 0 { DeleteFileW(name.as_ptr()); }
+        result
+    }
+}
+
+/// Makes the file that stands for a socket. Returns the number that `find_socket` finds it by.
+pub fn make_socket(name: &[u8]) -> Result<u64, i64> {
+    const ANYBODY: u64 = 0o140777;
+    let text = std::ffi::CString::new(name).map_err(|_| EINVAL)?;
+    match unsafe { make_node(HERE, text.as_ptr() as u64, ANYBODY) } { 0 => find_socket(name), error => Err(error) }
+}
+
+pub fn find_socket(name: &[u8]) -> Result<u64, i64> {
+    const NOBODY_LISTENS: i64 = -111;
+    let text = std::ffi::CString::new(name).map_err(|_| EINVAL)?;
+    unsafe {
+        let name = path(HERE, text.as_ptr() as u64)?;
+        let handle = CreateFileW(name.as_ptr(), 0x80, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        if handle != INVALID { CloseHandle(handle); return Err(NOBODY_LISTENS); }
+        match special(&name) { Some(found) if found.kind == NAMED_SOCKET => Ok(found.id), Some(_) => Err(NOBODY_LISTENS), None => Err(name_error(&name)) }
     }
 }
 
@@ -930,8 +1009,8 @@ pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
                 CloseHandle(handle);
                 return result;
             }
-            let Some(id) = named_pipe(&name) else { return name_error(&name) };
-            describe_as(0o010644, id, 0, to);
+            let Some(Special { id, mode, .. }) = special(&name) else { return name_error(&name) };
+            describe_as(mode, id, 0, to);
             return 0;
         }
         let result = describe(handle, to, link);
@@ -1007,7 +1086,10 @@ fn list(handle: Handle) -> Option<Vec<Entry>> {
     let mut entries: Vec<Entry> = [".", ".."].map(|n| Entry { name: n.into(), kind: 4, index: 1 }).into();
     for (index, entry) in std::fs::read_dir(full_name(handle)?).ok()?.enumerate() {
         let entry = entry.ok()?;
-        let kind = entry.file_type().map_or(0, |t| if t.is_dir() { 4 } else if t.is_symlink() { 10 } else { 8 });
+        const STANDS_FOR_SOMETHING: u32 = 0x400;
+        // For what Linux doesn't know here, programs look at the file itself.
+        let is_special = entry.metadata().is_ok_and(|m| m.file_attributes() & STANDS_FOR_SOMETHING != 0);
+        let kind = entry.file_type().map_or(0, |t| if t.is_symlink() { 10 } else if is_special { 0 } else if t.is_dir() { 4 } else { 8 });
         entries.push(Entry { name: tree::decode(&entry.file_name().into_string().ok()?), kind, index: index as u64 + 2 });
     }
     entries.reverse();
@@ -1098,7 +1180,7 @@ pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
             (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
             (UNREAD, What::Socket(_)) => net::unread(number, to),
             (UNSENT, What::Socket(socket)) => { put(to, socket.unsent()); 0 }
-            (UNREAD, What::Object(object)) => match object.pipe().map(End::waiting).or(object.pair().map(|p| p.waiting())) { Some(size) => { put(to, size as u32); 0 } None => -25 },
+            (UNREAD, What::Object(object)) => match object.pipe().map(End::waiting).or(object.pair().map(|p| p.waiting())).or(object.local().and_then(|l| l.waiting())) { Some(size) => { put(to, size as u32); 0 } None => -25 },
             (_, What::Epoll(_)) => EINVAL,
             (UNREAD, What::File(_)) if matches!(open.kind(), Kind::Folder | Kind::Device) => -25,
             (UNREAD, What::File(handle)) => {
@@ -1202,7 +1284,7 @@ pub unsafe fn make_folder(folder: u64, name: u64, mode: u64) -> i64 {
         if ends_in_dots(name) { return folder_error(&path).unwrap_or(EEXIST); }
         if CreateDirectoryW(path.as_ptr(), std::ptr::null()) == 0 { return name_error(&path); }
         let mode = new_mode(mode);
-        if mode != 0o755 { tree::set_mode_of(&path, 0o040000, mode); }
+        if mode != 0o755 { tree::set_mode_of(&path, 0o040000, mode, false); }
         0
     }
 }
@@ -1343,7 +1425,7 @@ unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
         let attributes = GetFileAttributesW(name.as_ptr());
         if attributes == u32::MAX { return name_error(name); }
         let is_folder = attributes & 0x10 != 0;
-        tree::set_mode_of(name, if is_folder { 0o040000 } else { 0o100000 }, mode as u32);
+        tree::set_mode_of(name, if is_folder { 0o040000 } else { 0o100000 }, mode as u32, attributes & 0x400 != 0);
         // Whoever is root on Linux may write to every file, and in a tree the program is.
         if is_folder || tree::root().is_some() { return 0; }
         result(SetFileAttributesW(name.as_ptr(), if mode & 0o200 != 0 { attributes & !1 } else { attributes | 1 }))

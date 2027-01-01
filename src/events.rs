@@ -5,6 +5,7 @@
 
 use crate::calls::{get, put};
 use crate::files::{self, Description, Giving, Open, Receiver, What};
+use crate::local::Local;
 use crate::pipes::{BothEnds, self, End, Kind, Paired};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
@@ -78,6 +79,7 @@ pub trait Object: Send + Sync {
     fn mode(&self) -> u32 { 0o600 }
     fn pipe(&self) -> Option<&End> { None }
     fn pair(&self) -> Option<&Paired> { None }
+    fn local(&self) -> Option<&Local> { None }
     /// Whether nothing will ever come, so that waiting has no point.
     fn is_over(&self) -> bool { false }
     fn timer(&self) -> Option<&Timer> { None }
@@ -94,6 +96,7 @@ const TIMER: u8 = 6;
 pub const SIGNALS: u8 = 7;
 pub const DEVICE: u8 = 8;
 pub const BOTH_ENDS: u8 = 9;
+pub const LOCAL: u8 = 10;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -105,6 +108,7 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         SIGNALS => Box::new(Signals::new(u64::take(from))),
         DEVICE => crate::system::device(&String::take(from))?,
         BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End { pipe: Shared::open(id)?, writes: false }, End { pipe: Shared::open(id)?, writes: true })) }
+        LOCAL => Box::new(Local::receive_from_another_process(from)?),
         _ => return None,
     })
 }
@@ -121,11 +125,14 @@ pub fn read(object: &dyn Object, to: &mut [u8], waits: bool) -> i64 {
     }
 }
 
-pub fn write(object: &dyn Object, from: &[u8], waits: bool) -> i64 {
+pub fn write(object: &dyn Object, from: &[u8], waits: bool) -> i64 { write_by(object, from, waits, |part| object.write(part)) }
+
+/// The same with a way of writing that the caller knows.
+pub fn write_by(object: &dyn Object, from: &[u8], waits: bool, mut write: impl FnMut(&[u8]) -> Option<i64>) -> i64 {
     let mut done = 0;
     loop {
         let seen = object.turn().now();
-        match object.write(&from[done..]) {
+        match write(&from[done..]) {
             Some(n) if n < 0 => return if done > 0 { done as i64 } else { n },
             Some(n) => done += n as usize,
             None => {}
@@ -732,7 +739,7 @@ pub unsafe fn make_pipe(to: u64, flags: u64) -> i64 {
 
 pub unsafe fn make_pair(family: u64, kind: u64, to: u64) -> i64 {
     if family != 1 { return -95; }
-    let sort = match kind & 15 { 1 => Kind::Stream, 2 | 3 => Kind::Datagram, 5 => Kind::Sequence, _ => return -94 };
+    let Some(sort) = Kind::of(kind & 15) else { return -94 };
     let (a, b) = pipes::pair(sort);
     unsafe { put(to, [add(a, 2, kind) as i32, add(b, 2, kind) as i32]) };
     0

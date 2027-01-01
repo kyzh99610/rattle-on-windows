@@ -9,6 +9,7 @@
 use crate::events::Turn;
 use crate::win::*;
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
@@ -111,16 +112,21 @@ impl Process {
     }
 
     /// None, if it has ended.
-    pub fn open(self) -> Option<Handle> {
-        const MAY_WAIT_LOOK_AND_END: u32 = 0x10_1001;
+    pub fn open(self) -> Option<Handle> { self.open_to(0x1) }
+
+    /// The same with other rights than to end it.
+    pub fn open_to(self, rights: u32) -> Option<Handle> {
+        const MAY_WAIT_AND_LOOK: u32 = 0x10_1000;
         unsafe {
-            let handle = OpenProcess(MAY_WAIT_LOOK_AND_END, 0, self.id);
+            let handle = OpenProcess(MAY_WAIT_AND_LOOK | rights, 0, self.id);
             if handle == 0 { return None; }
             if Process::of(handle, self.id) == self && WaitForSingleObject(handle, 0) != 0 { return Some(handle); }
             CloseHandle(handle);
             None
         }
     }
+
+    pub fn is_alive(self) -> bool { self.open().map(|handle| unsafe { CloseHandle(handle) }).is_some() }
 
     /// Makes that process look at everything that it shares.
     fn ring(self) {
@@ -208,6 +214,8 @@ pub trait State: Pass + Send + 'static {
     const MOST: usize;
     /// Nobody has this side any more.
     fn closed(&mut self, side: usize);
+    /// Another process changed something.
+    fn changed(_: &Shared<Self>) {}
 }
 
 #[derive(Clone, PartialEq)]
@@ -281,6 +289,27 @@ impl<S: State> Own<S> {
         change(&mut self.holders);
         self.holders.retain(|h| h.sides != [0; 2]);
         for side in 0..2 { if before[side] && !has(&self.holders, side) { self.state.closed(side); } }
+    }
+}
+
+thread_local! { static ANCHORS: RefCell<Option<(Handle, Vec<u64>)>> = const { RefCell::new(None) }; }
+
+/// What is shared goes away with the last process that has it open. Whatever this thread `gives` meanwhile stays until
+/// the process that got it closes the handles that are returned here.
+pub fn with_anchors<T>(to: Handle, gives: impl FnOnce() -> T) -> (T, Vec<u64>) {
+    ANCHORS.with_borrow_mut(|anchors| *anchors = Some((to, vec![])));
+    let result = gives();
+    (result, ANCHORS.take().map_or(vec![], |(_, all)| all))
+}
+
+impl Place {
+    fn anchor(&self) {
+        ANCHORS.with_borrow_mut(|anchors| if let Some((to, all)) = anchors {
+            const SAME_RIGHTS: u32 = 2;
+            let mut its = 0;
+            unsafe { DuplicateHandle(GetCurrentProcess(), self.section, *to, &mut its, 0, 0, SAME_RIGHTS) };
+            all.push(its as u64);
+        });
     }
 }
 
@@ -365,9 +394,15 @@ impl<S: State> Shared<S> {
             Some(holder) => for side in 0..2 { holder.sides[side] += sides[side]; },
             None => guard.own.holders.push(Holder { process, sides }),
         }
+        if let Some(place) = &guard.own.place { place.anchor(); }
         watch(process);
         true
     }
+
+    /// Who has that side.
+    pub fn holders(&self, side: usize) -> Vec<Process> { self.lock().own.holders.iter().filter(|h| h.sides[side] > 0).map(|h| h.process).collect() }
+    /// How often this process has it.
+    pub fn count(&self, side: usize) -> u32 { self.lock().own.holders.iter().find(|h| h.process == Process::own()).map_or(0, |h| h.sides[side]) }
 
     /// Takes sides of what has this number, which starts out as `fresh` if nobody has it yet.
     pub fn join(id: u64, fresh: S, sides: [u32; 2], changes: impl FnOnce(&mut S)) -> Option<Arc<Shared<S>>> {
@@ -399,10 +434,12 @@ impl<S: State> Shared<S> {
         let read = (version != 0).then(|| { let mut content = place.content(); (Vec::<Holder>::take(&mut content), S::take(&mut content)) });
         unsafe { ReleaseMutex(place.turn) };
         let (holders, state) = read?;
-        for holder in &holders { watch(holder.process); }
+        let processes: Vec<Process> = holders.iter().map(|h| h.process).collect();
         let shared = Arc::new(Shared { id, turn: Turn::new(), own: Mutex::new(Own { state, holders, place: Some(place), seen: version }), told: version.into() });
         ALL.lock().unwrap().insert(id, Arc::downgrade(&shared) as _);
         listen();
+        // Only now, as one of them may be gone already, and then everything in that list hears of it.
+        for process in processes { watch(process); }
         Some(shared)
     }
 }
@@ -410,7 +447,7 @@ impl<S: State> Shared<S> {
 impl<S: State> Watched for Shared<S> {
     fn look(&self) {
         let version = self.own.lock().unwrap().place.as_ref().map_or(0, Place::version);
-        if self.told.swap(version, SeqCst) != version { self.turn.next(); }
+        if self.told.swap(version, SeqCst) != version { self.turn.next(); S::changed(self); }
     }
 
     fn lose(&self, process: Process) {

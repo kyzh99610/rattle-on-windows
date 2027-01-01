@@ -80,7 +80,7 @@ pub fn unpack(archive: &Path, folder: &Path) -> Result<usize> {
         match header[156] {
             b'5' => {
                 std::fs::create_dir_all(&to).map_err(wrong)?;
-                if mode != 0o755 { tree::set_mode_of(&wide(), 0o040000, mode); }
+                if mode != 0o755 { tree::set_mode_of(&wide(), 0o040000, mode, false); }
             }
             b'2' => tree::make_link(&target, &to.to_string_lossy()).map_err(|e| wrong(std::io::Error::from_raw_os_error(e as i32)))?,
             b'1' => std::fs::hard_link(place(&target)?, &to).map_err(wrong)?,

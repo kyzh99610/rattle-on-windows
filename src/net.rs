@@ -2,7 +2,9 @@
 
 use crate::calls::{get, put};
 use crate::shared::Pass;
-use crate::{events, signals};
+use crate::{events, local, signals};
+use crate::local::Local;
+use crate::pipes::{Kind, Who};
 use crate::files::{self, NONBLOCKING, Open, What};
 use crate::win::*;
 use std::sync::{Mutex, Once, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst}};
@@ -173,7 +175,12 @@ fn find(number: u64) -> Result<Found, i64> {
 
 macro_rules! socket { ($number:expr) => { match find($number) { Ok(found) => found, Err(error) => return error } } }
 
-/// One of a pair that never leaves this process.
+/// A socket with a name, or one that could get a name, as long as it has no connection.
+struct Named(Open);
+impl std::ops::Deref for Named { type Target = Local; fn deref(&self) -> &Local { self.0.object().and_then(|o| o.local()).unwrap() } }
+fn named(number: u64) -> Option<Named> { files::find(number).filter(|o| o.object().is_some_and(|o| o.local().is_some() && o.pair().is_none())).map(Named) }
+
+/// One end of a connection that stays on this computer.
 fn paired(number: u64) -> Option<Open> { files::find(number).filter(|o| o.object().is_some_and(|o| o.pair().is_some())) }
 
 fn result(code: i32) -> i64 { if code == 0 { 0 } else { error() } }
@@ -238,7 +245,14 @@ pub fn take_over(mut from: &[u8]) -> Option<Socket> {
 
 pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
     start();
-    let family = match family { 2 => 2, 10 => 23, _ => return -97 };
+    const CLOSES_ON_EXEC: i32 = 0o200_0000;
+    let family = match family {
+        1 => return match local::socket((kind & 15) as u64, protocol) {
+            Ok(socket) => files::add(What::Object(Box::new(socket)), 2 | kind as u32 & NONBLOCKING, kind & CLOSES_ON_EXEC != 0),
+            Err(error) => error,
+        },
+        2 => 2, 10 => 23, _ => return -97
+    };
     unsafe {
         let socket = WSASocketW(family, kind & 15, protocol, std::ptr::null(), 0, 0x81);
         if socket == NONE { error() } else { finish(socket, kind, Phase::New) }
@@ -246,7 +260,15 @@ pub unsafe fn socket(family: i32, kind: i32, protocol: i32) -> i64 {
 }
 
 pub unsafe fn connect(number: u64, to: u64, size: i32) -> i64 {
-    if paired(number).is_some() { return -22; }
+    if let Some(open) = paired(number) {
+        let is_name = unsafe { local::name_at(to, size) }.is_ok();
+        return if is_name && open.object().and_then(|o| o.pair()).is_some_and(|p| p.kind() != Kind::Datagram) { -106 } else { -22 };
+    }
+    if let Some(named) = named(number) {
+        const NOBODY: u16 = 0;
+        if size >= 2 && named.kind() == Kind::Datagram && unsafe { get::<u16>(to) } == NOBODY { return named.disconnect(); }
+        return match unsafe { local::name_at(to, size) } { Ok(name) => named.connect(&name, waits(&named.0, 0)), Err(error) => error };
+    }
     let (address, size) = unsafe { address(to, size) };
     let socket = socket!(number);
     let before = socket.phase();
@@ -279,6 +301,7 @@ pub unsafe fn connect(number: u64, to: u64, size: i32) -> i64 {
 
 pub unsafe fn bind(number: u64, to: u64, size: i32) -> i64 {
     if paired(number).is_some() { return -22; }
+    if let Some(named) = named(number) { return match unsafe { local::name_at(to, size) } { Ok(name) => named.bind(&name), Err(error) => error }; }
     let (address, size) = unsafe { address(to, size) };
     let socket = socket!(number);
     let result = result(unsafe { crate::win::bind(socket.handle, address.as_ptr(), size) });
@@ -288,6 +311,7 @@ pub unsafe fn bind(number: u64, to: u64, size: i32) -> i64 {
 
 pub unsafe fn listen(number: u64, backlog: i32) -> i64 {
     if let Some(error) = refused_by_pair(number) { return error; }
+    if let Some(named) = named(number) { return named.listen(backlog); }
     let socket = socket!(number);
     if socket.is_datagram { return -95; }
     match socket.phase() {
@@ -304,7 +328,7 @@ pub unsafe fn listen(number: u64, backlog: i32) -> i64 {
 fn refused_by_pair(number: u64) -> Option<i64> { Some(if paired(number)?.object()?.pair()?.kind() == crate::pipes::Kind::Datagram { -95 } else { -22 }) }
 
 pub unsafe fn shutdown(number: u64, how: i32) -> i64 {
-    if let Some(open) = paired(number) { return open.object().map_or(0, |o| o.shut_down(how as u32 as u64)); }
+    if let Some(open) = paired(number).or(named(number).map(|n| n.0)) { return open.object().map_or(0, |o| o.shut_down(how as u32 as u64)); }
     let socket = socket!(number);
     if !(0..=2).contains(&how) { return -22; }
     if socket.phase() == Phase::Listening {
@@ -332,6 +356,17 @@ pub unsafe fn shutdown(number: u64, how: i32) -> i64 {
 
 pub unsafe fn accept(number: u64, from: u64, from_size: u64, kind: i32) -> i64 {
     if let Some(error) = refused_by_pair(number) { return error; }
+    if let Some(named) = named(number) {
+        const CLOSES_ON_EXEC: i32 = 0o200_0000;
+        return match named.accept(waits(&named.0, 0)) {
+            Ok((open, name)) => {
+                open.set_status(2 | kind as u32 & NONBLOCKING);
+                unsafe { local::tell_name(&name, from, from_size) };
+                files::add_open(open, kind & CLOSES_ON_EXEC != 0)
+            }
+            Err(error) => error,
+        };
+    }
     let (mut bytes, mut size) = ([0; 128], 128);
     let listener = socket!(number);
     if listener.is_datagram { return -95; }
@@ -367,9 +402,14 @@ pub unsafe fn name(number: u64, to: u64, to_size: u64, ask: unsafe extern "syste
     let (mut bytes, mut size) = ([0; 128], 128);
     let asks_peer = ask as usize == getpeername as *const () as usize;
     if let Some(open) = paired(number) {
-        if asks_peer && open.object().and_then(|o| o.pair()).is_some_and(|p| p.is_alone()) { return -107; }
-        bytes[0] = 1;
-        unsafe { give_address(bytes, 2, to, to_size) };
+        let Some(pair) = open.object().and_then(|o| o.pair()) else { return -88 };
+        if asks_peer && pair.is_alone() { return -107; }
+        unsafe { local::tell_name(&pair.about(!asks_peer).name, to, to_size) };
+        return 0;
+    }
+    if let Some(named) = named(number) {
+        let Some(name) = (if asks_peer { named.partner() } else { Some(named.name()) }) else { return -107 };
+        unsafe { local::tell_name(&name, to, to_size) };
         return 0;
     }
     let socket = socket!(number);
@@ -387,7 +427,7 @@ pub unsafe fn name(number: u64, to: u64, to_size: u64, ask: unsafe extern "syste
 
 pub unsafe fn send_to(number: u64, from: u64, size: u64, flags: u64, to: u64, to_size: i32) -> i64 {
     let buffer = WsaBuf { len: size.min(1 << 30) as u32, buf: from as *mut u8 };
-    unsafe { send(number, &[buffer], flags, to, to_size) }
+    unsafe { send(number, &[buffer], flags, to, to_size, &[]) }
 }
 
 /// Windows says this when a time limit that the program set is over. Linux says then what it says without waiting.
@@ -415,10 +455,19 @@ fn until_ready(socket: &Found, wanted: u32) -> Option<i64> {
     None
 }
 
-unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i32) -> i64 {
+/// `gifts` are open files that go along, which only works with sockets of this computer.
+unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i32, gifts: &[Open]) -> i64 {
+    let all_bytes = || -> Vec<u8> { buffers.iter().filter(|b| b.len > 0).flat_map(|b| unsafe { std::slice::from_raw_parts(b.buf, b.len as usize) }).copied().collect() };
     if let Some(open) = paired(number) {
-        let text: Vec<u8> = buffers.iter().filter(|b| b.len > 0).flat_map(|b| unsafe { std::slice::from_raw_parts(b.buf, b.len as usize) }).copied().collect();
-        return open.object().map_or(0, |o| events::write(o, &text, waits(&open, flags)));
+        let (text, waits) = (all_bytes(), waits(&open, flags));
+        let Some(object) = open.object() else { return -88 };
+        let Some(pair) = object.pair().filter(|_| !gifts.is_empty()) else { return events::write(object, &text, waits) };
+        let mut gifts = match pair.pack(gifts) { Ok(gifts) => gifts, Err(error) => return error };
+        return events::write_by(object, &text, waits, |part| pair.send(part, &mut gifts));
+    }
+    if let Some(named) = named(number) {
+        let name = if to == 0 || to_size == 0 { None } else { match unsafe { local::name_at(to, to_size) } { Ok(name) => Some(name), Err(error) => return error } };
+        return named.send(&all_bytes(), name.as_deref(), gifts, waits(&named.0, flags));
     }
     let (address, size) = unsafe { address(to, to_size) };
     let (to, mut sent) = (if to == 0 { std::ptr::null() } else { address.as_ptr() }, 0);
@@ -454,25 +503,51 @@ unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i3
 
 pub unsafe fn receive_from(number: u64, to: u64, size: u64, flags: u64, from: u64, from_size: u64) -> i64 {
     let buffer = WsaBuf { len: size.min(1 << 30) as u32, buf: to as *mut u8 };
-    unsafe { receive(number, &[buffer], flags, from, from_size, &mut false) }
+    unsafe { receive(number, &[buffer], flags, from, from_size, &mut More::default()) }
 }
 
-/// Says in `is_cut` whether there was more in a message than room for it.
-unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_size: u64, is_cut: &mut bool) -> i64 {
+/// What else came with a message.
+#[derive(Default)]
+struct More {
+    /// There was no room for all of it.
+    is_cut: bool,
+    who: Who,
+    gifts: Vec<Open>,
+}
+
+unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_size: u64, more: &mut More) -> i64 {
     const PEEK: u64 = 2;
     const WHOLE_SIZE: u64 = 0x20;
-    if let Some(open) = paired(number) {
+    const WAITS_FOR_ALL: u64 = 0x100;
+    if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
         let mut text = vec![0; buffers.iter().map(|b| b.len as usize).sum::<usize>().min(1 << 20)];
-        let Some(pair) = open.object().and_then(|o| o.pair()) else { return -88 };
-        let (size, whole) = match pair.receive(&mut text, flags & PEEK == 0, waits(&open, flags)) { Ok(got) => got, Err(error) => return error };
-        *is_cut = whole > size;
+        let Some(object) = open.object() else { return -88 };
+        let (removes, waits) = (flags & PEEK == 0, waits(&open, flags));
+        let mut ask = |from: usize| match (object.pair(), object.local()) {
+            (Some(pair), _) => pair.receive(&mut text[from..], removes, waits),
+            (_, Some(local)) => local.receive(&mut text, removes, waits),
+            _ => Err(-88),
+        };
+        let mut got = match ask(0) { Ok(got) => got, Err(error) => return error };
+        let gets_all = flags & WAITS_FOR_ALL != 0 && removes && waits && object.pair().is_some_and(|p| p.kind() == Kind::Stream);
+        let room: usize = buffers.iter().map(|b| b.len as usize).sum::<usize>().min(1 << 20);
+        while gets_all && got.gifts.is_none() && got.size > 0 && got.size < room {
+            let Ok(next) = ask(got.size) else { break };
+            if next.size == 0 { break; }
+            (got.size, got.whole, got.gifts) = (got.size + next.size, got.whole + next.size, next.gifts);
+        }
+        let (size, whole) = (got.size, got.whole);
+        (more.is_cut, more.who, more.gifts) = (whole > size, got.who, got.gifts.map_or(vec![], files::Parcel::open));
         let mut left = &text[..size];
         for buffer in buffers {
             let (part, rest) = left.split_at(left.len().min(buffer.len as usize));
             unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), buffer.buf, part.len()) };
             left = rest;
         }
-        if from_size != 0 { unsafe { put(from_size, 0u32) }; }
+        if from_size != 0 {
+            let name = object.pair().filter(|p| p.kind() != Kind::Datagram).map_or(got.name, |p| p.about(false).name);
+            unsafe { if name.is_empty() { put(from_size, 0u32); } else { local::tell_name(&name, from, from_size); } }
+        }
         return if flags & WHOLE_SIZE != 0 { whole as i64 } else { size as i64 };
     }
     let (mut bytes, mut size, mut got) = ([0; 128], 128, 0);
@@ -502,7 +577,7 @@ unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_s
     let code = unsafe { WSARecvFrom(socket.handle, buffers.as_ptr(), buffers.len() as u32, &mut got, &mut flags, bytes.as_mut_ptr(), &mut size, std::ptr::null(), std::ptr::null()) };
     socket.0.tell(0);
     let result = if code == 0 { got as i64 } else { match error() { -32 => return if is_shut && socket.is_datagram && !is_waited_for { AGAIN } else { 0 }, -90 => room, TIMED_OUT => return AGAIN, AGAIN if is_shut && !socket.is_datagram => return 0, -104 if socket.is_datagram => { socket.sort(); socket.is_refused.store(false, SeqCst); return -111 }, other @ (-103 | -104) => { socket.is_over.store(true, SeqCst); return other }, other => return other } };
-    *is_cut = if code != 0 { true } else { result > room };
+    more.is_cut = if code != 0 { true } else { result > room };
     unsafe { give_address(bytes, size, from, from_size) };
     result
 }
@@ -514,16 +589,65 @@ unsafe fn buffers(message: u64) -> Vec<WsaBuf> {
     }
 }
 
+/// What goes along with a message, such as open files: what it is, and where its bytes are.
+unsafe fn extras(message: u64) -> Result<Vec<(u64, u64, u64)>, i64> {
+    let (mut at, end) = unsafe { (get::<u64>(message + 32), get::<u64>(message + 32).saturating_add(get::<u64>(message + 40))) };
+    let mut all = vec![];
+    while at != 0 && at + HEAD <= end {
+        let (size, kind) = unsafe { (get::<u64>(at), get::<u64>(at + 8)) };
+        if size < HEAD || size > end - at { return Err(-22); }
+        all.push((kind, at + HEAD, size - HEAD));
+        at += size.next_multiple_of(8);
+    }
+    Ok(all)
+}
+const HEAD: u64 = 16;
+/// Level and kind, as they stand in memory.
+const FILES: u64 = 1 << 32 | 1;
+const SENDER: u64 = 2 << 32 | 1;
+
 pub unsafe fn send_message(number: u64, message: u64, flags: u64) -> i64 {
-    unsafe { send(number, &buffers(message), flags, get(message), get(message + 8)) }
+    unsafe {
+        let mut gifts = vec![];
+        if paired(number).is_some() || named(number).is_some() {
+            const MOST: usize = 253;
+            let extras = match extras(message) { Ok(extras) => extras, Err(error) => return error };
+            for (_, at, size) in extras.into_iter().filter(|e| e.0 == FILES) {
+                for n in 0..size / 4 { match files::find(get::<u32>(at + 4 * n) as u64) { Some(open) => gifts.push(open), None => return -9 } }
+            }
+            if gifts.len() > MOST { return -22; }
+        }
+        send(number, &buffers(message), flags, get(message), get(message + 8), &gifts)
+    }
 }
 
 pub unsafe fn receive_message(number: u64, message: u64, flags: u64) -> i64 {
+    const TELLS_SENDER: u64 = 16;
+    const CLOSES_ON_EXEC: u64 = 0x4000_0000;
+    const IS_CUT: u32 = 0x20;
+    const LOST_SOME: u32 = 8;
     unsafe {
         let from = get::<u64>(message);
-        let mut is_cut = false;
-        let got = receive(number, &buffers(message), flags, from, if from == 0 { 0 } else { message + 8 }, &mut is_cut);
-        if got >= 0 { put(message + 40, 0u64); put(message + 48, if is_cut { 0x20u32 } else { 0 }); }
+        let mut more = More::default();
+        let got = receive(number, &buffers(message), flags, from, if from == 0 { 0 } else { message + 8 }, &mut more);
+        if got < 0 { return got; }
+        let (to, room, mut used) = (get::<u64>(message + 32), if get::<u64>(message + 32) == 0 { 0 } else { get::<u64>(message + 40) }, 0);
+        let mut seen = if more.is_cut { IS_CUT } else { 0 } | (flags & CLOSES_ON_EXEC) as u32;
+        if files::find(number).is_some_and(|o| o.object().is_some_and(|o| o.pair().is_some() || o.local().is_some()) && o.remembers(1, TELLS_SENDER)) {
+            if room >= HEAD + 12 { put(to, HEAD + 12); put(to + 8, SENDER); put(to + HEAD, more.who); used = (HEAD + 16).min(room); } else { seen |= LOST_SOME; }
+        }
+        if !more.gifts.is_empty() {
+            let fit = (room - used).saturating_sub(HEAD) / 4;
+            if (more.gifts.len() as u64) > fit { seen |= LOST_SOME; }
+            let numbers: Vec<i32> = more.gifts.drain(..).take(fit as usize).map(|open| files::add_open(open, flags & CLOSES_ON_EXEC != 0) as i32).collect();
+            if !numbers.is_empty() {
+                let (at, size) = (to + used, HEAD + 4 * numbers.len() as u64);
+                (put(at, size), put(at + 8, FILES));
+                for (n, number) in numbers.iter().enumerate() { put(at + HEAD + 4 * n as u64, *number); }
+                used = (used + size.next_multiple_of(8)).min(room);
+            }
+        }
+        (put(message + 40, used), put(message + 48, seen));
         got
     }
 }
@@ -638,9 +762,9 @@ fn starts_on(level: u64, name: u64) -> bool { (level, name) == (6, 12) }
 
 pub unsafe fn set_option(number: u64, level: u64, name: u64, value: u64, size: i32) -> i64 {
     const ONE_PORT_FOR_MANY: u64 = 15;
-    if let Some(open) = paired(number) {
+    if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
         if level != 1 || name == ONE_PORT_FOR_MANY { return -95; }
-        if matches!(name, 2 | 6 | 9) && size >= 4 { open.remember(level, name, unsafe { get::<i32>(value) } != 0); }
+        if matches!(name, 2 | 6 | 9 | 16) && size >= 4 { open.remember(level, name, unsafe { get::<i32>(value) } != 0); }
         return 0;
     }
     let socket = socket!(number);
@@ -686,9 +810,23 @@ pub unsafe fn get_option(number: u64, level: u64, name: u64, value: u64, size: u
             Err(error) => error,
         };
     }
-    if let Some(open) = paired(number) {
-        let Some(pair) = open.object().and_then(|o| o.pair()) else { return -88 };
-        match (level, name) { (1, 3) => answer[0] = pair.kind() as i32, (1, 4) => answer[0] = pair.take_error(), (1, 7 | 8) => answer[0] = crate::pipes::BUFFER as i32, (1, _) => answer[0] = open.remembers(level, name) as i32, _ => return -95 }
+    const FAMILY: u64 = 39;
+    const PROTOCOL: u64 = 38;
+    if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
+        let Some(object) = open.object() else { return -88 };
+        let (pair, local) = (object.pair(), object.local());
+        let kind = pair.map(|p| p.kind()).or(local.map(|l| l.kind())).map_or(0, |k| k as i32);
+        match (level, name) {
+            (1, 17) => {
+                let who = pair.map(|p| p.about(false).who).or(local.map(|l| l.who())).unwrap_or_default();
+                ([answer[0], answer[1], answer[2]], length) = (who.map(|n| n as i32), 12);
+            }
+            (1, FAMILY) => answer[0] = 1,
+            (1, 30) => answer[0] = local.is_some_and(|l| pair.is_none() && l.listens()) as i32,
+            (1, 28 | 31 | 59) => return -92,
+            (1, 3) => answer[0] = kind, (1, 4) => answer[0] = pair.map_or(0, |p| p.take_error()), (1, 7 | 8) => answer[0] = crate::pipes::BUFFER as i32,
+            (1, _) => answer[0] = open.remembers(level, name) as i32, _ => return -95,
+        }
     } else {
         let socket = socket!(number);
         let open = &socket.0;
@@ -703,6 +841,8 @@ pub unsafe fn get_option(number: u64, level: u64, name: u64, value: u64, size: u
             (1, 4) if socket.take_refusal() => Ok(111),
             (1, 4) => Ok(if socket.is_over.load(SeqCst) && !socket.is_datagram { 0 } else { -socket.failure().unwrap_or(0) as i32 }),
             (1, 30) if socket.is_datagram => Ok(0),
+            (1, FAMILY) => Ok(if unnamed(&socket).0[0] == 2 { 2 } else { 10 }),
+            (1, PROTOCOL) => Ok(if socket.is_datagram { 17 } else { 6 }),
             (1, 13) => ask((0xffff, 0x80)).map(|both| { (answer[1], length) = (both >> 16, 8); both & 0xffff }),
             (1, 20 | 21) => ask((0xffff, if name == 20 { 0x1006 } else { 0x1005 })).map(|ms| { (answer[2], length) = (ms % 1000 * 1000, 16); ms / 1000 }),
             _ => match option(level, name).map_or(Err(NO_SUCH_OPTION), ask) {

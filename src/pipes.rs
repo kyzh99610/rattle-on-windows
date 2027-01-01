@@ -3,11 +3,12 @@
 
 use crate::events::{self, AGAIN, EBADF, EINVAL, EPIPE, ERR, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::signals::{self, RESTARTS};
-use crate::files::Receiver;
+use crate::files::{Open, Parcel, Receiver};
 use crate::shared::{Guard, Pass, Process, Shared, State, pass};
 use std::collections::VecDeque;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Pipes
 
@@ -346,8 +347,123 @@ pub fn between(source: &End, target: &End, size: usize, waits: bool, moves: bool
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Stream = 1, Datagram = 2, Sequence = 5 }
 
-struct Message { bytes: Vec<u8>, start: usize, weight: usize }
-pass!(Message { bytes, start, weight });
+impl Kind { pub fn of(number: u64) -> Option<Kind> { Some(match number { 1 => Kind::Stream, 2 | 3 => Kind::Datagram, 5 => Kind::Sequence, _ => return None }) } }
+
+/// A process, its user and its group, as Linux tells them to the other end.
+pub type Who = [u32; 3];
+pub fn who() -> Who { [crate::family::number(), crate::system::ids(false)[1], crate::system::ids(true)[1]] }
+
+pub struct Message {
+    pub bytes: Vec<u8>,
+    pub start: usize,
+    pub weight: usize,
+    pub who: Who,
+    /// The name of the socket that it came from.
+    pub name: Vec<u8>,
+    /// Open files that came along.
+    pub gifts: Option<Parcel>,
+}
+pass!(Message { bytes, start, weight, who, name, gifts });
+
+/// What was read: how much, how long the message was, and what else came with it.
+#[derive(Default)]
+pub struct Got { pub size: usize, pub whole: usize, pub who: Who, pub name: Vec<u8>, pub gifts: Option<Parcel> }
+
+impl Got {
+    /// For a program that only reads. It loses the open files that came along.
+    pub fn only_bytes(self) -> i64 {
+        if let Some(gifts) = self.gifts { drop(gifts.open()); }
+        self.size as i64
+    }
+}
+
+/// Something with letters in it, which can bring open files along. A process that has that side keeps those until
+/// somebody reads the letter.
+pub trait Mail: State {
+    const SIDES: usize;
+    fn letters(&self, side: usize) -> &VecDeque<Message>;
+    fn letters_mut(&mut self, side: usize) -> &mut VecDeque<Message>;
+}
+
+/// Who should keep what comes to that side. Another process more likely reads it than this one, if both could.
+pub fn keeper<S: State>(shared: &Shared<S>, side: usize) -> Option<Process> {
+    let all = shared.holders(side);
+    all.iter().find(|&&process| process != Process::own()).or(all.first()).copied()
+}
+
+fn find_gifts<S: Mail>(state: &mut S, id: u64) -> Option<(usize, usize)> {
+    (0..S::SIDES).find_map(|side| state.letters(side).iter().position(|m| m.gifts.as_ref().is_some_and(|g| g.id == id)).map(|at| (side, at)))
+}
+
+/// Puts a parcel into other hands.
+fn hand<S: Mail>(shared: &Shared<S>, parcel: Parcel, to: Process) {
+    let id = parcel.id;
+    let new = Parcel::pack(&parcel.open(), to).ok().map(|mut parcel| { parcel.id = id; parcel });
+    let mut state = shared.lock();
+    if let Some((side, at)) = find_gifts(&mut *state, id) { state.letters_mut(side)[at].gifts = new; }
+    drop(state);
+    shared.turn.next();
+}
+
+/// Hands what this process keeps to others who asked for it.
+pub fn pass_on<S: Mail>(shared: &Shared<S>) {
+    loop {
+        let asked = { let state = shared.lock(); (0..S::SIDES).find_map(|side| state.letters(side).iter().filter_map(|m| m.gifts.as_ref()).find(|g| g.is_here() && !g.is_free()).cloned()) };
+        let Some((parcel, to)) = asked.and_then(|parcel| parcel.wanted_by.map(|to| (parcel, to))) else { return };
+        hand(shared, parcel, to);
+    }
+}
+
+/// Gets a parcel here, if it isn't yet. Whoever keeps it only needs a moment, or is gone and the files with it.
+fn bring<S: Mail>(shared: &Shared<S>, id: u64) {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let seen = shared.turn.now();
+        {
+            let mut state = shared.lock();
+            let Some((side, at)) = find_gifts(&mut *state, id) else { return };
+            let gifts = &mut state.letters_mut(side)[at].gifts;
+            let Some(parcel) = gifts else { return };
+            if parcel.is_here() { parcel.wanted_by = None; return; }
+            if Instant::now() >= end || !parcel.keeper.is_alive() { *gifts = None; return; }
+            parcel.wanted_by = Some(Process::own());
+        }
+        shared.turn.wait(seen, Some(Instant::now() + Duration::from_millis(50)));
+    }
+}
+
+/// The same for the first letter that brings something.
+pub fn bring_first<S: Mail>(shared: &Shared<S>, side: usize) {
+    let first = shared.lock().letters(side).iter().find_map(|m| m.gifts.as_ref()).filter(|g| !g.is_here()).map(|g| g.id);
+    if let Some(id) = first { bring(shared, id); }
+}
+
+/// Takes the letter with that parcel, with the parcel in this process.
+pub fn take_out<S: Mail>(shared: &Shared<S>, side: usize, id: u64) -> Option<Message> {
+    bring(shared, id);
+    let mut state = shared.lock();
+    let message = match find_gifts(&mut *state, id) {
+        Some((_, at)) => state.letters_mut(side).remove(at),
+        // Nothing is left of one whose parcel got lost.
+        None => { state.letters_mut(side).retain(|m| m.gifts.is_some()); None }
+    };
+    drop(state);
+    shared.turn.next();
+    message
+}
+
+/// Before this process lets go of a side, somebody else has to take what it keeps for that.
+pub fn leave_letters<S: Mail>(shared: &Shared<S>, side: usize) {
+    let kept: Vec<Parcel> = shared.lock().letters(side).iter().filter_map(|m| m.gifts.clone()).filter(Parcel::is_here).collect();
+    if kept.is_empty() || shared.count(side) > 1 { return; }
+    match shared.holders(side).into_iter().find(|&p| p != Process::own()) {
+        Some(other) => for parcel in kept { hand(shared, parcel, other); },
+        None => {
+            shared.lock().letters_mut(side).clear();
+            for open in kept.into_iter().flat_map(Parcel::open) { if let Some(pair) = open.object().and_then(|o| o.pair()) { pair.break_off(); } }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Side {
@@ -368,8 +484,19 @@ impl Side {
     fn weight(&self) -> usize { self.queue.iter().map(|m| m.weight).sum() }
 }
 
-pub struct Both { sides: [Side; 2], tells_of_ends: bool }
-pass!(Both { sides, tells_of_ends });
+/// Who made an end, and the name that it has.
+#[derive(Clone)]
+pub struct About { pub who: Who, pub name: Vec<u8> }
+pass!(About { who, name });
+
+pub struct Both { sides: [Side; 2], tells_of_ends: bool, about: [About; 2] }
+pass!(Both { sides, tells_of_ends, about });
+
+impl Mail for Both {
+    const SIDES: usize = 2;
+    fn letters(&self, side: usize) -> &VecDeque<Message> { &self[side].queue }
+    fn letters_mut(&mut self, side: usize) -> &mut VecDeque<Message> { &mut self[side].queue }
+}
 
 impl Index<usize> for Both { type Output = Side; fn index(&self, side: usize) -> &Side { &self.sides[side] } }
 impl IndexMut<usize> for Both { fn index_mut(&mut self, side: usize) -> &mut Side { &mut self.sides[side] } }
@@ -387,14 +514,17 @@ impl State for Both {
         }
         for news in &mut other.news { *news += 1; }
     }
+    fn changed(shared: &Shared<Both>) { pass_on(shared); }
 }
 
 /// One of two sockets that are connected with each other and nothing else.
 pub struct Paired { pub both: Arc<Shared<Both>>, pub side: usize, kind: Kind }
 
-pub fn pair(kind: Kind) -> (Paired, Paired) {
+pub fn pair(kind: Kind) -> (Paired, Paired) { let about = About { who: who(), name: vec![] }; pair_of(kind, [about.clone(), about]) }
+
+pub fn pair_of(kind: Kind, about: [About; 2]) -> (Paired, Paired) {
     // Both share a turn, so that waiting for one end hears of everything about it.
-    let both = Shared::new(Both { sides: Default::default(), tells_of_ends: kind != Kind::Datagram }, [1, 1]);
+    let both = Shared::new(Both { sides: Default::default(), tells_of_ends: kind != Kind::Datagram, about }, [1, 1]);
     (Paired { both: both.clone(), side: 0, kind }, Paired { both, side: 1, kind })
 }
 
@@ -409,9 +539,6 @@ fn weight(size: usize) -> usize {
     (size.saturating_sub(pages) + 320).next_power_of_two().max(512) + pages + 256
 }
 
-/// How much was read and how long the message was, or an error.
-type Got = Result<(usize, usize), i64>;
-
 impl Paired {
     pub fn kind(&self) -> Kind { self.kind }
 
@@ -420,15 +547,22 @@ impl Paired {
         Some(Paired { both: Shared::open(id)?, side, kind: [Kind::Stream, Kind::Datagram, Kind::Sequence].into_iter().find(|&k| k as u8 == kind)? })
     }
 
-    fn try_receive(&self, to: &mut [u8], removes: bool) -> Option<Got> {
+    pub fn about(&self, is_own: bool) -> About { self.both.lock().about[if is_own { self.side } else { 1 - self.side }].clone() }
+
+    /// The other end hears that nobody took this connection.
+    fn break_off(&self) { self.both.lock()[1 - self.side].was_reset = true; }
+
+    fn try_receive(&self, to: &mut [u8], removes: bool) -> Option<Result<Got, i64>> {
+        if removes { bring_first(&self.both, self.side); }
         let mut sides = self.both.lock();
         let (own, keeps_messages) = (&mut sides[self.side], self.kind != Kind::Stream);
         if own.was_reset && (keeps_messages || own.queue.is_empty()) {
             own.was_reset = false;
             return Some(Err(-104));
         }
-        if own.queue.is_empty() { return if own.stops_reading && self.kind != Kind::Datagram { Some(Ok((0, 0))) } else { None }; }
-        let (mut done, mut next, mut whole) = (0, 0, 0);
+        if own.queue.is_empty() { return if own.stops_reading && self.kind != Kind::Datagram { Some(Ok(Got::default())) } else { None }; }
+        let (mut done, mut next, mut whole, mut gifts) = (0, 0, 0, None);
+        let (who, name) = own.queue.front().map(|m| (m.who, m.name.clone())).unwrap_or_default();
         while let Some(message) = own.queue.get_mut(next) {
             let left = &message.bytes[message.start..];
             let size = left.len().min(to.len() - done);
@@ -436,23 +570,25 @@ impl Paired {
             done += size;
             whole = if keeps_messages { left.len() } else { done };
             let is_used_up = keeps_messages || size == left.len();
+            // Whoever reads a part of it already gets all the files.
+            if removes { gifts = message.gifts.take(); }
             if !removes { next += 1; } else if is_used_up { own.queue.pop_front(); } else { message.start += size; }
-            if keeps_messages || done == to.len() { break; }
+            if keeps_messages || done == to.len() || gifts.is_some() { break; }
         }
         if removes {
             sides[1 - self.side].news[1] += 1;
             drop(sides);
             self.both.turn.next();
         }
-        Some(Ok((done, whole)))
+        Some(Ok(Got { size: done, whole, who, name, gifts }))
     }
 
-    pub fn receive(&self, to: &mut [u8], removes: bool, waits: bool) -> Got {
+    pub fn receive(&self, to: &mut [u8], removes: bool, waits: bool) -> Result<Got, i64> {
         loop {
             let seen = self.both.turn.now();
             if let Some(result) = self.try_receive(to, removes) { return result; }
             if !waits { return Err(AGAIN); }
-            if self.is_over() { return Ok((0, 0)); }
+            if self.is_over() { return Ok(Got::default()); }
             if signals::interrupts() { return Err(RESTARTS); }
             self.both.turn.wait(seen, None);
         }
@@ -471,16 +607,11 @@ impl Paired {
     pub fn take_error(&self) -> i32 { if std::mem::take(&mut self.both.lock()[self.side].was_reset) { 104 } else { 0 } }
 }
 
-impl Drop for Paired { fn drop(&mut self) { self.both.leave(self.side); } }
-
-impl Object for Paired {
-    fn read(&self, to: &mut [u8]) -> Option<i64> {
-        if to.is_empty() { return Some(0); }
-        self.try_receive(to, true).map(|got| got.map_or_else(|error| error, |got| got.0 as i64))
-    }
-
-    fn write(&self, from: &[u8]) -> Option<i64> {
+impl Paired {
+    /// Writes, with open files that go along with the first byte.
+    pub fn send(&self, from: &[u8], gifts: &mut Option<Parcel>) -> Option<i64> {
         const MOST_AT_ONCE: usize = BUFFER / 2 - 64;
+        let who = who();
         let mut sides = self.both.lock();
         let (kind, other) = (self.kind, 1 - self.side);
         let own = &mut sides[self.side];
@@ -506,7 +637,7 @@ impl Object for Paired {
         loop {
             let size = if kind == Kind::Stream { (from.len() - done).min(MOST_AT_ONCE) } else { from.len() };
             let weight = weight(size);
-            sides[other].queue.push_back(Message { bytes: from[done..done + size].to_vec(), start: 0, weight });
+            sides[other].queue.push_back(Message { bytes: from[done..done + size].to_vec(), start: 0, weight, who, name: vec![], gifts: gifts.take() });
             (done, used) = (done + size, used + weight);
             if done == from.len() || used >= BUFFER { break; }
         }
@@ -516,6 +647,22 @@ impl Object for Paired {
         Some(done as i64)
     }
 
+    /// Packs open files for whoever reads from the other end.
+    pub fn pack(&self, gifts: &[Open]) -> Result<Option<Parcel>, i64> {
+        if gifts.is_empty() { return Ok(None); }
+        keeper(&self.both, 1 - self.side).ok_or(EPIPE).and_then(|keeper| Parcel::pack(gifts, keeper)).map(Some)
+    }
+}
+
+impl Drop for Paired { fn drop(&mut self) { leave_letters(&self.both, self.side); self.both.leave(self.side); } }
+
+impl Object for Paired {
+    fn read(&self, to: &mut [u8]) -> Option<i64> {
+        if to.is_empty() { return Some(0); }
+        self.try_receive(to, true).map(|got| got.map_or_else(|error| error, Got::only_bytes))
+    }
+
+    fn write(&self, from: &[u8]) -> Option<i64> { self.send(from, &mut None) }
     fn ready(&self) -> u32 {
         let sides = self.both.lock();
         let own = &sides[self.side];

@@ -234,10 +234,11 @@ pub fn set_mode(handle: Handle, kind: u32, mode: u32) -> bool {
     unsafe { NtSetEaFile(handle, &mut [0u64; 2], data.as_ptr().cast(), data.len() as u32) >= 0 }
 }
 
-pub fn set_mode_of(place: &[u16], kind: u32, mode: u32) -> bool {
+/// `is_special` is for a file that stands for something else, such as a socket.
+pub fn set_mode_of(place: &[u16], kind: u32, mode: u32, is_special: bool) -> bool {
     const MAY_SET: u32 = 0x10 | 0x80;
     unsafe {
-        let handle = CreateFileW(place.as_ptr(), MAY_SET, 7, std::ptr::null(), 3, 0x0200_0000, 0);
+        let handle = CreateFileW(place.as_ptr(), MAY_SET, 7, std::ptr::null(), 3, if is_special { ITSELF } else { 0x0200_0000 }, 0);
         if handle == INVALID { return false; }
         let is_set = set_mode(handle, kind, mode);
         CloseHandle(handle);

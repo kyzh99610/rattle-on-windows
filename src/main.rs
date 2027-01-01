@@ -12,6 +12,7 @@ mod family;
 mod files;
 mod foreign;
 mod image;
+mod local;
 mod locks;
 mod memory;
 mod net;
