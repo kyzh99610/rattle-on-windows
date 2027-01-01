@@ -38,6 +38,13 @@ const EPERM: i64 = -1;
 static NUMBER: AtomicU32 = AtomicU32::new(0);
 pub fn number() -> u32 { match NUMBER.load(SeqCst) { 0 => std::process::id(), number => number } }
 
+/// A child that is only played so far has no number yet. Until then it goes by this one, which no process has.
+const PLAYED: u32 = 1 << 30;
+/// What the program hears if it asks for its own number.
+pub fn own_number() -> u32 { if acting().is_some() { number() | PLAYED } else { number() } }
+/// What a program calls itself, or another process.
+fn is_own(which: u32) -> bool { which == own_number() }
+
 /// What others can see of a program: who runs it, who started it, how it ended, and the signals that they sent to it.
 pub struct Seat { process: Process, parent: u32, parent_process: Process, group: u32, session: u32, status: Option<u32>, mail: Vec<Info> }
 pass!(Seat { process, parent, parent_process, group, session, status, mail });
@@ -235,13 +242,13 @@ pub fn session_of(which: u64) -> i64 {
 pub fn set_group(which: u64, group: u64) -> i64 {
     let (which, group) = (which as u32, group as u32);
     if (group as i32) < 0 { return EINVAL; }
-    if let Some(child) = acting().filter(|_| which == 0) { child.group.store(group, SeqCst); return 0; }
+    if let Some(child) = acting().filter(|_| which == 0 || is_own(which)) { child.group.store(if is_own(group) { 0 } else { group }, SeqCst); return 0; }
     let which = if which == 0 { number() } else { which };
     ask(which, |seat| { seat.group = if group == 0 { which } else { group }; 0 }).unwrap_or(ESRCH)
 }
 
 pub fn start_session() -> i64 {
-    if let Some(child) = acting() { child.group.store(0, SeqCst); child.has_session.store(1, SeqCst); return number() as i64; }
+    if let Some(child) = acting() { child.group.store(0, SeqCst); child.has_session.store(1, SeqCst); return own_number() as i64; }
     let mut own = seat().lock();
     if own.group == number() { return EPERM; }
     (own.group, own.session) = (number(), number());
@@ -251,7 +258,7 @@ pub fn start_session() -> i64 {
 /// `kill`.
 pub fn kill(to: i32, signal: u64) -> i64 {
     if signal > 64 { return EINVAL; }
-    if to == number() as i32 { return signals::raise(signal, Sender::Process, None); }
+    if to == number() as i32 || is_own(to as u32) { return signals::raise(signal, Sender::Process, None); }
     if to == -1 { return EPERM; }
     let info = Info::new(signal as u32, Sender::Process);
     if to > 0 { return send(to as u32, info); }
@@ -303,6 +310,8 @@ pub struct Newborn {
     pub mask: std::sync::atomic::AtomicU64,
     group: AtomicU32,
     has_session: AtomicU32,
+    /// Whether the keyboard is for the child's group once it has one.
+    takes_terminal: AtomicU32,
     parent: context::Given,
     parent_mask: u64,
     number_to: u64,
@@ -312,6 +321,13 @@ pub struct Newborn {
 pub fn acting() -> Option<&'static Newborn> { context::current().and_then(|c| unsafe { (*c).newborn.as_deref() }) }
 
 const SAME_GROUP: u32 = u32::MAX;
+
+/// Whether the group that gets the terminal is the one of a child that has no number yet. It gets the terminal later.
+pub fn takes_terminal(group: u32) -> bool {
+    let Some(child) = acting().filter(|_| is_own(group)) else { return false };
+    child.takes_terminal.store(1, SeqCst);
+    true
+}
 
 /// `fork`, `vfork`, and `clone` for all but threads.
 pub unsafe fn divide(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to: u64, pointer: u64) -> i64 {
@@ -327,7 +343,7 @@ pub unsafe fn divide(c: &mut Context, flags: u64, stack: u64, parent_to: u64, ch
         actions: Mutex::new(outer.as_ref().map_or_else(signals::actions, |child| *child.actions.lock().unwrap())),
         mask: outer.as_ref().map_or(thread.mask(), |child| child.mask.load(SeqCst)).into(),
         outer, children: Mutex::default(), table: Mutex::new(table),
-        group: SAME_GROUP.into(), has_session: 0.into(), parent: c.give(), parent_mask: thread.mask(), number_to: parent_to,
+        group: SAME_GROUP.into(), has_session: 0.into(), takes_terminal: 0.into(), parent: c.give(), parent_mask: thread.mask(), number_to: parent_to,
     };
     // The child's handlers would be the parent's, so nothing comes through until it's the parent again.
     thread.set_mask(!0);
@@ -666,6 +682,7 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     let (number, mut its_seat) = if acting.is_some() { (0, None) } else { (number(), Some(seat().clone())) };
     let started = start(&text, folder.as_deref(), |to| {
         let giving = Giving::new(to);
+        if acting.is_some_and(|child| child.takes_terminal.load(SeqCst) != 0) { crate::terminal::set_group(to.process.id, if session == 0 { to.process.id } else { session }); }
         match &its_seat { None => its_seat = Some(new_seat(to, group, session, false)), Some(seat) => { seat.give(to.process, [1, 0]); } }
         let program = Program { path: path.to_string_lossy().into_owned(), args, env };
         Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), copy: None, program: Some(program) })

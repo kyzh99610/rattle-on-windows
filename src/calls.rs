@@ -103,7 +103,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             36 => alarms::tell(a, b),
             37 => alarms::ring_once(a),
             38 => alarms::set(a, b, d),
-            39 => family::number() as i64,
+            39 => family::own_number() as i64,
             40 => files::send_file(a, b, d, e),
             41 => net::socket(a as i32, b as i32, d as i32),
             42 => net::connect(a, b, d as i32),

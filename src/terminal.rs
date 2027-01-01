@@ -108,22 +108,28 @@ pub unsafe fn control(request: u64, to: u64) -> Option<i64> {
     const TELL_SESSION: u64 = 0x5429;
     const FORGET: u64 = 0x540b;
     const SEND: [u64; 3] = [0x5409, 0x540a, 0x5425];
+    // The same with any speed, which newer C libraries ask for.
+    const TELL_ALL: u64 = 0x802c_542a;
+    const SET_ALL: u64 = 0x402c_542b;
+    const SET_ALL_AND_FORGET_KEYS: u64 = 0x402c_542d;
+    const SPEED: u32 = 38_400;
     unsafe {
         Some(match request {
-            TELL => {
+            TELL | TELL_ALL => {
                 let state = state().lock();
                 put(to, state.flags);
                 put(to + 16, 0u8);
                 put(to + 17, state.letters);
+                if request == TELL_ALL { put(to + 36, [SPEED; 2]); }
                 0
             }
-            SET..=SET_AND_FORGET_KEYS => {
+            SET..=SET_AND_FORGET_KEYS | SET_ALL..=SET_ALL_AND_FORGET_KEYS => {
                 let (flags, letters) = (get::<[u32; 4]>(to), get::<[u8; 19]>(to + 17));
                 let mut state = state().lock();
                 (state.flags, state.letters) = (flags, letters);
                 drop(state);
                 apply(flags);
-                if request == SET_AND_FORGET_KEYS { forget_keys(); }
+                if matches!(request, SET_AND_FORGET_KEYS | SET_ALL_AND_FORGET_KEYS) { forget_keys(); }
                 0
             }
             FORGET => { if to != 1 { forget_keys(); } 0 }
@@ -135,9 +141,8 @@ pub unsafe fn control(request: u64, to: u64) -> Option<i64> {
                 0
             }
             SET_GROUP => {
-                let (group, session) = (get::<u32>(to), family::session_of(0) as u32);
-                let mut state = state().lock();
-                (state.group, state.session) = (group, session);
+                let group = get::<u32>(to);
+                if !family::takes_terminal(group) { set_group(group, family::session_of(0) as u32); }
                 0
             }
             TELL_SESSION => { put(to, family::session_of(0) as u32); 0 }
@@ -147,6 +152,12 @@ pub unsafe fn control(request: u64, to: u64) -> Option<i64> {
             _ => return None,
         })
     }
+}
+
+/// The keyboard is for this group of that session from now on.
+pub fn set_group(group: u32, session: u32) {
+    let mut state = state().lock();
+    (state.group, state.session) = (group, session);
 }
 
 fn forget_keys() {
