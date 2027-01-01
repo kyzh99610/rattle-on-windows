@@ -27,7 +27,8 @@ mod terminal;
 mod testing;
 mod win;
 
-pub const STACK_BYTES: u64 = 8 << 20;
+/// How large the first thread's stack may get, which others read as their limit too. RATTLE_WIN_STACK is a number of MB.
+pub static STACK_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("RATTLE_WIN_STACK").ok().and_then(|text| text.parse::<u64>().ok()).unwrap_or(8).clamp(1, 1 << 20) << 20);
 
 fn main() {
     family::born();
@@ -63,7 +64,7 @@ fn run(file: Vec<u8>, args: &[String]) -> Result<(), String> {
         eprintln!("[loaded at {:#x}: {}]", image.base, image.summary);
     }
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.clone().into_bytes()).collect();
-    let stack = image::make_stack(&image, &args, &family::variables(), STACK_BYTES)?;
+    let stack = image::make_stack(&image, &args, &family::variables(), *STACK_BYTES)?;
     prepare();
     context::Context::new(image.entry, stack).start(0)
 }

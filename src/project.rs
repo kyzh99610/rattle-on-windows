@@ -101,9 +101,10 @@ fn toolchain() -> Result<PathBuf> {
     full(&folder)
 }
 
-/// `folder` has its specs/, lemmas/ and proofs/, if there are any, and `out` gets what is made of it.
+/// `folder` has its specs/, lemmas/ and proofs/, if there are any, and `out` gets what is made of it. `library` names the
+/// crates of the standard library that its code can use.
 #[derive(Clone)]
-pub struct Crate { pub name: String, pub folder: PathBuf, pub root: PathBuf, pub out: PathBuf, pub is_library: bool, pub keeps_tests: bool }
+pub struct Crate { pub name: String, pub library: Vec<&'static str>, pub folder: PathBuf, pub root: PathBuf, pub out: PathBuf, pub is_library: bool, pub keeps_tests: bool }
 
 impl Crate {
     pub fn made(&self, kind: &str) -> PathBuf { self.out.join(format!("{}.{kind}", self.name)) }
@@ -117,7 +118,7 @@ fn read_crate(folder: &Path) -> Result<Crate> {
     }
     let root = ["main.rt", "main.rs", "lib.rt", "lib.rs"].map(|f| folder.join("src").join(f)).into_iter().find(|f| f.is_file())
         .ok_or_else(|| format!("{} has no src/main.rt or src/lib.rt", folder.display()))?;
-    Ok(Crate { is_library: root.file_stem().is_some_and(|s| s == "lib"), keeps_tests: false, out: folder.join("target"), name, folder, root })
+    Ok(Crate { library: vec!["core", "std"], is_library: root.file_stem().is_some_and(|s| s == "lib"), keeps_tests: false, out: folder.join("target"), name, folder, root })
 }
 
 /// The crate and those that it uses, each after the ones that it needs itself. All of them go in its own `target`.
@@ -130,14 +131,16 @@ fn crates_of(folder: &Path, with_tests: bool) -> Result<Vec<Crate>> {
 }
 
 fn add_crates(folder: &Path, with_tests: bool, above: &mut Vec<PathBuf>, found: &mut Vec<Crate>) -> Result<()> {
-    let this = read_crate(folder)?;
+    let mut this = read_crate(folder)?;
     if found.iter().any(|c| c.folder == this.folder) { return Ok(()); }
     if above.contains(&this.folder) { return Err(format!("{} uses itself", this.name)); }
     if !above.is_empty() && !this.is_library { return Err(format!("{} is a program, so no other crate can use it", this.name)); }
     above.push(this.folder.clone());
     for list in if with_tests { &["deps.txt", "test-deps.txt"][..] } else { &["deps.txt"] } {
         let Ok(deps) = std::fs::read_to_string(this.folder.join(list)) else { continue };
-        for line in deps.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) { add_crates(&this.folder.join(line), false, above, found)?; }
+        for line in deps.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            match LIBRARY.iter().find(|&&l| l == line) { Some(one) => if !this.library.contains(one) { this.library.push(one) }, None => add_crates(&this.folder.join(line), false, above, found)? }
+        }
     }
     above.pop();
     if found.iter().any(|c| c.name == this.name) || LIBRARY.contains(&this.name.as_str()) { return Err(format!("two crates are named `{}`, so rename one", this.name)); }

@@ -476,7 +476,7 @@ pub fn born() {
             (_, Some(Program { path, args, env })) => {
                 let _ = system::PROGRAM.set(path.clone().into());
                 let loaded = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|file| image::load(&file));
-                let stack = loaded.and_then(|image| Ok((image.entry, image::make_stack(&image, &args, &env, crate::STACK_BYTES)?)));
+                let stack = loaded.and_then(|image| Ok((image.entry, image::make_stack(&image, &args, &env, *crate::STACK_BYTES)?)));
                 match stack { Ok((entry, stack)) => Context::new(entry, stack), Err(problem) => fails(&format!("{path}: {problem}")) }
             }
             _ => fails("there is nothing to run"),

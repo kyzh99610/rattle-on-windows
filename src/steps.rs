@@ -228,9 +228,9 @@ impl Build {
         step.word("--logic-hashes").word(self.given(&format!("{BUILT}/bazel/{linux}logic.hashes"))).word("--checked-logic").word(self.given(&format!("{BUILT}/bazel/checked_{linux}logic")));
     }
 
-    fn interfaces(&self, step: &mut Step, below: &[Crate]) {
+    fn interfaces(&self, step: &mut Step, of: &Crate, below: &[Crate]) {
         for (option, kind) in [("--interface", "rti"), ("--codegen-interface", "rtc")] {
-            for c in ["core", "std"] { step.word(option).word(self.library(kind, c)); }
+            for c in LIBRARY.iter().filter(|c| of.library.contains(c)) { step.word(option).word(self.library(kind, c)); }
             for c in below { step.file(option, &c.made(kind)); }
         }
     }
@@ -256,12 +256,12 @@ impl Build {
     pub fn code(&self, of: &Crate, below: &[Crate]) -> Result<()> {
         make_folder(&of.out)?;
         let mut bodies = self.step();
-        self.interfaces(&mut bodies, below);
+        self.interfaces(&mut bodies, of, below);
         bodies.word("--export-output").word(from(&self.here, &of.made("rtg")));
         self.source(&mut bodies, of)?;
         if of.is_library {
             let mut interface = self.step();
-            self.interfaces(&mut interface, below);
+            self.interfaces(&mut interface, of, below);
             interface.word("--codegen-output").word(from(&self.here, &of.made("rtc")));
             self.source(&mut interface, of)?;
             self.run("interface", of, &of.made("rti"), &interface)?;
@@ -279,12 +279,12 @@ impl Build {
         let mut theorem = self.step();
         for word in options { theorem.word(word); }
         self.logic(&mut theorem, false);
-        self.interfaces(&mut theorem, below);
+        self.interfaces(&mut theorem, of, below);
         self.contracts(&mut theorem, below);
         if of.is_library {
             let mut contracts = self.step();
             self.logic(&mut contracts, false);
-            self.interfaces(&mut contracts, below);
+            self.interfaces(&mut contracts, of, below);
             self.contracts(&mut contracts, below);
             // This one of the proofs holds impls that the contracts need.
             let impls = proofs.iter().filter(|p| p.0 == "Impls.antt" || p.0.starts_with("Impls/")).map(|p| (format!("../proofs/{}", p.0), p.1.clone()));
@@ -328,7 +328,7 @@ impl Build {
     pub fn test_list(&self, of: &Crate, below: &[Crate]) -> Result<String> {
         make_folder(&of.out)?;
         let (mut step, output) = (self.step(), of.made("list"));
-        self.interfaces(&mut step, below);
+        self.interfaces(&mut step, of, below);
         self.source(&mut step, of)?;
         self.run("test-list", of, &output, &step)?;
         std::fs::read_to_string(&output).map_err(|e| format!("{}: {e}", output.display()))
@@ -339,11 +339,11 @@ impl Build {
         self.needs(&format!("{BUILT}/library/core/core.rts"))?;
         make_folder(output.parent().expect("it's in a folder"))?;
         remove(output)?;
-        let (mut words, mut names) = (vec!["--unproved".to_string()], "core,std".to_string());
+        let (mut words, mut names) = (vec!["--unproved".to_string()], String::new());
         words.extend_from_slice(options);
         words.extend(LIBRARY.map(|c| format!("{c}={}", self.library("rti", c))));
         for c in crates {
-            words.push(format!("{}={},{names}", c.name, from(&self.here, &c.root)));
+            words.push(format!("{}={},{}{names}", c.name, from(&self.here, &c.root), c.library.join(",")));
             names += &format!(",{}", c.name);
         }
         let last = &crates.last().expect("there is a crate").name;
@@ -399,7 +399,7 @@ impl Build {
     /// Writes the Rust functions that a crate's `extern "Rust"` blocks call.
     pub fn shims(&self, of: &Crate, below: &[Crate], output: &Path) -> Result<()> {
         let mut step = self.step();
-        self.interfaces(&mut step, below);
+        self.interfaces(&mut step, of, below);
         self.source(&mut step, of)?;
         self.run("shims", of, output, &step)
     }
@@ -417,7 +417,7 @@ impl Build {
         let mut step = self.step();
         step.word("--trial").word("--untracked");
         self.logic(&mut step, false);
-        self.interfaces(&mut step, below);
+        self.interfaces(&mut step, of, below);
         self.contracts(&mut step, below);
         for c in LIBRARY { step.word("--records").word(self.library("contracts.records", c)); }
         for c in below { step.file("--records", &c.made("contracts.records")); }

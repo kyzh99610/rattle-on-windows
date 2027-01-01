@@ -102,7 +102,10 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
 
     let size = segments.iter().map(|s| s.address.saturating_add(s.in_memory)).max().ok_or("the program is empty")?;
     let lowest = segments.iter().map(|s| s.address).min().unwrap_or(0) & !(STEP - 1);
-    if size >= 1 << 31 || segments.iter().any(|s| s.in_file > s.in_memory) { return Err("the program is malformed or over 2 GB".into()); }
+    if size >= 1 << 40 || segments.iter().any(|s| s.in_file > s.in_memory) { return Err("the program is malformed".into()); }
+    // A jump reaches 2 GB. C code comes first in large programs, so what is added to it goes before that.
+    let is_large = size >= 1 << 31;
+    if is_large && is_fixed { return Err("a program of over 2 GB has to be position-independent".into()); }
     let size = size.next_multiple_of(PAGE);
     let align = segments.iter().map(|s| s.align).max().unwrap_or(PAGE).max(PAGE);
     if !align.is_power_of_two() || align > 1 << 30 { return Err("the program asks for an odd alignment".into()); }
@@ -140,18 +143,20 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
     if is_fixed && !space { return Err("the addresses that this program needs are taken. Try again, or build it position-independent".into()); }
     let space = if is_fixed { lowest } else { memory::somewhere(USUAL_PLACE, total, MEM_RESERVE | MEM_COMMIT) };
     if space == 0 { return Err("Windows has no memory left for the program".into()); }
-    let base = if is_fixed { 0 } else { space.next_multiple_of(align) };
+    let base = if is_fixed { 0 } else if is_large { (space + stubs).next_multiple_of(align) } else { space.next_multiple_of(align) };
+    let first_stub = if is_large { base - stubs } else { base + size };
     for s in &segments {
         let bytes = file.get(s.offset as usize..(s.offset + s.in_file) as usize).ok_or("the file is cut short")?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + s.address) as *mut u8, bytes.len()) };
     }
 
-    for (index, &(address, length, call)) in sites.iter().enumerate() {
-        let stub = base + size + (index * STUB) as u64;
-        unsafe { aim(base + address, length, call, stub) };
-    }
     let mut without_room = vec![];
-    let stub_at = |index: usize| base + size + (sites.len() * STUB + index * rewrite::STUB) as u64;
+    for (index, &(address, length, call)) in sites.iter().enumerate() {
+        let (site, stub) = (base + address, first_stub + (index * STUB) as u64);
+        unsafe { aim(site, length, call, stub) };
+        if !is_near(site, stub) { without_room.push((site, stub)); }
+    }
+    let stub_at = |index: usize| first_stub + (sites.len() * STUB + index * rewrite::STUB) as u64;
     let numbered: Vec<(usize, &rewrite::Patch)> = found.patches.iter().enumerate().collect();
     std::thread::scope(|scope| {
         let threads: Vec<_> = numbered.chunks(numbered.len().div_ceil(rewrite::workers()).max(256)).map(|part| scope.spawn(move || {
@@ -164,10 +169,10 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         })).collect();
         threads.into_iter().try_for_each(|t| t.join().unwrap())
     })?;
-    for (index, patch) in numbered { if !patch.has_room { without_room.push((base + patch.at, stub_at(index))); } }
+    for (index, patch) in numbered { if !patch.has_room || !is_near(base + patch.at, stub_at(index)) { without_room.push((base + patch.at, stub_at(index))); } }
     without_room.sort_unstable();
     let call = |p: &rewrite::Patch| (base + p.at + p.before.iter().map(|i| i.len() as u64).sum::<u64>(), matches!(p.what, rewrite::What::Call));
-    let _ = STUBS.set(Stubs { start: base + size, sites: sites.iter().map(|s| base + s.0 + s.1 as u64 - 2).collect(), patches: found.patches.iter().map(call).collect() });
+    let _ = STUBS.set(Stubs { start: first_stub, sites: sites.iter().map(|s| base + s.0 + s.1 as u64 - 2).collect(), patches: found.patches.iter().map(call).collect() });
     for &at in &found.traps { unsafe { ((base + at) as *mut [u8; 2]).write_unaligned([0x0f, 0x0b]) }; }
     found.traps.sort_unstable();
 
@@ -175,8 +180,8 @@ pub fn load(file: &[u8]) -> Result<Image, String> {
         let protect = if s.flags & 1 != 0 { PAGE_EXECUTE_READ } else if s.flags & 2 != 0 { PAGE_READWRITE } else { PAGE_READONLY };
         set_rights(base + s.address, s.in_memory, protect)?;
     }
-    set_rights(base + size, stubs, PAGE_EXECUTE_READ)?;
-    unsafe { FlushInstructionCache(GetCurrentProcess(), base as *const _, (size + stubs) as usize) };
+    set_rights(first_stub, stubs, PAGE_EXECUTE_READ)?;
+    unsafe { FlushInstructionCache(GetCurrentProcess(), space as *const _, total as usize) };
     START.store(base, Relaxed);
     WHOLE[0].store(space, Relaxed);
     WHOLE[1].store(space + total, Relaxed);
@@ -235,10 +240,13 @@ unsafe fn aim(site: u64, length: usize, call: u32, stub: u64) {
     unsafe { put_jump(site, length, stub, &code) };
 }
 
+/// Whether a jump can reach that far.
+fn is_near(site: u64, stub: u64) -> bool { i32::try_from(stub.wrapping_sub(site + 5) as i64).is_ok() }
+
 unsafe fn put_jump(site: u64, length: usize, stub: u64, code: &[u8]) {
     let mut jump = vec![0xe9];
     jump.extend((stub.wrapping_sub(site + 5) as i32).to_le_bytes());
-    if length < jump.len() { jump = vec![0x0f, 0x0b]; }
+    if length < jump.len() || !is_near(site, stub) { jump = vec![0x0f, 0x0b]; }
     jump.resize(length, 0x90);
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());

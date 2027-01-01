@@ -463,7 +463,7 @@ pub unsafe fn clock(which: u64, to: u64) -> i64 {
 
 /// What a program may have of something, now and at most.
 fn limit(of: u64) -> [u64; 2] {
-    match of { 3 => [crate::STACK_BYTES, u64::MAX], 9 => [*memory::LIMIT; 2], _ => [u64::MAX; 2] }
+    match of { 3 => [*crate::STACK_BYTES, u64::MAX], 9 => [*memory::LIMIT; 2], _ => [u64::MAX; 2] }
 }
 
 unsafe fn system_information(to: u64) -> i64 {

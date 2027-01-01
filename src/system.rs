@@ -34,7 +34,7 @@ pub fn text(name: &str) -> Option<String> {
             let most = memory::LIMIT.to_string();
             format!("{:<26}{:<21}{:<21}{:<10}\n", "Limit", "Soft Limit", "Hard Limit", "Units")
                 + &line("Max data size", "unlimited", "unlimited")
-                + &line("Max stack size", &crate::STACK_BYTES.to_string(), "unlimited")
+                + &line("Max stack size", &(*crate::STACK_BYTES).to_string(), "unlimited")
                 + &line("Max address space", &most, &most)
         }
         "/proc/uptime" => { let ms = unsafe { GetTickCount64() }; format!("{0}.{1:02} {0}.{1:02}\n", ms / 1000, ms % 1000 / 10) }

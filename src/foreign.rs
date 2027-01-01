@@ -160,8 +160,12 @@ impl Build {
         let code = self.c_objects(foreign, &out)?;
         let rust = self.rust_library(foreign, below, &out)?;
 
+        let (support, made) = (out.join("support.c"), out.join("support.o"));
+        write(&support, include_str!("support.c"))?;
+        run(self.c_compiler(false)?.args(["-O2", "-c", "-o", &from(&self.here, &made), &from(&self.here, &support)]), "what this program adds to C code doesn't compile")?;
+
         let mut link = self.c_compiler(code.iter().any(|c| c.1))?;
-        link.args(["-static-pie", "-o", &from(&self.here, &image), &from(&self.here, &imports)]).args(code.iter().map(|c| from(&self.here, &c.0)));
+        link.args(["-static-pie", "-Wl,--wrap=main", "-o", &from(&self.here, &image), &from(&self.here, &imports), &from(&self.here, &made)]).args(code.iter().map(|c| from(&self.here, &c.0)));
         if let Some(library) = rust { link.arg(from(&self.here, &library)).arg("-lunwind"); }
         for c in foreign { link.args(lines(&c.folder.join("c").join(C_OPTIONS)).iter().filter(|o| is_for_linking(o))); }
         run(&mut link, &format!("the C code of {} doesn't link", last.name))?;
