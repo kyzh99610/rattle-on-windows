@@ -188,7 +188,9 @@ impl Giving<'_> {
             What::Epoll(epoll) => (EPOLL, epoll.give(self)?),
             What::Object(object) => object.give(self.to).ok_or(-11i64)?,
         };
-        let pump = open.pump.get().filter(|pump| pump.pipe.give(self.to.process, [1, 0])).map(|pump| pump.pipe.id);
+        // Each process finds the keyboard by itself.
+        let has_keyboard = matches!(open.what, What::File(handle) if is_console(handle));
+        let pump = open.pump.get().filter(|pump| !has_keyboard && pump.pipe.give(self.to.process, [1, 0])).map(|pump| pump.pipe.id);
         (self.given[at].kind, self.given[at].rest, self.given[at].pump) = (kind, rest, pump);
         Ok(at as u32)
     }
@@ -221,7 +223,7 @@ fn unpack(given: &Given) -> (Vec<Open>, Table) {
             kind => events::receive(kind, &mut &one.rest[..]).map_or(What::File(INVALID), What::Object),
         };
         let pump = OnceLock::new();
-        if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End { pipe, writes: false }); }
+        if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End::new(pipe, false)); }
         Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into() })
     }).collect();
     for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
@@ -686,16 +688,18 @@ fn folder_error(name: &[u16]) -> Option<i64> {
 /// A file that Linux has in `/dev`. None of them can be changed by a program that has no special rights.
 unsafe fn is_device(at: u64) -> bool { at != 0 && unsafe { CStr::from_ptr(at as *const _) }.to_str().is_ok_and(|name| proc::device(name).is_some()) }
 
-/// The folder that has a link for each open file.
-fn is_numbers(name: &str) -> bool { matches!(name.trim_end_matches('/'), "/proc/self/fd" | "/proc/thread-self/fd" | "/dev/fd") || name.trim_end_matches('/').strip_prefix("/proc/").and_then(|n| n.strip_suffix("/fd")).is_some_and(|n| n.parse() == Ok(family::number())) }
+/// The numbers of all open files.
+pub fn numbers() -> Vec<usize> { table().lock().unwrap().iter().enumerate().filter(|(_, entry)| entry.is_some()).map(|(n, _)| n).collect() }
 
-struct Numbers;
-impl Object for Numbers {
+/// A folder that only Linux has.
+struct OwnFolder(String);
+impl Object for OwnFolder {
+    fn folder(&self) -> Option<&str> { Some(&self.0) }
     fn read(&self, _to: &mut [u8]) -> Option<i64> { Some(EISDIR) }
     fn ready(&self) -> u32 { events::IN | events::OUT }
     fn turn(&self) -> &events::Turn { static NEVER: events::Turn = events::Turn::new(); &NEVER }
     fn news(&self) -> [u32; 2] { [0; 2] }
-    fn mode(&self) -> u32 { 0o040500 }
+    fn mode(&self) -> u32 { 0o040555 }
 }
 
 /// What `stat` says of a file that only Linux has.
@@ -705,7 +709,7 @@ unsafe fn describe_own(at: u64, to: u64, follows: bool) -> Option<i64> {
         if let Some((mode, place)) = proc::device(name) { describe_device(mode, place, to); return Some(0); }
         let link = proc::link(name);
         if !follows && let Some(link) = link { describe_as(0o120777, 7, link.len() as u64, to); return Some(0); }
-        if is_numbers(name) { describe_as(0o040500, 8, 0, to); return Some(0); }
+        if proc::folder(name).is_some() { describe_as(0o040555, 8, 0, to); return Some(0); }
         // Such a link leads to the open file itself, even if that has no name any more.
         let number = proc::number_in(name)?;
         Some(if find_any(number).is_some() { fstat(number, to) } else { ENOENT })
@@ -746,6 +750,31 @@ macro_rules! path { ($folder:expr, $at:expr) => { match path($folder, $at) { Ok(
 macro_rules! own_path { ($folder:expr, $at:expr) => { match own_path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
 macro_rules! plain_path { ($folder:expr, $at:expr) => { match plain_path($folder, $at) { Ok(path) => path, Err(error) => return error } } }
 
+const OWN_FOLDERS: [&str; 4] = ["/proc", "/dev", "/dev/pts", ""];
+/// Which of these is the current folder, counted from 2. 1 is none, and 0 that nobody has looked yet.
+static OWN_HERE: AtomicU32 = AtomicU32::new(0);
+
+fn own_folder_here() -> Option<&'static str> {
+    tree::root()?;
+    let which = |folder: &std::path::Path| { let name = linux_name(&folder.to_string_lossy()); OWN_FOLDERS.iter().position(|own| *own == name.trim_end_matches('/')).map_or(1, |at| at as u32 + 2) };
+    let now = match (family::acting(), OWN_HERE.load(SeqCst)) {
+        (Some(child), _) if let Some(folder) = &*child.folder.lock().unwrap() => which(folder),
+        (_, 0) => { let now = which(&std::env::current_dir().ok()?); OWN_HERE.store(now, SeqCst); now }
+        (_, known) => known,
+    };
+    OWN_FOLDERS.get((now as usize).wrapping_sub(2)).copied()
+}
+
+/// The whole name of something in a folder that only Linux has, if the folder is open and the name begins there.
+unsafe fn in_own_folder(folder: u64, name: u64) -> Option<std::ffi::CString> {
+    if name == 0 || matches!(unsafe { get::<u8>(name) }, b'/' | 0) { return None; }
+    let text = unsafe { CStr::from_ptr(name as *const _) }.to_str().ok()?;
+    if folder == HERE { return std::ffi::CString::new(format!("{}/{text}", own_folder_here()?)).ok(); }
+    let open = find_any(folder)?;
+    let place = match open.options.load(SeqCst) { n if n & IS_DEV != 0 => "/dev", n if n & IS_PTS != 0 => "/dev/pts", _ => open.object()?.folder()? };
+    std::ffi::CString::new(format!("{place}/{text}")).ok()
+}
+
 pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 { unsafe { open_new(folder, name, flags, 0o666) } }
 
 /// `open`, with the permissions for the file if this makes a new one.
@@ -767,6 +796,8 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         let status = (flags & !PASSING) as u32 | LARGE;
         let closes = flags & CLOSES_ON_EXEC != 0;
         if name == 0 { return -14; }
+        let whole = in_own_folder(folder, name);
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
         if let Ok(text) = CStr::from_ptr(name as *const _).to_str() {
             let (own, device) = (proc::text(text), system::device(text));
             if own.is_some() || device.is_some() || is_device(name) {
@@ -791,7 +822,7 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
                 if flags & STAYS_WITHOUT == 0 && ptys::own() == ptys::NONE { side.become_own(); }
                 return add(What::Object(Box::new(side)), status, closes);
             }
-            if is_numbers(text) { return if flags & 3 != 0 { EISDIR } else { add(What::Object(Box::new(Numbers)), status, closes) }; }
+            if proc::folder(text).is_some() { return if flags & 3 != 0 { EISDIR } else { add(What::Object(Box::new(OwnFolder(text.trim_end_matches('/').into()))), status, closes) }; }
             if let Some(number) = proc::number_in(text) { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
         }
         let is_link_itself = flags & NOT_THROUGH_LINKS != 0 || creates && fresh;
@@ -834,7 +865,9 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         let mode = new_mode(mode);
         if is_new && mode != 0o644 { tree::set_mode(handle, 0o100000, mode); }
         if is_new && let Some(maker) = system::maker() { tree::set_owner_of(&name, maker, false); }
-        add(What::File(handle), status, closes)
+        let open = new_open(What::File(handle), status);
+        match CStr::from_ptr(at as *const _).to_bytes() { b"/dev" | b"/dev/" => open.options.store(IS_DEV, SeqCst), b"/dev/pts" | b"/dev/pts/" => open.options.store(IS_PTS, SeqCst), _ => {} }
+        add_open(open, closes)
     }
 }
 
@@ -927,6 +960,9 @@ pub fn find_socket(name: &[u8]) -> Result<u64, i64> {
 
 /// For a file that Linux has in memory only. It counts no names for it.
 const HAS_NO_NAME: u32 = 1 << 31;
+/// The folders of devices, where names may stand for what isn't there.
+const IS_DEV: u32 = 1 << 29;
+const IS_PTS: u32 = 1 << 30;
 
 /// Opens a file with this text that is gone once it's closed.
 pub fn passing(text: &[u8], status: u32, closes: bool) -> i64 {
@@ -1066,12 +1102,17 @@ unsafe fn describe_as(mode: u32, index: u64, size: u64, to: u64) {
         put(to + 28, system::owner());
         put(to + 48, size);
         put(to + 56, 4096u64);
+        // As if all of these were as old as the program.
+        let time = <[u64; 2]>::from(rules::seconds_and_nanoseconds(Process::own().started.saturating_sub(116_444_736_000_000_000)));
+        for at in [72, 88, 104] { put(to + at, time); }
     }
 }
 
 /// `stat` and `lstat`, which doesn't follow a symbolic link.
 pub unsafe fn stat(folder: u64, name: u64, to: u64, follows: bool) -> i64 {
     unsafe {
+        let whole = in_own_folder(folder, name);
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
         if let Some(result) = describe_own(name, to, follows) { return result; }
         if let Some(text) = text_of(name) { describe_as(0o100444, 6, text.len() as u64, to); return 0; }
         let follows = follows || ending(name).1;
@@ -1172,11 +1213,9 @@ struct Entry { name: String, kind: u8, index: u64 }
 const DEVICE: u8 = 2;
 const LINK: u8 = 10;
 
-/// What the folder of this program's open files has in it.
-fn list_numbers() -> Vec<Entry> {
-    let all = table().lock().unwrap();
-    let numbers = all.iter().enumerate().rev().filter(|(_, entry)| entry.is_some()).map(|(n, _)| Entry { name: n.to_string(), kind: LINK, index: n as u64 + 2 });
-    numbers.chain(["..", "."].map(|n| Entry { name: n.into(), kind: 4, index: 1 })).collect()
+fn list_own(folder: &str) -> Option<Vec<Entry>> {
+    let inside = proc::folder(folder)?.into_iter().enumerate().rev().map(|(n, (name, kind))| Entry { name, kind, index: n as u64 + 2 });
+    Some(inside.chain(["..", "."].map(|n| Entry { name: n.into(), kind: 4, index: 1 })).collect())
 }
 
 fn list(handle: Handle) -> Option<Vec<Entry>> {
@@ -1204,7 +1243,7 @@ pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
     let open = open!(number);
     if open.kind() != Kind::Folder { return ENOTDIR; }
     let mut left = open.list.lock().unwrap();
-    if left.is_none() { *left = match open.what { What::File(handle) => list(handle), _ => Some(list_numbers()) }; }
+    if left.is_none() { *left = match open.what { What::File(handle) => list(handle), _ => open.object().and_then(|object| object.folder()).and_then(list_own) }; }
     let Some(left) = left.as_mut() else { return -20 };
     let mut used = 0;
     while let Some(entry) = left.last() {
@@ -1226,6 +1265,8 @@ pub unsafe fn read_folder(number: u64, to: u64, size: u64) -> i64 {
 
 pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
     unsafe {
+        let whole = in_own_folder(folder, name);
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
         let special = if name == 0 { None } else { CStr::from_ptr(name as *const _).to_str().ok().and_then(proc::link) };
         let target = match special {
             Some(text) => text,
@@ -1360,7 +1401,7 @@ fn outcome(result: std::io::Result<()>) -> i64 {
 
 /// A child that shares its parent's memory has a folder of its own all the same.
 fn enter(folder: PathBuf) -> i64 {
-    let Some(child) = family::acting() else { return outcome(std::env::set_current_dir(folder)) };
+    let Some(child) = family::acting() else { OWN_HERE.store(0, SeqCst); let result = outcome(std::env::set_current_dir(folder)); OWN_HERE.store(0, SeqCst); return result };
     *child.folder.lock().unwrap() = std::path::absolute(folder).ok();
     0
 }
@@ -1515,6 +1556,9 @@ pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
     const WRITES: u64 = 2;
     if mode & !7 != 0 { return EINVAL; }
     unsafe {
+        let whole = in_own_folder(folder, name);
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
+        if name != 0 && CStr::from_ptr(name as *const _).to_str().is_ok_and(|name| proc::link(name).is_some() || proc::folder(name).is_some()) { return if mode & 2 != 0 { -13 } else { 0 }; }
         if is_device(name) { return if mode & 1 != 0 { -13 } else { 0 }; }
         if text_of(name).is_some() { return if mode & 3 != 0 { -13 } else { 0 }; }
         let name = path!(folder, name);

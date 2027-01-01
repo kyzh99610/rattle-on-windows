@@ -46,19 +46,22 @@ pub fn own_number() -> u32 { if acting().is_some() { number() | PLAYED } else { 
 fn is_own(which: u32) -> bool { which == own_number() }
 
 /// What others can see of a program: who runs it, who started it, how it ended, and the signals that they sent to it.
-pub struct Seat { process: Process, parent: u32, parent_process: Process, group: u32, session: u32, status: Option<u32>, halted: u32, mail: Vec<Info> }
-pass!(Seat { process, parent, parent_process, group, session, status, halted, mail });
+pub struct Seat { process: Process, parent: u32, parent_process: Process, group: u32, session: u32, terminal: u64, title: Vec<u8>, status: Option<u32>, halted: u32, mail: Vec<Info> }
+pass!(Seat { process, parent, parent_process, group, session, terminal, title, status, halted, mail });
 impl State for Seat { const MOST: usize = 1 << 14; fn closed(&mut self, _side: usize) {} }
 
 fn seat_of(number: u32) -> u64 { (number as u64) << 32 | u32::MAX as u64 }
 
 static SEAT: OnceLock<Arc<Shared<Seat>>> = OnceLock::new();
 
+/// What others see of the line that a program was started with.
+fn title(mut line: Vec<u8>) -> Vec<u8> { line.truncate(1 << 11); line }
+
 /// This program's own. Most never need one.
 fn seat() -> &'static Arc<Shared<Seat>> {
     SEAT.get_or_init(|| {
         let none = Process { id: 1, started: 0 };
-        let seat = Shared::with_id(seat_of(number()), Seat { process: Process::own(), parent: 1, parent_process: none, group: number(), session: number(), status: None, halted: 0, mail: vec![] }, [1, 0]);
+        let seat = Shared::with_id(seat_of(number()), Seat { process: Process::own(), parent: 1, parent_process: none, group: number(), session: number(), terminal: ptys::own(), title: title(image::born_with(0)), status: None, halted: 0, mail: vec![] }, [1, 0]);
         seat.publish();
         seat
     })
@@ -145,6 +148,72 @@ fn about_halt(number: u32, now: u32) -> Info {
 
 /// A signal halted this program, or it goes on.
 pub fn tell_halted(now: u32) { if let Some(seat) = SEAT.get() { seat.lock().halted = now; } }
+
+/// This program belongs to another terminal now.
+pub fn tell_terminal(terminal: u64) { if let Some(seat) = SEAT.get() { seat.lock().terminal = terminal; } }
+
+/// What `/proc` says of another program.
+#[derive(Clone)]
+pub struct Other { pub number: u32, pub parent: u32, pub group: u32, pub session: u32, pub terminal: u64, pub halted: bool, pub process: Process, pub title: Vec<u8> }
+
+/// The same for one that has never needed a seat, or this one.
+fn alone(number: u32) -> Option<Other> {
+    const LINE: u32 = 60;
+    if number == self::number() && SEAT.get().is_none() {
+        return Some(Other { number, parent: 1, group: number, session: number, terminal: ptys::own(), halted: false, process: Process::own(), title: image::born_with(0) });
+    }
+    unsafe {
+        let handle = OpenProcess(0x1000, 0, number);
+        if handle == 0 { return None; }
+        let (mut line, mut size) = (vec![0u64; 1 << 13], 0);
+        let found = NtQueryInformationProcess(handle, LINE, line.as_mut_ptr().cast(), 1 << 16, &mut size);
+        let process = Process::of(handle, number);
+        CloseHandle(handle);
+        if found < 0 { return None; }
+        // A length in bytes, and where the text is.
+        let (bytes, text) = (line[0] as u16 as usize, line[1] as *const u16);
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, bytes / 2));
+        let rest = match text.strip_prefix('"') { Some(text) => text.split_once('"').map_or("", |t| t.1), None => text.split_once(' ').map_or("", |t| t.1) }.trim();
+        let rest = ["alpine ", "ubuntu "].iter().find_map(|name| rest.strip_prefix(name)).unwrap_or(rest);
+        let title = rest.split([' ', '"']).filter(|part| !part.is_empty()).flat_map(|part| part.bytes().chain([0])).collect();
+        Some(Other { number, parent: 1, group: number, session: number, terminal: ptys::NONE, halted: false, process, title })
+    }
+}
+
+fn in_seat(number: u32) -> Option<Other> {
+    let seat = if number == self::number() { SEAT.get().cloned() } else { Shared::<Seat>::open(seat_of(number)) }?;
+    let its = seat.lock();
+    if its.status.is_some() || its.process != Process::own() && !its.process.is_alive() { return None; }
+    Some(Other { number, parent: its.parent, group: its.group, session: its.session, terminal: its.terminal, halted: its.halted != 0 && its.halted != GOES_ON, process: its.process, title: its.title.clone() })
+}
+
+/// All programs that run here now.
+pub fn others() -> Vec<Other> {
+    const PROCESSES: u32 = 2;
+    let own = std::env::current_exe().ok().and_then(|exe| Some(exe.file_name()?.to_string_lossy().to_lowercase())).unwrap_or_default();
+    let mut numbers = vec![];
+    unsafe {
+        let all = CreateToolhelp32Snapshot(PROCESSES, 0);
+        let mut entry: ProcessEntry = std::mem::zeroed();
+        entry.size = size_of::<ProcessEntry>() as u32;
+        let mut goes_on = Process32FirstW(all, &mut entry);
+        while goes_on != 0 {
+            let name = String::from_utf16_lossy(&entry.name[..entry.name.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if name.to_lowercase() == own { numbers.push(entry.id); }
+            goes_on = Process32NextW(all, &mut entry);
+        }
+        CloseHandle(all);
+    }
+    let mut all: Vec<Other> = numbers.iter().filter_map(|&number| in_seat(number)).collect();
+    // One that runs in another's place goes by the other's number.
+    let has_seat = |number: u32| all.iter().any(|other| other.process.id == number || other.number == number);
+    let rest: Vec<Other> = numbers.iter().filter(|&&number| !has_seat(number)).filter_map(|&number| alone(number)).collect();
+    all.extend(rest);
+    all.sort_by_key(|other| other.number);
+    all
+}
+
+pub fn other(number: u32) -> Option<Other> { in_seat(number).or_else(|| others().into_iter().find(|other| other.number == number)) }
 
 /// Whether nobody in this session could let this program's group go on, as no shell has started it.
 pub fn is_orphan() -> bool {
@@ -623,7 +692,7 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
         let mut parent = 0;
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), to.handle, &mut parent, MAY_READ, 0, 0) };
         let copy = Copied { parent: parent as u64, context: registers, memory, segments: segments::give(), image: image::give(c.rsp), program: system::program(), number_to: if flags & TELLS_CHILD != 0 { child_to } else { 0 } };
-        its_seat = Some(new_seat(to, parent_group, parent_session, true));
+        its_seat = Some(new_seat(to, parent_group, parent_session, true, image::born_with(0)));
         Ok(Birth { number: 0, has_seat: true, files: giving.give(&table, true)?, signals: signals::give(false), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), terminal: ptys::own(), copy: Some(copy), program: None })
     });
     drop(held);
@@ -638,13 +707,13 @@ unsafe fn fork(c: &mut Context, flags: u64, stack: u64, parent_to: u64, child_to
     }
 }
 
-fn new_seat(to: &Receiver, group: u32, session: u32, is_copy: bool) -> Arc<Shared<Seat>> {
+fn new_seat(to: &Receiver, group: u32, session: u32, is_copy: bool, line: Vec<u8>) -> Arc<Shared<Seat>> {
     // It may want to send something to this one.
     seat();
     let id = to.process.id;
     // A child that the thread plays soon ends or becomes another process, and leaves its own children behind.
     let (parent, parent_process) = if acting().is_some_and(|child| is_copy || child.outer.is_some()) { (1, Process { id: 1, started: 0 }) } else { (number(), Process::own()) };
-    let seat = Seat { process: to.process, parent, parent_process, group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, status: None, halted: 0, mail: vec![] };
+    let seat = Seat { process: to.process, parent, parent_process, group: if group == 0 { id } else { group }, session: if session == 0 { id } else { session }, terminal: ptys::own(), title: title(line), status: None, halted: 0, mail: vec![] };
     let seat = Shared::with_id(seat_of(id), seat, [1, 0]);
     seat.give(to.process, [1, 0]);
     seat
@@ -780,7 +849,8 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     let started = start(&text, folder.as_deref(), |to| {
         let giving = Giving::new(to);
         if acting.is_some_and(|child| child.takes_terminal.load(SeqCst) != 0) { ptys::set_group(terminal, to.process.id, if session == 0 { to.process.id } else { session }); }
-        match &its_seat { None => its_seat = Some(new_seat(to, group, session, false)), Some(seat) => { seat.give(to.process, [1, 0]); } }
+        let line = args.iter().flat_map(|arg| arg.iter().copied().chain([0])).collect();
+        match &its_seat { None => its_seat = Some(new_seat(to, group, session, false, line)), Some(seat) => { seat.lock().title = title(line); seat.give(to.process, [1, 0]); } }
         let program = Program { path: path.to_string_lossy().into_owned(), args, env };
         Ok(Birth { number, has_seat: true, files: giving.give(&table, false)?, signals: signals::give(true), umask: crate::calls::UMASK.load(SeqCst), ids: [false, true].map(system::ids), terminal, copy: None, program: Some(program) })
     });

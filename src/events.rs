@@ -11,6 +11,7 @@ use crate::ptys::{self, Side};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
 use crate::{rules, win::*};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -82,6 +83,8 @@ pub trait Object: Send + Sync {
     fn pair(&self) -> Option<&Paired> { None }
     fn local(&self) -> Option<&Local> { None }
     fn terminal(&self) -> Option<&Side> { None }
+    /// The name of a folder that only Linux has.
+    fn folder(&self) -> Option<&str> { None }
     /// How long a read waits for anything at all, if not for ever.
     fn patience(&self) -> Option<Duration> { None }
     /// Whether nothing will ever come, so that waiting has no point.
@@ -108,21 +111,26 @@ pub const TERMINAL: u8 = 11;
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
     Some(match kind {
-        PIPE => { let (id, writes) = Pass::take(from); Box::new(End { pipe: Shared::open(id)?, writes }) }
+        PIPE => { let (id, writes) = Pass::take(from); Box::new(End::new(Shared::open(id)?, writes)) }
         PAIR => { let (id, [side, kind]) = <(u64, [u8; 2])>::take(from); Box::new(Paired::open(id, side as usize, kind)?) }
         COUNTER => { let (id, takes_one) = Pass::take(from); Box::new(Counter { count: Shared::open(id)?, takes_one }) }
         TIMER => Box::new(Timer::receive(from)),
         SIGNALS => Box::new(Signals::new(u64::take(from))),
         DEVICE => crate::system::device(&String::take(from))?,
-        BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End { pipe: Shared::open(id)?, writes: false }, End { pipe: Shared::open(id)?, writes: true })) }
+        BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End::new(Shared::open(id)?, false), End::new(Shared::open(id)?, true))) }
         LOCAL => Box::new(Local::receive_from_another_process(from)?),
         TERMINAL => Box::new(ptys::receive(from)?),
         _ => return None,
     })
 }
 
+thread_local! { static ONLY_LOOKS: Cell<bool> = const { Cell::new(false) }; }
+/// Whether this thread only asks for what is there now, and doesn't wait.
+pub fn only_looks() -> bool { ONLY_LOOKS.get() }
+
 /// Both are for blocking and nonblocking use.
 pub fn read(object: &dyn Object, to: &mut [u8], waits: bool) -> i64 {
+    ONLY_LOOKS.set(!waits);
     let end = object.patience().filter(|_| waits).map(|time| Instant::now() + time);
     loop {
         let seen = object.turn().now();
@@ -468,6 +476,7 @@ const ENDS: u32 = RDHUP | 1 << 29;
 /// Waits until one of these is ready, something else changes, or the time is up. It says what each is ready for.
 fn look(wishes: &[Wish], end: Option<Instant>, tools: &Tools) -> Vec<u32> {
     let (mut sockets, mut due) = (vec![], end);
+    ONLY_LOOKS.set(end.is_some_and(|end| end <= Instant::now()));
     let mut ready: Vec<u32> = wishes.iter().enumerate().map(|(place, wish)| {
         let seen = look_at(wish, place, &mut sockets, &mut due, 0);
         let all = seen | when(seen & IN != 0, READ_NORMAL) | when(seen & OUT != 0, WRITE_NORMAL);

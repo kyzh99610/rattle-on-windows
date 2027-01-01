@@ -3,6 +3,7 @@
 
 use crate::system::{self, RELEASE, adapters, computer, name_servers};
 use crate::{family, files, image, memory, ptys, tree, win::*};
+use crate::shared::Process;
 use std::sync::LazyLock;
 
 /// What one of those files says now.
@@ -20,6 +21,7 @@ pub fn text(name: &str) -> Option<Vec<u8>> {
         };
     }
     if !["/proc/", "/sys/", "/etc/"].iter().any(|folder| name.starts_with(folder)) { return None; }
+    if let Some((number, what)) = number_and_rest(&name) { return about_other(number, what); }
     about_computer(&name).map(String::into_bytes)
 }
 
@@ -31,16 +33,115 @@ fn memory_use() -> MemoryUse {
     own
 }
 
-fn about_self(name: &str) -> Option<String> {
-    let id = family::number();
-    Some(match name {
-        "status" => {
-            let (own, [user, group]) = (memory_use(), [false, true].map(system::ids));
-            let all = |ids: [u32; 3]| format!("{}\t{}\t{}\t{}", ids[0], ids[1], ids[2], ids[1]);
-            format!("Name:\t{}\nState:\tR (running)\nTgid:\t{id}\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\nGid:\t{}\n", own_name(), family::parent(), all(user), all(group))
-                + &line("VmSize", memory::taken()) + &line("VmHWM", own.most as u64) + &line("VmRSS", own.now as u64)
-                + &format!("Cpus_allowed_list:\t0-{}\n", processors() - 1)
+/// Of any process: its number, its name, the processes that it belongs to, and what it has used.
+struct About { id: u32, name: String, parent: i64, group: i64, session: i64, terminal: u64, state: &'static str, time: [u64; 2], started: u64, memory: MemoryUse, room: u64, stack: u64 }
+
+fn own() -> About {
+    About {
+        id: family::number(), name: own_name(), parent: family::parent(), group: family::group_of(0), session: family::session_of(0), terminal: ptys::own(), state: "R (running)",
+        time: system::time_spent(), started: started(Process::own().started), memory: memory_use(), room: memory::taken(), stack: image::first_rsp(),
+    }
+}
+
+impl About {
+    fn of(other: &family::Other) -> About {
+        const MAY_LOOK: u32 = 0x410;
+        let mut all = About {
+            id: other.number, name: name_in(&other.title), parent: other.parent as i64, group: other.group as i64, session: other.session as i64, terminal: other.terminal,
+            state: if other.halted { "T (stopped)" } else { "S (sleeping)" }, time: [0; 2], started: started(other.process.started), memory: MemoryUse::default(), room: 0, stack: 0,
+        };
+        if let Some(handle) = other.process.open_to(MAY_LOOK) {
+            let (mut rest, [user, kernel]) = ([0u64; 2], &mut all.time);
+            let [created, ended] = &mut rest;
+            unsafe {
+                GetProcessTimes(handle, created, ended, kernel, user);
+                K32GetProcessMemoryInfo(handle, &mut all.memory, size_of::<MemoryUse>() as u32);
+                CloseHandle(handle);
+            }
+            all.room = all.memory.promised.max(all.memory.now) as u64;
         }
+        all
+    }
+
+    fn status(&self) -> String {
+        let (id, [user, group]) = (self.id, [false, true].map(system::ids));
+        let all = |ids: [u32; 3]| format!("{}\t{}\t{}\t{}", ids[0], ids[1], ids[2], ids[1]);
+        format!("Name:\t{}\nState:\t{}\nTgid:\t{id}\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\nGid:\t{}\n", self.name, self.state, self.parent, all(user), all(group))
+            + &line("VmSize", self.room) + &line("VmHWM", self.memory.most as u64) + &line("VmRSS", self.memory.now as u64)
+            + &format!("Threads:\t1\nCpus_allowed_list:\t0-{}\n", processors() - 1)
+    }
+
+    fn stat(&self) -> String {
+        let ([user, kernel], zeros) = (self.time.map(|t| t / 100_000), |n: usize| " 0".repeat(n));
+        let terminal = match self.terminal { ptys::NONE => 0, ptys::WINDOW_OF_WINDOWS if ptys::exists(0) => ptys::place(0)[1], ptys::WINDOW_OF_WINDOWS => 0, line => ptys::place(line - 1)[1] };
+        let front = ptys::group_in(self.terminal);
+        format!("{} ({}) {} {} {} {} {terminal} {front} 4194304 {} 0 0 0 {user} {kernel} 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 {}", self.id, self.name, &self.state[..1], self.parent, self.group, self.session, self.memory.faults, self.started, self.room, self.memory.now / 4096, self.stack)
+            + &zeros(9) + " 17" + &zeros(14) + "\n"
+    }
+
+    fn statm(&self) -> String { format!("{} {} 0 0 0 {1} 0\n", self.room / 4096, self.memory.now / 4096) }
+}
+
+/// The number of a process and what the name asks of it.
+fn number_and_rest(name: &str) -> Option<(u32, &str)> {
+    let (number, what) = name.strip_prefix("/proc/")?.split_once('/')?;
+    Some((number.parse().ok()?, what))
+}
+
+fn about_other(number: u32, what: &str) -> Option<Vec<u8>> {
+    let what = what.strip_prefix(&format!("task/{number}/")).unwrap_or(what);
+    if !["cmdline", "comm", "status", "stat", "statm", "cgroup"].contains(&what) { return None; }
+    let other = family::other(number)?;
+    Some(match what {
+        "cmdline" => other.title,
+        "comm" => (name_in(&other.title) + "\n").into_bytes(),
+        "status" => About::of(&other).status().into_bytes(),
+        "stat" => About::of(&other).stat().into_bytes(),
+        "statm" => About::of(&other).statm().into_bytes(),
+        _ => b"0::/\n".to_vec(),
+    })
+}
+
+/// The folders in `/proc`, with what is in them and what kind that is.
+pub fn folder(name: &str) -> Option<Vec<(String, u8)>> {
+    const FILE: u8 = 8;
+    const FOLDER: u8 = 4;
+    const LINK: u8 = 10;
+    const FILES: [&str; 10] = ["cmdline", "cpuinfo", "filesystems", "loadavg", "meminfo", "stat", "uptime", "version", "mounts", "self"];
+    const OF_ALL: [&str; 6] = ["cgroup", "cmdline", "comm", "stat", "statm", "status"];
+    const OF_OWN: [&str; 8] = ["auxv", "environ", "limits", "maps", "mountinfo", "mounts", "oom_score", "oom_score_adj"];
+    let name = name.trim_end_matches('/');
+    let all = |names: &[&str], kind: u8| names.iter().map(|name| (name.to_string(), kind)).collect::<Vec<_>>();
+    if name == "/proc" {
+        let numbers = family::others().into_iter().map(|other| (other.number.to_string(), FOLDER));
+        return Some(numbers.chain(FILES.map(|name| (name.to_string(), if matches!(name, "self" | "mounts") { LINK } else { FILE }))).collect());
+    }
+    if let Some(rest) = name.strip_prefix("/sys/devices/system/cpu") {
+        let all = (0..processors()).map(|n| (format!("cpu{n}"), FOLDER));
+        if rest.is_empty() { return Some(all.chain(["online", "possible", "present"].map(|name| (name.to_string(), FILE))).collect()); }
+        return rest.strip_prefix("/cpu")?.parse().is_ok_and(|n: usize| n < processors()).then(Vec::new);
+    }
+    if name == "/dev/fd" { return Some(files::numbers().into_iter().map(|n| (n.to_string(), LINK)).collect()); }
+    let (who, what) = match name.strip_prefix("/proc/")?.split_once('/') { Some((who, what)) => (who, what), None => (&name[6..], "") };
+    let number = if who == "self" || who == "thread-self" { family::number() } else { who.parse().ok()? };
+    let is_own = number == family::number();
+    if !is_own && family::other(number).is_none() { return None; }
+    let task = format!("task/{number}");
+    Some(match what {
+        "" => [all(&OF_ALL, FILE), all(&["cwd", "exe", "root"], LINK), all(&["fd", "task"], FOLDER), if is_own { all(&OF_OWN, FILE) } else { vec![] }].concat(),
+        "fd" if is_own => files::numbers().into_iter().map(|n| (n.to_string(), LINK)).collect(),
+        "fd" => vec![],
+        "task" => vec![(number.to_string(), FOLDER)],
+        _ if what == task => all(&OF_ALL, FILE),
+        _ => return None,
+    })
+}
+
+fn about_self(name: &str) -> Option<String> {
+    let own_task = format!("task/{}/", family::number());
+    let name = name.strip_prefix(&own_task).unwrap_or(name);
+    Some(match name {
+        "status" => own().status(),
         "limits" => {
             let line = |name: &str, soft: &str, hard: &str, unit: &str| format!("{name:<26}{soft:<21}{hard:<21}{unit:<10}\n");
             let most = memory::LIMIT.to_string();
@@ -50,13 +151,8 @@ fn about_self(name: &str) -> Option<String> {
                 + &line("Max open files", "1024", &files::MOST_NUMBERS.to_string(), "files")
                 + &line("Max address space", &most, &most, "bytes")
         }
-        "stat" => {
-            let ([user, kernel], own) = (system::time_spent().map(|t| t / 100_000), memory_use());
-            let zeros = |n: usize| " 0".repeat(n);
-            format!("{id} ({}) R {} {} {} {} -1 4194304 {} 0 0 0 {user} {kernel} 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 {}", own_name(), family::parent(), family::group_of(0), family::session_of(0), match ptys::own() { ptys::NONE => 0, ptys::WINDOW_OF_WINDOWS if ptys::exists(0) => ptys::place(0)[1], ptys::WINDOW_OF_WINDOWS => 0, own => ptys::place(own - 1)[1] }, own.faults, started(), memory::taken(), own.now / 4096, image::first_rsp())
-                + &zeros(9) + " 17" + &zeros(14) + "\n"
-        }
-        "statm" => format!("{} {} 0 0 0 {1} 0\n", memory::taken() / 4096, memory_use().now / 4096),
+        "stat" => own().stat(),
+        "statm" => own().statm(),
         "comm" => own_name() + "\n",
         "maps" => maps(),
         "cgroup" => "0::/\n".into(),
@@ -68,19 +164,20 @@ fn about_self(name: &str) -> Option<String> {
     })
 }
 
+fn own_name() -> String { short_name(&system::program()) }
+
 /// Linux keeps 15 bytes of it.
-fn own_name() -> String {
-    let path = system::program();
+fn short_name(path: &str) -> String {
     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
     String::from_utf8_lossy(&name.as_bytes()[..name.len().min(15)]).into_owned()
 }
 
-/// When the program began, in hundredths of a second since the computer did.
-fn started() -> u64 {
-    let (mut created, mut now, mut rest) = (0u64, 0u64, [0u64; 3]);
-    let [ended, kernel, user] = &mut rest;
+fn name_in(line: &[u8]) -> String { short_name(String::from_utf8_lossy(line.split(|&c| c == 0).next().unwrap_or_default()).trim_start_matches('-')) }
+
+/// When a program began, in hundredths of a second since the computer did.
+fn started(created: u64) -> u64 {
+    let mut now = 0u64;
     unsafe {
-        GetProcessTimes(GetCurrentProcess(), &mut created, ended, kernel, user);
         GetSystemTimePreciseAsFileTime(&mut now);
         (GetTickCount64() / 10).saturating_sub(now.saturating_sub(created) / 100_000)
     }
@@ -152,13 +249,20 @@ fn about_computer(name: &str) -> Option<String> {
             (0..all).map(|n| format!("processor\t: {n}\nvendor_id\t: {maker}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nphysical id\t: 0\nsiblings\t: {all}\ncore id\t\t: {n}\ncpu cores\t: {all}\napicid\t\t: {n}\nfpu\t\t: yes\nflags\t\t: {flags}\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n")).collect()
         }
         "/proc/stat" => {
-            let (mut idle, mut kernel, mut user, mut now) = (0u64, 0u64, 0u64, 0u64);
-            unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user); GetSystemTimePreciseAsFileTime(&mut now); }
+            const TIMES_OF_PROCESSORS: u32 = 8;
+            // For each one: idle, kernel and user time, and three more numbers.
+            let (mut times, mut now) = (vec![[0u64; 6]; all], 0u64);
+            unsafe {
+                NtQuerySystemInformation(TIMES_OF_PROCESSORS, times.as_mut_ptr().cast(), (all * 48) as u32, std::ptr::null_mut());
+                GetSystemTimePreciseAsFileTime(&mut now);
+            }
             // Windows counts idle time as its own.
-            let [user, kernel, idle] = [user, kernel.saturating_sub(idle), idle].map(|t| t / 100_000);
-            let row = |name: String, by: u64| format!("{name} {} 0 {} {} 0 0 0 0 0 0\n", user / by, kernel / by, idle / by);
+            let row = |name: String, times: &[[u64; 6]]| {
+                let [idle, kernel, user] = [0, 1, 2].map(|which| times.iter().map(|one| one[which]).sum::<u64>() / 100_000);
+                format!("{name} {user} 0 {} {idle} 0 0 0 0 0 0\n", kernel.saturating_sub(idle))
+            };
             let began = (now / 10_000_000).saturating_sub(11_644_473_600 + unsafe { GetTickCount64() } / 1000);
-            row("cpu ".into(), 1) + &(0..all).map(|n| row(format!("cpu{n}"), all as u64)).collect::<String>() + &format!("intr 0\nctxt 0\nbtime {began}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n")
+            row("cpu ".into(), &times) + &(0..all).map(|n| row(format!("cpu{n}"), &times[n..=n])).collect::<String>() + &format!("intr 0\nctxt 0\nbtime {began}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n")
         }
         "/proc/uptime" => { let ms = unsafe { GetTickCount64() }; format!("{0}.{1:02} {0}.{1:02}\n", ms / 1000, ms % 1000 / 10) }
         "/proc/loadavg" => format!("0.00 0.00 0.00 1/1 {}\n", family::number()),

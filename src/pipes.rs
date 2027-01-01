@@ -8,6 +8,7 @@ use crate::shared::{Guard, Pass, Process, Shared, State, pass};
 use std::collections::VecDeque;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 // Pipes
@@ -31,11 +32,9 @@ pub struct Content {
     news: [u32; 2],
     /// How often each side of a pipe with a name was opened.
     opened: [u32; 2],
-    /// For the keyboard: whether somebody waits for a key, as it's read only then.
-    wanted: Option<bool>,
 }
 
-pass!(Content { pages, limit, keeps_packets, has_reader, has_writer, news, opened, wanted });
+pass!(Content { pages, limit, keeps_packets, has_reader, has_writer, news, opened });
 pub type Pipe = Shared<Content>;
 
 impl State for Content {
@@ -51,19 +50,36 @@ impl State for Content {
 const WRITER: usize = 1;
 
 /// One end of a pipe. It goes away with the last number that stands for it.
-pub struct End { pub pipe: Arc<Pipe>, pub writes: bool }
+pub struct End { pub pipe: Arc<Pipe>, pub writes: bool, source: Option<&'static Source> }
+
+/// What a pipe is filled from, only when somebody asks. `looks` puts in what is there already.
+pub struct Source { looks: fn(), is_wanted: AtomicBool, turn: Turn }
+
+impl Source {
+    pub const fn new(looks: fn()) -> Source { Source { looks, is_wanted: AtomicBool::new(false), turn: Turn::new() } }
+
+    /// Waits until somebody asks and the pipe is still empty.
+    pub fn wait(&self, pipe: &End) {
+        loop {
+            let seen = self.turn.now();
+            if pipe.waiting() > 0 { self.is_wanted.store(false, SeqCst); }
+            if self.is_wanted.load(SeqCst) { return; }
+            self.turn.wait(seen, None);
+        }
+    }
+}
 
 pub fn pipe(keeps_packets: bool) -> (End, End) {
-    let content = Content { pages: VecDeque::new(), limit: 16, keeps_packets, has_reader: true, has_writer: true, news: [0; 2], opened: [0; 2], wanted: None };
+    let content = Content { pages: VecDeque::new(), limit: 16, keeps_packets, has_reader: true, has_writer: true, news: [0; 2], opened: [0; 2] };
     let pipe = Shared::new(content, [1, 1]);
-    (End { pipe: pipe.clone(), writes: false }, End { pipe, writes: true })
+    (End::new(pipe.clone(), false), End::new(pipe, true))
 }
 
 /// A pipe with a name, which is in a folder like a file. `id` tells it from others in all processes. Whoever opens one
 /// side waits until somebody opens the other, unless it `waits` for nothing.
 pub fn open_named(id: u64, reads: bool, writes: bool, waits: bool) -> Result<(Option<End>, Option<End>), i64> {
     const NOBODY_READS: i64 = -6;
-    let fresh = Content { pages: VecDeque::new(), limit: 16, keeps_packets: false, has_reader: false, has_writer: false, news: [0; 2], opened: [0; 2], wanted: None };
+    let fresh = Content { pages: VecDeque::new(), limit: 16, keeps_packets: false, has_reader: false, has_writer: false, news: [0; 2], opened: [0; 2] };
     let sides = [reads as u32, writes as u32];
     let (mut before, mut is_met) = ([0; 2], false);
     let pipe = Shared::join(id, fresh, sides, |content| {
@@ -74,7 +90,7 @@ pub fn open_named(id: u64, reads: bool, writes: bool, waits: bool) -> Result<(Op
         for side in 0..2 { content.opened[side] += sides[side]; }
     }).ok_or(-12)?;
     pipe.turn.next();
-    let ends = (reads.then(|| End { pipe: pipe.clone(), writes: false }), writes.then(|| End { pipe: pipe.clone(), writes: true }));
+    let ends = (reads.then(|| End::new(pipe.clone(), false)), writes.then(|| End::new(pipe.clone(), true)));
     if reads && writes || is_met { return Ok(ends); }
     loop {
         let seen = pipe.turn.now();
@@ -119,23 +135,24 @@ impl Content {
 }
 
 impl End {
-    /// Somebody wants to read and there is nothing yet.
-    fn ask(&self, mut content: Guard<'_, Content>) {
-        if content.wanted != Some(false) { return; }
-        content.wanted = Some(true);
-        drop(content);
-        self.pipe.turn.next();
+    pub fn new(pipe: Arc<Pipe>, writes: bool) -> End { End { pipe, writes, source: None } }
+
+    /// Both ends of a pipe that all who know its number share, and that the source fills.
+    pub fn from_source(id: u64, source: &'static Source) -> Option<(End, End)> {
+        let fresh = Content { pages: VecDeque::new(), limit: 64, keeps_packets: false, has_reader: true, has_writer: true, news: [0; 2], opened: [0; 2] };
+        let pipe = Shared::join(id, fresh, [1, 1], |content| (content.has_reader, content.has_writer) = (true, true))?;
+        Some((End { pipe: pipe.clone(), writes: false, source: Some(source) }, End::new(pipe, true)))
     }
 
-    pub fn only_on_demand(&self) { self.pipe.lock().wanted = Some(false); }
-
-    /// Waits until somebody asks. False, if nobody ever will.
-    pub fn is_wanted(&self) -> bool {
-        loop {
-            let seen = self.pipe.turn.now();
-            { let content = self.pipe.lock(); if !content.has_reader { return false; } if content.wanted == Some(true) { return true; } }
-            self.pipe.turn.wait(seen, None);
-        }
+    /// Somebody wants to read. What is there after that, if there was nothing before?
+    fn filled(&self) -> Guard<'_, Content> {
+        let content = self.pipe.lock();
+        let Some(source) = self.source.filter(|_| content.pages.is_empty()) else { return content };
+        drop(content);
+        (source.looks)();
+        let content = self.pipe.lock();
+        if content.pages.is_empty() && !events::only_looks() && !source.is_wanted.swap(true, SeqCst) { source.turn.next(); }
+        content
     }
 
     /// Whoever reads next hears that this is the end, and can go on after that.
@@ -143,7 +160,6 @@ impl End {
         let mut content = self.pipe.lock();
         content.pages.push_back(Page { bytes: vec![], start: 0, grows: false, is_packet: false });
         content.news[0] += 1;
-        content.wanted = content.wanted.map(|_| false);
         drop(content);
         self.pipe.turn.next();
     }
@@ -153,7 +169,7 @@ impl End {
     /// The same end once more in this process.
     pub fn another(&self) -> End {
         self.pipe.give(Process::own(), if self.writes { [0, 1] } else { [1, 0] });
-        End { pipe: self.pipe.clone(), writes: self.writes }
+        End { pipe: self.pipe.clone(), writes: self.writes, source: self.source }
     }
 
     /// Tells this pipe from others.
@@ -178,12 +194,8 @@ impl End {
     pub fn take(&self, to: &mut [u8], removes: bool) -> Option<i64> {
         if self.writes { return Some(EBADF); }
         if to.is_empty() { return Some(0); }
-        let mut content = self.pipe.lock();
-        if content.pages.is_empty() {
-            let result = if content.has_writer { None } else { Some(0) };
-            self.ask(content);
-            return result;
-        }
+        let mut content = self.filled();
+        if content.pages.is_empty() { return if content.has_writer { None } else { Some(0) }; }
         // The end of what somebody typed, after which more may come.
         if content.pages[0].left().is_empty() { content.pages.pop_front(); return Some(0); }
         let size = content.copy_to(to);
@@ -200,6 +212,8 @@ impl End {
         self.pipe.lock().remove(size, false);
         self.pipe.turn.next();
     }
+
+    pub fn has_room(&self, pages: usize) -> bool { let content = self.pipe.lock(); content.pages.len() + pages <= content.limit }
 
     /// How many bytes wait to be read.
     pub fn waiting(&self) -> usize { self.pipe.lock().pages.iter().map(|p| p.left().len()).sum() }
@@ -256,7 +270,6 @@ impl Object for End {
             done += size;
         }
         if done == 0 { return None; }
-        content.wanted = content.wanted.map(|_| false);
         content.news[0] += 1;
         drop(content);
         self.pipe.turn.next();
@@ -264,11 +277,8 @@ impl Object for End {
     }
 
     fn ready(&self) -> u32 {
-        let content = self.pipe.lock();
-        if self.writes { return when(!content.is_full(), OUT) | when(!content.has_reader, ERR); }
-        let (is_empty, result) = (content.pages.is_empty(), when(!content.pages.is_empty(), IN) | when(!content.has_writer, HUP));
-        if is_empty { self.ask(content); }
-        result
+        let content = if self.writes { self.pipe.lock() } else { self.filled() };
+        if self.writes { when(!content.is_full(), OUT) | when(!content.has_reader, ERR) } else { when(!content.pages.is_empty(), IN) | when(!content.has_writer, HUP) }
     }
 
     fn turn(&self) -> &Turn { &self.pipe.turn }

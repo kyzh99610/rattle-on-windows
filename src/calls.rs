@@ -520,6 +520,8 @@ unsafe fn system_information(to: u64) -> i64 {
     unsafe {
         GlobalMemoryStatusEx(&mut status);
         put(to, [0u8; 112]);
+        put(to, GetTickCount64() / 1000);
+        put(to + 80, 1u16);
         put(to + 32, status.total);
         put(to + 40, status.free);
         put(to + 104, 1u32);

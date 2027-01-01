@@ -37,7 +37,10 @@ pub struct FileInfo {
 pub struct MemoryStatus { pub length: u32, pub load: u32, pub total: u64, pub free: u64, pub all_promises: u64, pub free_promises: u64, pub rest: [u64; 3] }
 
 #[repr(C)]
-#[derive(Default)]
+pub struct ProcessEntry { pub size: u32, pub uses: u32, pub id: u32, pub heap: usize, pub module: u32, pub threads: u32, pub parent: u32, pub priority: i32, pub flags: u32, pub name: [u16; 260] }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct MemoryUse { pub length: u32, pub faults: u32, pub most: usize, pub now: usize, pub pools: [usize; 4], pub promised: usize, pub most_promised: usize }
 
 #[repr(C)]
@@ -146,12 +149,14 @@ unsafe extern "system" {
     pub fn CreateSymbolicLinkW(name: *const u16, target: *const u16, flags: u32) -> i32;
     pub fn MapViewOfFile(section: Handle, rights: u32, from_high: u32, from: u32, size: usize) -> *mut c_void;
     pub fn FlushViewOfFile(at: *const c_void, size: usize) -> i32;
+    pub fn CreateToolhelp32Snapshot(what: u32, id: u32) -> Handle;
+    pub fn Process32FirstW(h: Handle, to: *mut ProcessEntry) -> i32;
+    pub fn Process32NextW(h: Handle, to: *mut ProcessEntry) -> i32;
     pub fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
     pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     pub fn GetProcessTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     pub fn GetCurrentProcessorNumber() -> u32;
     pub fn GetTickCount64() -> u64;
-    pub fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     pub fn GetLogicalDrives() -> u32;
     pub fn ExitProcess(code: u32) -> !;
     pub fn GetCurrentThreadId() -> u32;
@@ -224,6 +229,8 @@ unsafe extern "system" {
     pub fn NtCreateFile(h: *mut Handle, access: u32, about: *const ObjectAttributes, status: *mut [usize; 2], size: *const i64, attributes: u32, share: u32, how: u32, options: u32, more: *const c_void, count: u32) -> i32;
     pub fn NtDeviceIoControlFile(h: Handle, event: Handle, run: usize, with: usize, status: *mut [usize; 2], what: u32, from: *const c_void, size: u32, to: *mut c_void, room: u32) -> i32;
     pub fn NtCancelIoFileEx(h: Handle, which: *const [usize; 2], status: *mut [usize; 2]) -> i32;
+    pub fn NtQuerySystemInformation(what: u32, to: *mut c_void, size: u32, done: *mut u32) -> i32;
+    pub fn NtQueryInformationProcess(h: Handle, what: u32, to: *mut c_void, size: u32, done: *mut u32) -> i32;
     pub fn NtQueryInformationFile(h: Handle, status: *mut [u64; 2], to: *mut c_void, size: u32, what: u32) -> i32;
     pub fn NtSetInformationFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32, what: u32) -> i32;
     pub fn NtSetEaFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32) -> i32;

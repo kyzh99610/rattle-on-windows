@@ -21,7 +21,7 @@ const INTERRUPT: u32 = 2;
 const QUIT: u32 = 3;
 const HANG_UP: u32 = 1;
 const SUSPEND: u32 = 20;
-const WANTS_TO_READ: u32 = 21;
+pub const WANTS_TO_READ: u32 = 21;
 const WINDOW: u32 = 28;
 const GOES_ON: u32 = 18;
 
@@ -370,6 +370,11 @@ pub fn own() -> u64 {
 
 /// This program belongs to that terminal from now on.
 pub fn enter(terminal: u64) {
+    change(terminal);
+    family::tell_terminal(own());
+}
+
+fn change(terminal: u64) {
     let mut seen = SEEN.lock().unwrap();
     let old = std::mem::replace(&mut *OWN.lock().unwrap(), Own::None);
     if let Own::Line(_, session, _) = old { session.leave(RUNS); }
@@ -384,8 +389,8 @@ pub fn enter(terminal: u64) {
     *OWN.lock().unwrap() = new;
 }
 
-/// Another program runs in this one's place.
-pub fn let_go() { enter(NONE); }
+/// Another program runs in this one's place, and has the terminal.
+pub fn let_go() { change(NONE); }
 
 /// This program ends. Without the one that leads it, a session loses its terminal.
 pub fn ends() {
@@ -685,6 +690,15 @@ impl Side {
             }
         }
         0
+    }
+}
+
+/// The group that is in front in that terminal, or -1.
+pub fn group_in(terminal: u64) -> i64 {
+    match terminal {
+        WINDOW_OF_WINDOWS => terminal::group(),
+        NONE => -1,
+        _ => Shared::<Line>::open(LINE | (terminal - 1)).map_or(-1, |line| line.lock().group as i64),
     }
 }
 
