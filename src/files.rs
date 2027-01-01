@@ -531,7 +531,8 @@ pub unsafe fn open(folder: u64, name: u64, flags: u64) -> i64 {
         if flags & NOT_THROUGH_LINKS != 0 && !is_place && std::fs::read_link(as_path(&name)).is_ok() { return -40; }
         // Linux also empties a file that is only opened for reading.
         let access = match flags & 3 { _ if is_place => 0, 0 if !empties => 0x8000_0000, 1 => 0x4000_0000, _ => 0xc000_0000 };
-        let how = match (creates, fresh, empties) { _ if is_device(at) => 3, (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
+        // A file that should have been a folder is refused below, and mustn't be emptied before.
+        let how = match (creates, fresh, empties) { _ if is_device(at) || wants_folder => 3, (true, true, _) => 1, (true, _, true) => 2, (true, ..) => 4, (_, _, true) => 5, _ => 3 };
         let handle = CreateFileW(name.as_ptr(), access, SHARE_ALL, std::ptr::null(), how, ALLOW_FOLDERS, 0);
         if handle == INVALID {
             let error = name_error(&name);
@@ -572,10 +573,13 @@ pub fn passing(text: &str, status: u32, closes: bool) -> i64 {
     }
 }
 
-pub fn close(number: u64) -> i64 {
+pub fn close(number: u64) -> i64 { release(number, true) }
+
+/// Closes a number. If only a call here used it, the process keeps its locks on the file.
+fn release(number: u64, unlocks: bool) -> i64 {
     let taken = TABLE.lock().unwrap().get_mut(number as u32 as usize).and_then(Option::take);
     let Some((open, _)) = taken else { return EBADF };
-    unlock(&open);
+    if unlocks { unlock(&open); }
     let others = Arc::strong_count(&open) > 1;
     drop(open);
     // A thread that waits for it may hold it for the moment, and lets it go once it wakes.
@@ -905,7 +909,7 @@ unsafe fn with_file(folder: u64, name: u64, flags: u64, run: impl FnOnce(u64) ->
     let number = unsafe { open(folder, name, flags) };
     if number < 0 { return number; }
     let result = run(number as u64);
-    close(number as u64);
+    release(number as u64, false);
     result
 }
 

@@ -177,7 +177,8 @@ static void memory(void) {
 static int has_own_file(i64 a) { u32 about[36] = {0}; return C(5, a, about) != 0 || about[6] >> 12 != 0; }
 
 // Locks on files and parts of them, and files in memory. Each number that `open` gives can lock against the others.
-static struct { u8 *at; u64 pages, real; i64 writes; } views[6];
+// Nobody writes behind the end of a file, into the rest of its last page: what becomes of that isn't defined.
+static struct { u8 *at; u64 pages, real, whole; i64 writes; } views[6];
 static void locks(void) {
     i64 a, r; u64 k, n, i = below(6), from, count; u8 *at = views[i].at; struct { u16 kind, whence; u32 gap; i64 start, size; int who, gap2; } lock = {0};
     switch (below(12)) {
@@ -188,11 +189,12 @@ static void locks(void) {
         lock.kind = below(12) ? below(3) : 3; lock.whence = below(9) ? 0 : below(4); lock.start = (i64)below(50) - 2; lock.size = (i64)below(40) - 5; lock.who = below(20) ? 0 : 1;
         one("kind", lock.kind); one("whence", lock.whence); one("start", lock.start); one("size", lock.size); one("who", lock.who);
         answer(r = C(72, a, k, &lock)); if (!r && (k == 5 || k == 36)) { one("kind", lock.kind); one("whence", lock.whence); one("start", lock.start); one("size", lock.size); one("who", lock.who == -1 ? -1 : lock.who > 1); } } break;
-    case 7: case 8: if (at) { say("view"); one("which", i); one("write", views[i].writes); if (views[i].writes) { n = below(views[i].real); at[n << 12] = next(); at[(n << 12) + 4095] = next(); } break; }
+    case 7: case 8: if (at) { say("view"); one("which", i); one("write", views[i].writes); if (views[i].writes && views[i].whole) { n = below(views[i].whole); at[n << 12] = next(); at[(n << 12) + 4095] = next(); } break; }
         say("map"); a = fd(); { u32 about[36] = {0}; C(5, a, about); if (about[6] >> 12 == 12) break; } // TCP has a mapping of its own
         n = 1 + below(8); k = below(5) ? 3 : 1; u64 kind = 1 + below(2), offset = below(3) << 12; one("pages", n); one("rights", k); one("kind", kind); one("offset", offset); u64 about[18] = {0};
         C(5, a, about); r = C(9, 0, n << 12, k, kind, a, offset); if (r < 0) { answer(r); break; }
         views[i].real = about[6] > offset ? (about[6] - offset + 4095) >> 12 : 0; if (views[i].real > n) views[i].real = n; one("real", views[i].real);
+        views[i].whole = about[6] > offset ? (about[6] - offset) >> 12 : 0; if (views[i].whole > n) views[i].whole = n;
         if (!views[i].real) { answer(C(11, r, n << 12)); break; } views[i].at = (u8 *)r; views[i].pages = n; views[i].writes = k == 3 && kind == 1; say(" mapped"); break;
     case 9: if (!at) break; say("look"); one("which", i); one("data", hash(at, views[i].real << 12)); break;
     case 10: if (!at) break; say("save"); one("which", i); answer(C(26, at, views[i].pages << 12, 4)); break;
