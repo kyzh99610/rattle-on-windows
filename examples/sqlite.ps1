@@ -8,6 +8,13 @@ $ErrorActionPreference = 'Stop'
 
 $rattle = if (Test-Path .\rattle-win.exe) { (Resolve-Path .\rattle-win.exe).Path } else { (Get-Command rattle-win).Source }
 $crate = "$PSScriptRoot\sqlite"
+# The program itself is the folder `sqlite` beside this file. If you only have this file, it gets the rest.
+foreach ($file in 'src/main.rt', 'c/options.txt') {
+    if (Test-Path "$crate\$file") { continue }
+    New-Item -ItemType Directory -Force (Split-Path "$crate\$file") | Out-Null
+    curl.exe --fail --silent --show-error --location --output "$crate\$file" "https://raw.githubusercontent.com/kyzh99610/rattle-on-windows/main/examples/sqlite/$file"
+    if ($LASTEXITCODE) { throw "$file could not be downloaded" }
+}
 if (-not (Test-Path "$crate\c\sqlite3.c")) {
     $name = 'sqlite-amalgamation-3550000'
     $archive = "$crate\c\$name.zip"

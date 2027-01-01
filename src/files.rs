@@ -123,6 +123,14 @@ static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
 });
 const MOST_NUMBERS: usize = 1 << 20;
 
+/// Tests run side by side, and here all of them share one table. One that closes a number and expects it to stay free
+/// has to keep the others out.
+#[cfg(test)]
+pub fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
 fn describe_new(what: What, status: u32) -> Open {
     Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into() })
 }
@@ -1337,6 +1345,7 @@ mod tests {
 
     #[test]
     fn numbers_share_a_file_as_on_linux() {
+        let _alone = alone();
         unsafe {
             let a = passing("hello world", 2, true) as u64;
             let b = copy_from(a, 40, false) as u64;
@@ -1359,6 +1368,7 @@ mod tests {
 
     #[test]
     fn paths_work_from_a_folder_and_through_links() {
+        let _alone = alone();
         let folder = std::env::temp_dir().join(format!("rattle-win-paths-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("inner")).unwrap();
         std::fs::write(folder.join("inner/a.txt"), "text").unwrap();

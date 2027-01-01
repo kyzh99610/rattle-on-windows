@@ -940,6 +940,7 @@ mod tests {
 
     #[test]
     fn a_pipe_waits_and_ends_as_on_linux() {
+        let _alone = files::alone();
         let [reader, writer] = numbers(|to| unsafe { make_pipe(to, 0) });
         assert_eq!(write(writer, b"hello"), 5);
         assert_eq!(read(reader, 3).unwrap(), b"hel");
@@ -963,6 +964,7 @@ mod tests {
 
     #[test]
     fn messages_stay_apart() {
+        let _alone = files::alone();
         let [a, b] = numbers(|to| unsafe { make_pair(1, 5, to) });
         assert_eq!((write(a, b"one"), write(a, b"second"), write(b, b"back")), (3, 6, 4));
         assert_eq!((read(b, 99).unwrap(), read(b, 3).unwrap(), read(a, 99).unwrap()), (b"one".to_vec(), b"sec".to_vec(), b"back".to_vec()));
@@ -974,6 +976,7 @@ mod tests {
 
     #[test]
     fn counters_and_timers_count() {
+        let _alone = files::alone();
         let counter = make_counter(3, 0) as u64;
         assert_eq!((write(counter, &4u64.to_le_bytes()), read(counter, 8).unwrap()), (8, 7u64.to_le_bytes().to_vec()));
         assert_eq!(poll_one(counter, IN | OUT, 0), OUT);
@@ -992,6 +995,7 @@ mod tests {
 
     #[test]
     fn epoll_tells_each_event_as_it_was_asked() {
+        let _alone = files::alone();
         let epoll = make_epoll(0) as u64;
         let [level, level_in] = numbers(|to| unsafe { make_pipe(to, 0) });
         let [edge, edge_in] = numbers(|to| unsafe { make_pipe(to, 0) });
@@ -1019,6 +1023,7 @@ mod tests {
 
     #[test]
     fn sockets_and_pipes_wait_together() {
+        let _alone = files::alone();
         use crate::net;
         let address = |port: u16| { let mut a = [0u8; 16]; a[0] = 2; a[2..4].copy_from_slice(&port.to_be_bytes()); a[4..8].copy_from_slice(&[127, 0, 0, 1]); a };
         unsafe {
@@ -1057,6 +1062,7 @@ mod tests {
 
     #[test]
     fn a_blocked_signal_waits_until_it_is_read() {
+        let _alone = files::alone();
         let (mut mask, set) = (!0u64, bit(INTERRUPT) | bit(TERMINATE));
         let all = make_signals_for(set);
         // This thread lets them through, and then Windows decides.
