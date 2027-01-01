@@ -23,7 +23,7 @@ tar -xf rattle-toolchain-windows.tar.zst
 .\rattle-win run hello
 ```
 
-The 31 seconds were on a fast PC with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
+The 31 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
 
 Then open `hello\src\main.rt`, change something, and run it again. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
@@ -69,7 +69,7 @@ Set `RATTLE_WIN_TRACE=1` to print each system call.
 
 ## What we tested
 
-After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, and [checks that the wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results are from one PC with Windows 11:
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, and [checks that the wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD and Windows 11 Pro. You don't need one like it, and graphics cards play no part.
 
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished program when both had only 4 or 8 GB.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.

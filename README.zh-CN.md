@@ -23,7 +23,7 @@ tar -xf rattle-toolchain-windows.tar.zst
 .\rattle-win run hello
 ```
 
-31 秒是在一台快电脑、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。内存越多越好：如果 Rattle 自己能用的不到 12 GB 左右，它会跳过一部分优化，并给出提示。
+31 秒是在[一台快电脑](#测试结果)、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。内存越多越好：如果 Rattle 自己能用的不到 12 GB 左右，它会跳过一部分优化，并给出提示。
 
 然后打开 `hello\src\main.rt`，改点什么，再运行一次。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
 
@@ -69,7 +69,7 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序，再[确认写错的那个会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果来自同一台 Windows 11 电脑：
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序，再[确认写错的那个会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
 
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。两边都只给 4 GB 或 8 GB 内存时，最后生成的程序也完全相同。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
