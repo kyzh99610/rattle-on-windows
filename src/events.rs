@@ -8,7 +8,7 @@ use crate::files::{self, Description, Giving, Open, Receiver, What};
 use crate::pipes::{BothEnds, self, End, Kind, Paired};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
-use crate::win::*;
+use crate::{rules, win::*};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -305,7 +305,7 @@ impl Tools {
     }
 
     fn set_clock(&self, end: Instant) {
-        let left = end.saturating_duration_since(Instant::now()).as_nanos().div_ceil(100).min(i64::MAX as u128) as i64;
+        let left = rules::steps_to_wait(end.saturating_duration_since(Instant::now()).as_nanos().min(u64::MAX as u128) as u64) as i64;
         unsafe { SetWaitableTimer(self.clock, &-left.max(1), 0, std::ptr::null(), std::ptr::null(), 0) };
     }
 }

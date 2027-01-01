@@ -2,7 +2,7 @@
 
 use crate::files::{self, HERE};
 use crate::signals::{self, EINTR, RESTARTS, Sender};
-use crate::{alarms, context::Context, events, family, image, memory, net, system, win::*};
+use crate::{alarms, context::Context, events, family, image, memory, net, rules, system, win::*};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -440,8 +440,7 @@ pub unsafe fn clock(which: u64, to: u64) -> i64 {
             0 | 5 => {
                 let mut ticks = 0;
                 GetSystemTimePreciseAsFileTime(&mut ticks);
-                let ticks = ticks - 116_444_736_000_000_000;
-                [ticks / 10_000_000, ticks % 10_000_000 * 100]
+                rules::seconds_and_nanoseconds(ticks - 116_444_736_000_000_000).into()
             }
             1 | 4 | 6 | 7 => {
                 let (mut ticks, mut rate) = (0, 1);

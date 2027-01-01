@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Lists
+
+-- This tactic tries every goal that has no proof of its own here.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.rules.crate.needs use is_free-loop-one-preserved-goal, keep-returns-goal
+from Lists use covered_pushed
+
+pub is_free-loop-one-preserved {𝓁} : is_free-loop-one-preserved-goal {𝓁}
+is_free-loop-one-preserved known byte is_in is_covered = let was = known.loop-one.invariant byte is_in is_covered in grind
+
+pub keep-returns {𝓁} : keep-returns-goal {𝓁}
+keep-returns known byte = grind (covered_pushed byte known.args.parts.old known.args.part)

@@ -18,6 +18,7 @@ mod net;
 mod pipes;
 mod project;
 mod rewrite;
+mod rules;
 mod setup;
 mod shared;
 mod signals;

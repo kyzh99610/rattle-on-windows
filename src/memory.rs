@@ -17,7 +17,7 @@
 
 use crate::files::{self, Giving, Open};
 use crate::shared::pass;
-use crate::win::*;
+use crate::{rules, win::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,9 +45,10 @@ pub static LIMIT: LazyLock<u64> = LazyLock::new(|| {
 
 pub fn taken() -> u64 { ARENA.lock().unwrap().taken }
 
-/// `used` has every piece of memory in use, and `placed` the reservations outside the range, both by where they start.
+/// `used` has the start and end of every piece of memory in use, in order. `placed` has the reservations outside the range
+/// by where they start.
 /// `views` says which of those are views of files. They don't count as `taken`.
-struct Arena { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
+struct Arena { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
 
 /// A part of a file in memory. Only the first `there` bytes are in the file, and `left` has what the program didn't
 /// give back yet. What Windows put into memory starts at `base`. The file stays open as long, and keeps its locks.
@@ -71,7 +72,7 @@ static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
     const USUAL_PLACE: u64 = 0x1234_0000_0000;
     let start = somewhere(USUAL_PLACE, SPACE, MEM_RESERVE);
     assert!(start != 0, "Windows refused the address space");
-    Mutex::new(Arena { start, next: start, taken: 0, used: BTreeMap::new(), placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
+    Mutex::new(Arena { start, next: start, taken: 0, used: vec![], placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
 });
 
 /// New memory at this address, or at another one if that is taken.
@@ -116,7 +117,7 @@ pub fn copy_from(process: Handle, low: u64, high: u64, from: u64) -> bool {
 }
 
 /// What a copy of this program needs to have the same memory.
-pub struct Given { start: u64, next: u64, taken: u64, used: BTreeMap<u64, u64>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
+pub struct Given { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
 pass!(Given { start, next, taken, used, placed, files });
 struct GivenView { numbers: [u64; 7], left: Vec<(u64, u64)>, is_private: bool, open: Option<u32> }
 pass!(GivenView { numbers, left, is_private, open });
@@ -165,7 +166,7 @@ static ANY_SHARED: AtomicBool = AtomicBool::new(false);
 /// Whether other processes can see what a program writes there.
 pub fn is_shared(at: u64) -> bool { ANY_SHARED.load(Ordering::Relaxed) && ARENA.lock().unwrap().file_at(at).is_some_and(|f| !f.is_private) }
 
-fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0 && s <= SPACE) }
+fn pages(size: u64) -> Option<u64> { rules::whole_pages(size).filter(|&s| s != 0 && s <= SPACE) }
 
 pub fn commit(at: u64, size: u64) -> bool {
     !unsafe { VirtualAlloc(at as *mut _, size as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
@@ -237,30 +238,14 @@ impl Arena {
 
     fn has_room(&self, size: u64) -> bool { self.taken + size <= *LIMIT }
 
-    /// The first free byte at or after `at`, and where that gap ends.
-    fn gap(&self, at: u64) -> (u64, u64) {
-        let mut at = at;
-        if let Some((&start, &size)) = self.used.range(..=at).next_back() { at = at.max(start + size); }
-        loop {
-            match self.used.range(at..).next() {
-                Some((&start, &size)) if start == at => at = start + size,
-                Some((&start, _)) => return (at, start.min(self.end())),
-                None => return (at, self.end()),
-            }
-        }
+    /// The piece of memory in use that has this byte.
+    fn part_at(&self, at: u64) -> Option<(u64, u64)> {
+        let after = self.used.partition_point(|part| part.0 <= at);
+        self.used[..after].last().copied().filter(|part| at < part.1)
     }
 
-    fn find(&self, size: u64) -> Option<u64> {
-        for from in [self.next, self.start] {
-            let mut at = from;
-            while at < self.end() {
-                let (start, end) = self.gap(at);
-                if end - start >= size { return Some(start); }
-                at = end;
-            }
-        }
-        None
-    }
+    /// Rattle has proved that nothing there is in use.
+    fn find(&self, size: u64) -> Option<u64> { [self.next, self.start].into_iter().find_map(|from| rules::place(&self.used, from, size, self.end())) }
 
     /// New memory anywhere.
     fn take(&mut self, size: u64) -> Option<u64> {
@@ -276,26 +261,15 @@ impl Arena {
 
     fn add(&mut self, at: u64, size: u64) {
         self.taken += size;
-        let (mut at, mut size) = (at, size);
-        if let Some((&start, &before)) = self.used.range(..at).next_back() && start + before == at {
-            at = start;
-            size += before;
-        }
-        if let Some(after) = self.used.remove(&(at + size)) { size += after; }
-        self.used.insert(at, size);
+        self.used = rules::added(&self.used, (at, at + size));
     }
 
     /// Returns how much of this was in use.
     fn remove(&mut self, at: u64, size: u64) -> u64 {
-        let (end, mut removed) = (at + size, 0);
-        let hit: Vec<_> = self.used.range(..end).rev().take_while(|&(&s, &n)| s + n > at).map(|(&s, &n)| (s, n)).collect();
-        for (start, length) in hit {
-            self.used.remove(&start);
-            removed += (start + length).min(end) - start.max(at);
-            if start < at { self.used.insert(start, at - start); }
-            if start + length > end { self.used.insert(end, start + length - end); }
-        }
-        removed
+        let bytes = |parts: &[(u64, u64)]| parts.iter().map(|part| part.1 - part.0).sum::<u64>();
+        let before = std::mem::take(&mut self.used);
+        self.used = rules::removed(&before, (at, at + size));
+        bytes(&before) - bytes(&self.used)
     }
 
     fn in_range(&self, at: u64, size: u64) -> bool { at >= self.start && at.checked_add(size).is_some_and(|end| end <= self.end()) }
@@ -327,8 +301,7 @@ impl Arena {
             }
             if self.in_range(at, size) { continue; }
             let Some((&start, &length)) = self.placed.range(..=at).next_back() else { continue };
-            let before = self.used.range(..=start).next_back().is_some_and(|(&s, &n)| s + n > start);
-            if !before && self.used.range(start..start + length).next().is_none() {
+            if rules::is_free(&self.used, (start, start + length)) {
                 if is_view { unsafe { UnmapViewOfFile(start as *const _) }; } else { unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) }; }
                 self.placed.remove(&start);
                 self.views.remove(&start);
@@ -345,7 +318,7 @@ impl Arena {
         self.files.retain_mut(|file| {
             if at >= file.at + file.size || end <= file.at { return true; }
             found = true;
-            file.left = file.left.iter().flat_map(|&(s, e)| [(s, e.min(at)), (s.max(end), e)]).filter(|(s, e)| s < e).collect();
+            file.left = rules::removed(&file.left, (at, end));
             if file.left.is_empty() {
                 unsafe {
                     if file.there != 0 { UnmapViewOfFile(file.base as *const _); }
@@ -361,7 +334,7 @@ impl Arena {
     }
 
     fn is_used(&self, at: u64, size: u64) -> bool {
-        self.used.range(..=at).next_back().is_some_and(|(&start, &length)| start + length >= at + size)
+        self.part_at(at).is_some_and(|(_, end)| at + size <= end)
     }
 }
 
@@ -533,9 +506,9 @@ pub fn remap(at: u64, old: u64, new: u64, may_move: bool) -> i64 {
         return at as i64;
     }
     if arena.in_range(at, old) && arena.has_room(new - old) {
-        let (start, end) = arena.gap(at + old);
-        if start == at + old && end - start >= new - old && commit(start, new - old) {
-            arena.add(start, new - old);
+        let (start, more) = (at + old, new - old);
+        if arena.in_range(start, more) && rules::is_free(&arena.used, (start, start + more)) && commit(start, more) {
+            arena.add(start, more);
             return at as i64;
         }
     }

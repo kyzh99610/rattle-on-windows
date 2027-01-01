@@ -1,0 +1,30 @@
+-- What the contracts in src/lib.rt are about.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌%◌
+from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌, ◌↔◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+-- Whether a byte is in this part of a file, which goes from its first byte to the one after its last.
+abbrev pub In : ℕ → ℕ × ℕ → Type 0
+In byte part = (part.0 ≤ byte) × (byte < part.1)
+
+-- If there is a result, it has the bytes of both, and no other.
+abbrev pub Joined : Option (ℕ × ℕ) → ℕ × ℕ → ℕ × ℕ → Type 0
+Joined result a b = elim result [ Some all ↦ ((byte : ℕ) → In byte all ↔ (In byte a ⊎ In byte b)) | None ↦ ¬ (a.1 ≡ b.0) × ¬ (b.1 ≡ a.0) ]
+
+-- Enough whole pages, and none too many.
+abbrev pub Pages : Option ℕ → ℕ → Type 0
+Pages result size = elim result [ Some all ↦ (size ≤ all) × (all < size + 4096) × (all % 4096 ≡ 0) | None ↦ 18446744073709551616 < size + 4096 ]
+
+-- Whether a byte is in any of these parts.
+abbrev pub Covered : ℕ → List (ℕ × ℕ) → Type 0
+Covered _ [] = ⊥
+Covered byte (part ∷ rest) = In byte part ⊎ Covered byte rest
+
+-- If there is a place, it lies where it should, and nothing there is in use.
+abbrev pub Place : Option ℕ → List (ℕ × ℕ) → ℕ → ℕ → ℕ → Type 0
+Place result used from size end = elim result [
+  | Some at ↦ (from ≤ at) × (at + size ≤ end) × ((byte : ℕ) → In byte (at, at + size) → ¬ Covered byte used)
+  | None ↦ Unit {0}
+]

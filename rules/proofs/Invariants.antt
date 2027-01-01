@@ -1,0 +1,28 @@
+-- What holds each time that a loop in src/lib.rt starts over.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rules.crate.given use added-given, is_free-given, place-given, removed-given
+from Rattle.rules.specs use In, Covered
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Logic use ◌⊎◌, ◌↔◌
+
+-- If a byte of the part is in use, one of the parts that are left has it.
+abbrev pub is_free {𝓁} : is_free-given {𝓁, _}
+is_free = record {
+  loop-one = λ now. (byte : ℕ) → In byte now.part → Covered byte now.used.now → Covered byte now.one-iterator;
+}
+
+abbrev pub place {𝓁} : place-given {𝓁, _}
+place = record { loop-one = λ now. now.from ≤ now.at; }
+
+-- What was kept and what comes next are together what has to be kept.
+abbrev pub removed {𝓁} : removed-given {𝓁, _}
+removed = record {
+  loop-one = λ now. (byte : ℕ) → (Covered byte now.left ⊎ (Covered byte now.one-iterator × ¬ In byte now.gone)) ↔ (Covered byte now.used.now × ¬ In byte now.gone);
+}
+
+abbrev pub added {𝓁} : added-given {𝓁, _}
+added = record {
+  loop-one = λ now. (byte : ℕ) → (Covered byte now.all ⊎ (In byte now.next ⊎ Covered byte now.one-iterator)) ↔ (Covered byte now.used.now ⊎ In byte now.part);
+}

@@ -4,7 +4,7 @@
 //! split. So the locks are kept in a table in memory that all programs on `rattle-win` share.
 
 use crate::calls::{get, put};
-use crate::{signals, win::*};
+use crate::{rules, signals, win::*};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -86,7 +86,8 @@ fn with_all<T>(run: impl FnOnce(&mut Vec<Lock>) -> T) -> Option<T> {
 
 impl Lock {
     fn has_owner_of(&self, other: &Lock) -> bool { (self.process, self.started, self.owner) == (other.process, other.started, other.owner) }
-    fn meets(&self, other: &Lock) -> bool { (self.file, self.is_whole) == (other.file, other.is_whole) && self.start < other.end && other.start < self.end }
+    fn meets(&self, other: &Lock) -> bool { (self.file, self.is_whole) == (other.file, other.is_whole) && rules::overlap(self.bytes(), other.bytes()) }
+    fn bytes(&self) -> (u64, u64) { (self.start, self.end) }
     fn hinders(&self, other: &Lock) -> bool { self.meets(other) && !self.has_owner_of(other) && (self.writes | other.writes) != 0 }
 }
 
@@ -108,8 +109,8 @@ fn hindrance(all: &mut Vec<Lock>, wanted: &Lock) -> Option<Lock> {
 fn cut(all: &mut Vec<Lock>, part: &Lock) {
     let hit: Vec<Lock> = all.extract_if(.., |l| l.has_owner_of(part) && l.meets(part)).collect();
     for lock in hit {
-        if lock.start < part.start { all.push(Lock { end: part.start, ..lock }); }
-        if lock.end > part.end { all.push(Lock { start: part.end, ..lock }); }
+        let (before, after) = rules::without(lock.bytes(), part.bytes());
+        all.extend([before, after].into_iter().filter(|part| part.0 < part.1).map(|(start, end)| Lock { start, end, ..lock }));
     }
 }
 
@@ -124,9 +125,10 @@ fn sort(all: &mut Vec<Lock>, owner: &Lock, first: usize) {
 fn add(all: &mut Vec<Lock>, mut lock: Lock) {
     cut(all, &lock);
     // Neighbours of the same kind become one.
-    while let Some(place) = all.iter().position(|l| l.has_owner_of(&lock) && (l.file, l.is_whole, l.writes) == (lock.file, lock.is_whole, lock.writes) && (l.end == lock.start || l.start == lock.end)) {
-        let other = all.swap_remove(place);
-        (lock.start, lock.end) = (lock.start.min(other.start), lock.end.max(other.end));
+    let is_alike = |l: &Lock, lock: &Lock| l.has_owner_of(lock) && (l.file, l.is_whole, l.writes) == (lock.file, lock.is_whole, lock.writes);
+    while let Some((place, both)) = all.iter().enumerate().find_map(|(i, l)| Some((i, rules::joined(l.bytes(), lock.bytes()).filter(|_| is_alike(l, &lock))?))) {
+        all.swap_remove(place);
+        (lock.start, lock.end) = both;
     }
     all.push(lock);
 }

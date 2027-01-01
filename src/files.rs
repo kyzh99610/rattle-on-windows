@@ -4,7 +4,7 @@ use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
 use crate::shared::{Pass, Process, Shared, pass};
-use crate::{family, locks, net, signals, system, terminal, win::*};
+use crate::{family, locks, net, rules, signals, system, terminal, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -914,7 +914,7 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<PathBuf>) -> i64 {
         put(to + 64, size.div_ceil(512));
         for (at, [low, high]) in [(72, info.accessed), (88, info.written), (104, info.written)] {
             let ticks = ((high as u64) << 32 | low as u64).saturating_sub(116_444_736_000_000_000);
-            put(to + at, [ticks / 10_000_000, ticks % 10_000_000 * 100]);
+            put(to + at, <[u64; 2]>::from(rules::seconds_and_nanoseconds(ticks)));
         }
         0
     }

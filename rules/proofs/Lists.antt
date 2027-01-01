@@ -1,0 +1,10 @@
+-- Facts about lists of parts.
+from Prim.Native.Nat use ℕ
+from Rattle.rules.specs use In, Covered
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+
+-- One more part at the end covers its own bytes too.
+pub covered_pushed : (byte : ℕ) (parts : List (ℕ × ℕ)) (part : ℕ × ℕ) → Covered byte (parts ++ (part ∷ [])) ↔ (Covered byte parts ⊎ In byte part)
+covered_pushed byte [] part = grind
+covered_pushed byte (first ∷ rest) part = let known = covered_pushed byte rest part in grind

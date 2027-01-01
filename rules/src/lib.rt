@@ -1,0 +1,134 @@
+//! Rules of the loader that Rattle proves. `build.rs` leaves out the contracts, and then Rust compiles the same code for
+//! Windows.
+
+#![total]
+
+/// Whether two locked parts of a file have a byte in common.
+pub fn overlap(a: (u64, u64), b: (u64, u64)) -> bool
+    ensures { result ≡ true ↔ ((byte : ℕ) × specs.In byte a × specs.In byte b) }
+{
+    let start = if a.0 < b.0 { b.0 } else { a.0 };
+    let end = if a.1 < b.1 { a.1 } else { b.1 };
+    start < end
+}
+
+/// What is left of a locked part before and after the part that is unlocked. Each can be empty.
+pub fn without(held: (u64, u64), gone: (u64, u64)) -> ((u64, u64), (u64, u64))
+    ensures { (byte : ℕ) → (specs.In byte result.0 ⊎ specs.In byte result.1) ↔ (specs.In byte held × ¬ specs.In byte gone) }
+{
+    let before = (held.0, if gone.0 < held.1 { gone.0 } else { held.1 });
+    let after = (if gone.1 > held.0 { gone.1 } else { held.0 }, held.1);
+    (before, after)
+}
+
+/// Two locked parts as one, if one begins where the other ends.
+pub fn joined(a: (u64, u64), b: (u64, u64)) -> Option<(u64, u64)>
+    ensures { specs.Joined result a b }
+{
+    if a.1 != b.0 && b.1 != a.0 {
+        return None;
+    }
+    Some((if a.0 < b.0 { a.0 } else { b.0 }, if a.1 < b.1 { b.1 } else { a.1 }))
+}
+
+/// The size of the memory pages that hold this many bytes. None, if that is more than a number here can say.
+pub fn whole_pages(size: u64) -> Option<u64>
+    ensures { specs.Pages result size }
+{
+    if size > 0xffff_ffff_ffff_f000 {
+        return None;
+    }
+    Some((size + 4095) / 4096 * 4096)
+}
+
+/// Seconds and nanoseconds of a time that Windows counts in steps of 100 ns.
+pub fn seconds_and_nanoseconds(steps: u64) -> (u64, u64)
+    ensures { result.0 * 1000000000 + result.1 ≡ steps * 100 }
+    ensures { result.1 < 1000000000 }
+{
+    (steps / 10_000_000, steps % 10_000_000 * 100)
+}
+
+/// How many steps of 100 ns to wait, so that a wait never ends too early.
+pub fn steps_to_wait(nanoseconds: u64) -> u64
+    ensures { nanoseconds ≤ result * 100 }
+    ensures { result * 100 < nanoseconds + 100 }
+{
+    let whole = nanoseconds / 100;
+    if nanoseconds % 100 == 0 { whole } else { whole + 1 }
+}
+
+/// Whether nothing of `part` is in use. Memory is given out only after this said so.
+pub fn is_free(used: &[(u64, u64)], part: (u64, u64)) -> bool
+    ensures { result ≡ true → (byte : ℕ) → specs.In byte part → ¬ specs.Covered byte used.now }
+{
+    for &one in used {
+        if overlap(one, part) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where memory of this size is free, at or after `from` and before `end`. It looks for the first such place, which
+/// needs `used` to be in order, but what it gives is free in any case.
+pub fn place(used: &[(u64, u64)], from: u64, size: u64, end: u64) -> Option<u64>
+    ensures { specs.Place result used.now from size end }
+{
+    let mut at = from;
+    for &one in used {
+        if one.0 >= at && one.0 - at >= size {
+            break;
+        }
+        if one.1 > at {
+            at = one.1;
+        }
+    }
+    if at > end || end - at < size {
+        return None;
+    }
+    if is_free(used, (at, at + size)) { Some(at) } else { None }
+}
+
+/// Puts a part at the end of the others, unless it is empty.
+pub fn keep(parts: &mut Vec<(u64, u64)>, part: (u64, u64))
+    ensures { (byte : ℕ) → specs.Covered byte parts.new ↔ (specs.Covered byte parts.old ⊎ specs.In byte part) }
+{
+    if part.0 < part.1 {
+        parts.push(part);
+    }
+}
+
+/// What is in use after this part was given back.
+pub fn removed(used: &[(u64, u64)], gone: (u64, u64)) -> Vec<(u64, u64)>
+    ensures { (byte : ℕ) → specs.Covered byte result ↔ (specs.Covered byte used.now × ¬ specs.In byte gone) }
+{
+    let mut left = Vec::new();
+    for &one in used {
+        let (before, after) = without(one, gone);
+        keep(&mut left, before);
+        keep(&mut left, after);
+    }
+    left
+}
+
+/// What is in use together with this part, which becomes one with those that it touches. If `used` was in order, so is
+/// this.
+pub fn added(used: &[(u64, u64)], part: (u64, u64)) -> Vec<(u64, u64)>
+    ensures { (byte : ℕ) → specs.Covered byte result ↔ (specs.Covered byte used.now ⊎ specs.In byte part) }
+{
+    let mut all = Vec::new();
+    let mut next = part;
+    for &one in used {
+        if let Some(both) = joined(one, next) {
+            next = both;
+        } else if one.0 < next.0 {
+            keep(&mut all, one);
+        } else {
+            keep(&mut all, next);
+            next = one;
+        }
+    }
+    keep(&mut all, next);
+    all
+}
