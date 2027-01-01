@@ -63,7 +63,7 @@ Rattle's compiler, and every program that it makes, is a static Linux program. `
 - **System calls.** Each `syscall` instruction becomes a jump to code here that does the same with Windows, such as opening a file or starting a thread.
 - **The thread pointer.** C code finds its thread's data through the `fs` register, which Windows resets all the time. Each of the compiler's 2,231 uses of it becomes a jump to a few instructions that use Windows' own thread storage.
 
-Neither of them may write below the stack pointer, as Linux code can keep data there. For the same reason, all memory is claimed in advance and nothing waits for a page fault.
+Neither of them may write below the stack pointer, as Linux code can keep data there. For the same reason, all memory is committed in advance. If the loader had to add some in an exception handler, Windows would first write the exception's details right there.
 
 Set `RATTLE_WIN_TRACE=1` to print each system call.
 
