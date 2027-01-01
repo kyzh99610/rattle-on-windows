@@ -1,55 +1,47 @@
-# Rattle on Windows
+<h1><img src="docs/banner-zh.png" alt="Rattle on Windows。让程序自带证明。不用 WSL，不用 Docker，也不用虚拟机。"></h1>
 
-[English](README.md) | 简体中文
+[English](README.md) · 简体中文 &nbsp; [![Release](https://img.shields.io/github/v/release/kyzh99610/rattle-on-windows?label=release&color=1f7338)](https://github.com/kyzh99610/rattle-on-windows/releases/latest) [![Checks](https://img.shields.io/github/actions/workflow/status/kyzh99610/rattle-on-windows/check.yml?branch=main&label=proves%20%26%20runs)](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1f7338)](LICENSE)
 
-在 Windows 上直接编写、证明和运行 [Rattle](https://github.com/anthropics/rattle) 程序，不需要 WSL、Docker 或虚拟机。
+[Rattle](https://github.com/anthropics/rattle) 是一门类似 Rust 的语言，编译器会检查你为代码写的证明。Anthropic 只发布了 Linux 版，光是构建编译器就要四到六个小时。**在这里，只要下载 500 MB。我们从开始下载到第一个经过证明的程序在 Windows 上跑起来，用了 31 秒。**
 
-```
-> rattle-win new hello
-> rattle-win run hello
-hello is proved, after 3.2 s
-the finished program is verified, after 8.3 s
-23
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark-zh.svg">
+  <img src="docs/demo-light-zh.svg" width="880" alt="运行两次 rattle-win run hello。函数 larger 承诺结果不小于 a，也不小于 b。用小于号时，证明和验证都通过，打印 23。把小于号改成大于号，编译器就拒绝编译，还给出了让承诺不成立的数。">
+</picture>
 
-Rattle 是一门类似 Rust 的语言，编译器会检查你为代码写的证明。Anthropic 只发布了 x86-64 Linux 版，光是构建编译器就要几个小时。本项目让同一个编译器直接在 Windows 上运行。它不是移植版，也不是 Anthropic 的官方项目，Anthropic 不提供支持。
+两次都是真实运行的结果，输出有删节。第二次，编译器不只是拒绝，还找到了让承诺落空的数：`a` = 1、`b` = 0 时，结果会是 0。没有人为此写过测试。
 
-目前是早期预览版，只在一台电脑上测试过。
+## 试一试
 
-## 一个带证明的程序
+在一个空文件夹里打开 PowerShell，粘贴下面几行：
 
-`rattle-win new hello` 会生成这段代码：
-
-```rust
-fn larger(a: u64, b: u64) -> u64
-    ensures { a ≤ result }
-    ensures { b ≤ result }
-{
-    if a < b { b } else { a }
-}
+```powershell
+curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-win.exe
+curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-toolchain-windows.tar.zst
+tar -xf rattle-toolchain-windows.tar.zst
+.\rattle-win new hello
+.\rattle-win run hello
 ```
 
-两行 `ensures` 是承诺：无论传入什么数，结果都不小于 `a`，也不小于 `b`。这不是测试，而是证明。把 `<` 改成 `>`，程序就编译不过。
+31 秒是在一台快电脑、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。内存越多越好：如果 Rattle 自己能用的不到 12 GB 左右，它会跳过一部分优化，并给出提示。
 
-## 开始使用
+然后打开 `hello\src\main.rt`，改点什么，再运行一次。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
 
-需要 64 位 Windows 11、4 GB 硬盘空间和 16 GB 内存。内存越多越好：如果 Rattle 自己能用的不到 12 GB 左右，它会跳过一部分优化，并给出提示。
+想用浏览器下载的话，两个文件都在[最新版本](https://github.com/kyzh99610/rattle-on-windows/releases/latest)里。程序没有数字签名，Windows 可能会弹出警告。它是 GitHub 用本仓库的代码编译的，可以用 `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` 核对。工具链是在我们自己的电脑上用未经改动的 Rattle 构建的。
 
-1. 从 [Releases](https://github.com/kyzh99610/rattle-on-windows/releases) 下载 `rattle-win.exe` 和 `rattle-toolchain-windows.tar.zst`，放进同一个文件夹。
-2. 在这个文件夹里打开终端，解压工具链，解压后占 3 GB：
+> [!IMPORTANT]
+> 这是一个早期的非官方项目，不是 Anthropic 做的，Anthropic 也不提供支持。Rattle 本身是研究预览版，没有经过安全审计，请不要用它来验证你不信任的代码。
 
-   ```
-   tar -xf rattle-toolchain-windows.tar.zst
-   ```
+## 和 Linux 上有什么不同
 
-3. 新建一个程序并运行：
+| | Linux 上的 Rattle | Windows 上的 Rattle |
+|---|---|---|
+| 写第一个程序之前 | 构建编译器：12 核、32 GB 内存，4 到 6 小时 | 下载就行 |
+| 编译器、标准库和证明检查器 | Rattle 自己的 | 同样的文件 |
+| 得到什么 | Linux 程序 | 大约 1 MB 的 `.exe`，不依赖别的东西 |
+| `-O3`、外部代码、测试、增量检查 | 支持 | [还不支持](#做不到的事) |
 
-   ```
-   .\rattle-win new hello
-   .\rattle-win run hello
-   ```
-
-程序没有数字签名，Windows 可能会弹出警告。你也可以[自己编译](#自己编译)。
+## 命令
 
 | 命令 | 作用 |
 |---|---|
@@ -60,9 +52,7 @@ fn larger(a: u64, b: u64) -> u64
 | `rattle-win rattle 参数` | 直接调用 Rattle 编译器 |
 | `rattle-win 程序 [参数]` | 运行 Rattle 编译器生成的 Linux 程序 |
 
-生成的 `.exe` 只有一个文件，大约 1 MB，不依赖工具链，也不需要安装别的东西。
-
-一个项目就是一个文件夹，里面有 `src/main.rt`（库则是 `src/lib.rt`），需要时再加上 `specs/`、`lemmas/` 和 `proofs/`。要用别的项目，就把它们的文件夹写进 `deps.txt`，每行一个。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
+一个项目就是一个文件夹，里面有 `src/main.rt`（库则是 `src/lib.rt`），需要时再加上 `specs/`、`lemmas/` 和 `proofs/`。要用别的项目，就把它们的文件夹写进 `deps.txt`，每行一个。
 
 检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。
 
@@ -79,7 +69,7 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 
 ## 测试结果
 
-以下结果都来自同一台 Windows 11 电脑。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序，再[确认写错的那个会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果来自同一台 Windows 11 电脑：
 
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。两边都只给 4 GB 或 8 GB 内存时，最后生成的程序也完全相同。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
@@ -95,9 +85,15 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 
 程序监听网络端口时，Windows 会询问是否允许其他设备连接。选择拒绝也没关系，在本机上照常能用。
 
+## 反馈和帮助
+
+在你的电脑上跑通了吗？请[告诉我们](https://github.com/kyzh99610/rattle-on-windows/issues/new?template=my-pc.yml)，一切正常也请说一声，这是现在最有用的帮助。也可以[报告问题](https://github.com/kyzh99610/rattle-on-windows/issues/new/choose)、[提问](https://github.com/kyzh99610/rattle-on-windows/discussions)，或者[补上缺少的 Linux 功能](CONTRIBUTING.md#中文)。
+
+如果你希望 Rattle 在 Windows 上走得更远，点一个 star 能让更多人看到它。
+
 ## 自己编译
 
-`rattle-win.exe` 只需要 [Rust](https://rustup.rs)：
+编译 `rattle-win.exe` 需要 [Rust](https://rustup.rs) 和微软的 C++ 生成工具，安装 Rust 时会提示你装：
 
 ```
 cargo build --release

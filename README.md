@@ -1,55 +1,47 @@
-# Rattle on Windows
+<h1><img src="docs/banner.png" alt="Rattle on Windows. Programs that carry their own proof. No WSL, no Docker, no virtual machine."></h1>
 
-English | [简体中文](README.zh-CN.md)
+English · [简体中文](README.zh-CN.md) &nbsp; [![Release](https://img.shields.io/github/v/release/kyzh99610/rattle-on-windows?label=release&color=1f7338)](https://github.com/kyzh99610/rattle-on-windows/releases/latest) [![Checks](https://img.shields.io/github/actions/workflow/status/kyzh99610/rattle-on-windows/check.yml?branch=main&label=proves%20%26%20runs)](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1f7338)](LICENSE)
 
-Write, prove and run [Rattle](https://github.com/anthropics/rattle) programs on Windows, without WSL, Docker or a virtual machine.
+[Rattle](https://github.com/anthropics/rattle) is a language like Rust whose compiler checks proofs about your code. Anthropic released it for Linux, where building the compiler takes four to six hours. **Here it's a 500 MB download, and 31 seconds after we started it, our first proven program was running on Windows.**
 
-```
-> rattle-win new hello
-> rattle-win run hello
-hello is proved, after 3.2 s
-the finished program is verified, after 8.3 s
-23
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.svg">
+  <img src="docs/demo-light.svg" width="880" alt="Two runs of rattle-win run hello. The function larger promises that its result is at least a and at least b. With a less-than b it is proved, verified, and prints 23. With the sign turned around, the compiler refuses it, and names values for which the promise fails.">
+</picture>
 
-Rattle is a language like Rust in which the compiler checks proofs about your code. Anthropic released it for x86-64 Linux, where building the compiler takes hours. This project runs that same compiler on Windows. It isn't a port of it, and it isn't made or supported by Anthropic.
+Both runs are real, and their output is shortened. In the second one the compiler didn't only refuse. It also found numbers that break the promise: for `a` = 1 and `b` = 0, the result would be 0. No test had to think of them.
 
-This is an early preview, tested on one PC.
+## Try it
 
-## A program with a proof
+Open PowerShell in an empty folder and paste this:
 
-`rattle-win new hello` writes this:
-
-```rust
-fn larger(a: u64, b: u64) -> u64
-    ensures { a ≤ result }
-    ensures { b ≤ result }
-{
-    if a < b { b } else { a }
-}
+```powershell
+curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-win.exe
+curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/download/rattle-toolchain-windows.tar.zst
+tar -xf rattle-toolchain-windows.tar.zst
+.\rattle-win new hello
+.\rattle-win run hello
 ```
 
-The two `ensures` are promises: whatever the numbers are, the result is at least `a` and at least `b`. That isn't tested, it's proven. Turn the `<` into `>`, and the program no longer compiles.
+The 31 seconds were on a fast PC with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
 
-## Getting started
+Then open `hello\src\main.rt`, change something, and run it again. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
-You need 64-bit Windows 11, 4 GB of disk space and 16 GB of memory. More is better: with less than about 12 GB for itself, Rattle skips some optimizations and says so.
+If you'd rather download with your browser, both files are in the [latest release](https://github.com/kyzh99610/rattle-on-windows/releases/latest). The program isn't signed, so Windows may warn you about it. GitHub built it from the code in this repository, and `gh attestation verify rattle-win.exe -R kyzh99610/rattle-on-windows` checks that. The toolchain is from our own PC, where we built Rattle without changes.
 
-1. Download `rattle-win.exe` and `rattle-toolchain-windows.tar.zst` from the [releases](https://github.com/kyzh99610/rattle-on-windows/releases) into one folder.
-2. Open a terminal in that folder and unpack the toolchain. It takes 3 GB:
+> [!IMPORTANT]
+> This is an early, unofficial project. Anthropic doesn't make or support it. Rattle itself is a research preview that isn't security audited, so don't use it to verify code that you don't trust.
 
-   ```
-   tar -xf rattle-toolchain-windows.tar.zst
-   ```
+## What's different from Linux
 
-3. Make a program and run it:
+| | Rattle on Linux | Rattle on Windows |
+|---|---|---|
+| Before your first program | Build the compiler: 4 to 6 hours on 12 cores with 32 GB of memory | Download it |
+| Compiler, library and proof checker | Rattle's | The same files |
+| What you get | A Linux program | An `.exe` of about 1 MB that needs nothing else |
+| `-O3`, foreign code, tests, incremental checks | Yes | [Not yet](#what-it-doesnt-do) |
 
-   ```
-   .\rattle-win new hello
-   .\rattle-win run hello
-   ```
-
-The program isn't signed, so Windows may warn you about it. You can also build it yourself, see [below](#building-it-yourself).
+## Commands
 
 | Command | What it does |
 |---|---|
@@ -60,9 +52,7 @@ The program isn't signed, so Windows may warn you about it. You can also build i
 | `rattle-win rattle ARGS` | Runs Rattle's compiler itself |
 | `rattle-win PROGRAM [ARGS]` | Runs a Linux program that Rattle's compiler made |
 
-The `.exe` is a single file of about 1 MB. It needs neither the toolchain nor anything else installed.
-
-A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with `specs/`, `lemmas/` and `proofs/` if it needs them. To use other crates, list their folders in a file `deps.txt`, one on each line. Rattle's own [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
+A crate is a folder with `src/main.rt`, or `src/lib.rt` for a library, and with `specs/`, `lemmas/` and `proofs/` if it needs them. To use other crates, list their folders in a file `deps.txt`, one on each line.
 
 Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried.
 
@@ -79,7 +69,7 @@ Set `RATTLE_WIN_TRACE=1` to print each system call.
 
 ## What we tested
 
-All of this is from one PC with Windows 11.
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, and [checks that the wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results are from one PC with Windows 11:
 
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished program when both had only 4 or 8 GB.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
@@ -95,9 +85,15 @@ All of this is from one PC with Windows 11.
 
 Programs that listen on a network port make Windows ask whether to let others connect. You can refuse, and they still work on your own computer.
 
+## Help and feedback
+
+Did it work on your PC? [Tell us](https://github.com/kyzh99610/rattle-on-windows/issues/new?template=my-pc.yml), also if everything went well. For now that is the most useful help. You can also [report a problem](https://github.com/kyzh99610/rattle-on-windows/issues/new/choose), [ask a question](https://github.com/kyzh99610/rattle-on-windows/discussions), or [add a missing part of Linux](CONTRIBUTING.md).
+
+If you'd like to see Rattle grow on Windows, a star helps other people find this.
+
 ## Building it yourself
 
-`rattle-win.exe` needs [Rust](https://rustup.rs) and nothing else:
+For `rattle-win.exe` you need [Rust](https://rustup.rs) and the Microsoft C++ build tools, which Rust's installer offers you:
 
 ```
 cargo build --release
