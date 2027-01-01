@@ -199,7 +199,7 @@ pub fn exit(status: u32) -> ! {
 }
 
 /// Ends the process as this signal does.
-pub fn end(signal: u32) -> ! { family::ends(signal); exit(128 + signal) }
+pub fn end(signal: u32) -> ! { files::ends(); family::ends(signal); exit(128 + signal) }
 
 /// Sends a signal to a thread of this process, or to whichever of them lets it through.
 pub fn post(info: Info, to: Option<u32>) -> i64 {

@@ -488,3 +488,49 @@ static STACK_HIGH: AtomicU64 = AtomicU64::new(0);
 
 /// Rattle's start code looks for the stack's low end this way.
 pub fn on_main_stack(at: u64) -> bool { (STACK_LOW.load(Relaxed)..STACK_HIGH.load(Relaxed) - 8).contains(&at) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_kept_gives_the_same_code_elsewhere() {
+        // Calls and accesses, next to instructions that look like parts of a stub.
+        let pieces: [&[u8]; 7] = [
+            &[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0], &[0x0f, 0x05], &[0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8], &[0x64, 0x89, 0x02], &[0x90], &[0x48, 0x89, 0xc7],
+            &[0xb8, 0x27, 0, 0, 0],
+        ];
+        let (mut code, mut random) = (vec![], std::process::id());
+        while code.len() < 200 << 10 { random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); code.extend(pieces[(random >> 16) as usize % pieces.len()]); }
+        code.extend([0xc3; 16]);
+        let read = || { let mut found = rewrite::Found::default(); rewrite::read_plain(&code, 0, &mut found).unwrap(); found };
+        let size = (code.len() as u64).next_multiple_of(PAGE);
+        let stubs = ((read().patches.len() * rewrite::STUB) as u64).next_multiple_of(PAGE);
+        let key = Key::new(&[0; 64], &[&code], &[random as u64]);
+        let fresh = || { let at = memory::map(size + stubs, 7) as u64; unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) }; at };
+        let all = |at: u64| unsafe { std::slice::from_raw_parts(at as *const u8, (size + stubs) as usize) }.to_vec();
+        let (one, other, last) = (fresh(), fresh(), fresh());
+        place(one, (one, one + size), &[], read(), one + size, (0, 0), "", key).unwrap();
+        place(other, (other, other + size), &[], read(), other + size, (0, 0), "", None).unwrap();
+        let wanted = all(other);
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), other as *mut u8, code.len()); std::ptr::write_bytes((other + size) as *mut u8, 0, stubs as usize) };
+        let find = || key.and_then(Known::find);
+        let mut known = find().expect("it was kept");
+        assert!(known.distance == size && known.sites.len() == read().patches.len() && known.traps == read().traps);
+        place_known(other, (other, other + size), &mut known, other + size, (0, 0), "").unwrap();
+        assert!(all(other) == wanted && known.sites.iter().filter(|s| s.is_call).count() > 1000);
+        // Damaged files don't count, wherever the damage is.
+        let file = key.unwrap().place();
+        let text = std::fs::read(&file).unwrap();
+        for at in [0, 17, 33, 100, text.len() / 2, text.len() - 1] {
+            let mut damaged = text.clone();
+            damaged[at] ^= 4;
+            std::fs::write(&file, damaged).unwrap();
+            assert!(find().is_none_or(|mut known| known.distance != size || !unsafe { known.write(last, last + size) }), "{at}");
+        }
+        std::fs::write(&file, &text[..text.len() - 1]).unwrap();
+        assert!(find().is_none());
+        Key::forget(key);
+        assert!(!file.exists());
+    }
+}

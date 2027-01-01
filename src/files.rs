@@ -8,7 +8,7 @@ use crate::{family, locks, net, proc, ptys, rules, signals, system, terminal, tr
 use std::ffi::{CStr, OsString};
 use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::MetadataExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub enum What {
@@ -31,6 +31,8 @@ pub struct Description {
     list: Mutex<Option<Vec<Entry>>>,
     /// Options of a socket that Windows doesn't keep.
     options: AtomicU32,
+    /// What names this opened file among the owners of locks, and shows that this process has it. Few need that.
+    owner: OnceLock<(u64, AtomicIsize)>,
 }
 
 pub type Open = Arc<Description>;
@@ -76,8 +78,16 @@ impl Description {
         }
     }
 
-    /// Names this opened file among the owners of locks.
-    fn owner(&self) -> u64 { self as *const _ as u64 }
+    fn owner(&self) -> u64 { self.owner.get_or_init(|| { let owner = locks::new_owner(); (owner, locks::hold(owner).into()) }).0 }
+
+    /// This process doesn't have the opened file any more.
+    fn let_locks_go(&self) {
+        let Some((owner, handle)) = self.owner.get() else { return };
+        let handle = handle.swap(0, SeqCst);
+        if handle == 0 { return; }
+        unsafe { CloseHandle(handle) };
+        locks::forget(|| self.to_lock(), *owner);
+    }
 
     /// What a lock is on. Programs can lock a pipe or a socket too, if they like.
     fn to_lock(&self) -> locks::File {
@@ -109,7 +119,7 @@ impl Description {
 
 impl Drop for Description {
     fn drop(&mut self) {
-        locks::forget(|| self.to_lock(), self.owner());
+        self.let_locks_go();
         match self.what {
             // The pump still reads from it, and closes it in the end.
             What::File(handle) if self.pump.get().is_some() && !is_console(handle) => {}
@@ -142,7 +152,11 @@ pub fn let_go() { let all = std::mem::take(&mut *TABLE.lock().unwrap()); drop(al
 pub fn ends() {
     // A thread that is just being ended may have it.
     let all: Vec<Open> = TABLE.try_lock().map_or(vec![], |table| table.iter().flatten().map(|(open, _)| open.clone()).collect());
-    for open in all { if let Some(object) = open.object() { object.ends(); } }
+    for open in all {
+        if let Some(object) = open.object() { object.ends(); }
+        open.let_locks_go();
+    }
+    locks::ends();
 }
 
 // What another process gets
@@ -155,8 +169,8 @@ pub struct Receiver { pub handle: Handle, pub process: Process }
 pub struct Given { numbers: Vec<Option<(u32, bool)>>, opens: Vec<GivenOpen> }
 pass!(Given { numbers, opens });
 #[derive(Clone)]
-struct GivenOpen { kind: u8, status: u32, options: u32, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
-pass!(GivenOpen { kind, status, options, news, pump, rest });
+struct GivenOpen { kind: u8, status: u32, options: u32, owner: u64, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
+pass!(GivenOpen { kind, status, options, owner, news, pump, rest });
 
 const FILE: u8 = 0;
 const SOCKET: u8 = 1;
@@ -181,7 +195,7 @@ impl Giving<'_> {
         if let Some(at) = self.opens.iter().position(|o| Arc::ptr_eq(o, open)) { return Ok(at as u32); }
         let at = self.opens.len();
         self.opens.push(open.clone());
-        self.given.push(GivenOpen { kind: FILE, status: open.status(), options: open.options.load(SeqCst), news: open.news(), pump: None, rest: vec![] });
+        self.given.push(GivenOpen { kind: FILE, status: open.status(), options: open.options.load(SeqCst), owner: 0, news: open.news(), pump: None, rest: vec![] });
         let (kind, rest) = match &open.what {
             What::File(handle) => { let mut rest = vec![]; (self.handle(*handle) as u64).put(&mut rest); (FILE, rest) }
             What::Socket(socket) => (SOCKET, socket.give(self.to)?),
@@ -192,6 +206,9 @@ impl Giving<'_> {
         let has_keyboard = matches!(open.what, What::File(handle) if is_console(handle));
         let pump = open.pump.get().filter(|pump| !has_keyboard && pump.pipe.give(self.to.process, [1, 0])).map(|pump| pump.pipe.id);
         (self.given[at].kind, self.given[at].rest, self.given[at].pump) = (kind, rest, pump);
+        // Either of them may lock it later, and then it's locked for both.
+        const DISK: u32 = 1;
+        if let What::File(handle) = open.what && unsafe { GetFileType(handle) } == DISK { self.given[at].owner = open.owner(); }
         Ok(at as u32)
     }
 
@@ -224,7 +241,7 @@ fn unpack(given: &Given) -> (Vec<Open>, Table) {
         };
         let pump = OnceLock::new();
         if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End::new(pipe, false)); }
-        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into() })
+        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into(), owner: if one.owner == 0 { OnceLock::new() } else { (one.owner, locks::hold(one.owner).into()).into() } })
     }).collect();
     for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
     let table: Table = given.numbers.iter().map(|n| n.map(|(at, closes)| (opens[at as usize].clone(), closes))).collect();
@@ -310,7 +327,7 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn new_open(what: What, status: u32) -> Open {
-    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into() })
+    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into(), owner: OnceLock::new() })
 }
 
 /// What the number stands for, even if it's only a place.

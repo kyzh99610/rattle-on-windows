@@ -439,7 +439,9 @@ pub fn send(to: u32, info: Info) -> i64 {
     if info.signal == 0 || its.status.is_some() { return if its.status.is_some() { ESRCH } else { 0 }; }
     if info.signal == signals::KILL {
         its.status = Some(signals::KILL);
-        if let Some(process) = its.process.open() { unsafe { TerminateProcess(process, 128 + signals::KILL); CloseHandle(process); } }
+        // Nobody hears of it before Windows has closed what it had open, as locks and pipes depend on that.
+        const LONGEST: u32 = 1000;
+        if let Some(process) = its.process.open() { unsafe { TerminateProcess(process, 128 + signals::KILL); WaitForSingleObject(process, LONGEST); CloseHandle(process); } }
     } else if its.mail.len() < MOST_MAIL { its.mail.push(info); }
     0
 }

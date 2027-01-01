@@ -6,7 +6,7 @@
 use crate::calls::{get, put};
 use crate::{rules, signals, win::*};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const EINVAL: i64 = -22;
 const AGAIN: i64 = -11;
@@ -20,7 +20,8 @@ pub type File = [u32; 3];
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Part, Whole }
 
-/// `owner` is 0 for a process, and otherwise stands for one opened file of it. `end` isn't locked any more.
+/// `owner` is 0 for a process, and otherwise stands for an opened file, which several processes can have. `end` isn't
+/// locked any more.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 struct Lock { file: [u32; 3], is_whole: u32, process: u64, started: u64, owner: u64, start: u64, end: u64, writes: u64 }
@@ -52,7 +53,30 @@ fn started(process: Handle) -> u64 {
     created
 }
 
+/// The number for an opened file that isn't in use, also not in other processes.
+pub fn new_owner() -> u64 {
+    static FIRST: LazyLock<u64> = LazyLock::new(|| {
+        let mut first = [0u8; 8];
+        unsafe { BCryptGenRandom(0, first.as_mut_ptr(), 8, 2) };
+        u64::from_le_bytes(first)
+    });
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    FIRST.wrapping_add(COUNT.fetch_add(1, Relaxed)).max(1)
+}
+
+fn name_of(owner: u64) -> Vec<u16> { crate::shared::name(&format!("open-{owner:x}")) }
+
+/// Shows other processes that this one has the opened file, until the handle is closed. Windows closes those of a
+/// process that ends, however that happens, so nobody has to count.
+pub fn hold(owner: u64) -> Handle { unsafe { CreateEventW(std::ptr::null(), 1, 0, name_of(owner).as_ptr()) } }
+
+fn is_held(owner: u64) -> bool {
+    const MAY_WAIT: u32 = 0x10_0000;
+    unsafe { let handle = OpenEventW(MAY_WAIT, 0, name_of(owner).as_ptr()); handle != 0 && CloseHandle(handle) != 0 }
+}
+
 fn is_alive(lock: &Lock) -> bool {
+    if lock.owner != 0 { return is_held(lock.owner); }
     const MAY_LOOK: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     unsafe {
@@ -85,7 +109,7 @@ fn with_all<T>(run: impl FnOnce(&mut Vec<Lock>) -> T) -> Option<T> {
 }
 
 impl Lock {
-    fn has_owner_of(&self, other: &Lock) -> bool { (self.process, self.started, self.owner) == (other.process, other.started, other.owner) }
+    fn has_owner_of(&self, other: &Lock) -> bool { self.owner == other.owner && (self.owner != 0 || (self.process, self.started) == (other.process, other.started)) }
     fn meets(&self, other: &Lock) -> bool { (self.file, self.is_whole) == (other.file, other.is_whole) && rules::overlap(self.bytes(), other.bytes()) }
     fn bytes(&self) -> (u64, u64) { (self.start, self.end) }
     fn hinders(&self, other: &Lock) -> bool { self.meets(other) && !self.has_owner_of(other) && (self.writes | other.writes) != 0 }
@@ -207,11 +231,18 @@ pub unsafe fn part(file: File, owner: u64, command: u64, at: u64, (place, size):
 }
 
 /// A process loses its locks on a file as soon as it closes that, even if the file is still open under another number.
-/// What belongs to one opened file (an owner other than 0) goes with that.
+/// What belongs to one opened file (an owner other than 0) goes with that, once no process has it any more.
 pub fn forget(file: impl FnOnce() -> File, owner: u64) {
-    if !IN_USE.load(Relaxed) { return; }
+    if !IN_USE.load(Relaxed) || owner != 0 && is_held(owner) { return; }
     let file = file();
     for kind in [Kind::Part, Kind::Whole] { change(new(file, kind, owner, (0, u64::MAX), false), None, false); }
+}
+
+/// Before the process ends. Windows needs a moment for that, in which its parent may already know and want the locks.
+pub fn ends() {
+    if !IN_USE.load(Relaxed) { return; }
+    let own = new([0; 3], Kind::Part, 0, (0, 0), false);
+    with_all(|all| all.retain(|l| !l.has_owner_of(&own)));
 }
 
 #[cfg(test)]

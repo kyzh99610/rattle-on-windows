@@ -65,7 +65,7 @@ impl Key {
 
     pub fn forget(key: Option<Key>) { if let Some(key) = key { let _ = std::fs::remove_file(key.place()); } }
 
-    fn place(self) -> PathBuf { folder().join(format!("{:016x}{:016x}", self.0[0], self.0[1])) }
+    pub fn place(self) -> PathBuf { folder().join(format!("{:016x}{:016x}", self.0[0], self.0[1])) }
 }
 
 fn folder() -> PathBuf { std::env::temp_dir().join("rattle-win-code") }
@@ -136,12 +136,15 @@ impl Known {
     pub unsafe fn keep(key: Key, base: u64, first: u64, found: &Found) -> Option<()> {
         let mut stubs = unsafe { std::slice::from_raw_parts(first as *const u8, found.patches.len() * STUB) }.to_vec();
         let mut tables = vec![];
-        for (patch, stub) in found.patches.iter().zip(stubs.chunks_exact_mut(STUB)) {
+        for (index, (patch, stub)) in found.patches.iter().zip(stubs.chunks_exact_mut(STUB)).enumerate() {
             let (is_call, has_rest) = (matches!(patch.what, What::Call), !patch.after.is_empty());
             let mut absolute = 0;
             if is_call {
-                // `mov rcx, where to go on`. The numbers that depend on the place aren't kept.
-                absolute = stub.windows(2).position(|code| code == [0x48, 0xb9])? + 2;
+                // `mov rcx, where to go on`. The program's own instructions can look like that, but for the address. The
+                // numbers that depend on the place aren't kept.
+                let back = if has_rest { first + (index * STUB) as u64 + REST } else { base.wrapping_add(patch.at + patch.length as u64) };
+                absolute = stub.windows(10).position(|code| code[..2] == [0x48, 0xb9] && code[2..] == back.to_le_bytes())? + 2;
+                if stub[STUB - 8..] != context::entry_address().to_le_bytes() { return None; }
                 stub[absolute..absolute + 8].fill(0);
                 stub[STUB - 8..].fill(0);
             }
