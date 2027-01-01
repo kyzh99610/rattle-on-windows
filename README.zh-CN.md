@@ -22,7 +22,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 .\rattle-win run hello
 ```
 
-31 秒是在[一台快电脑](#测试结果)、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。
+24 秒是在[一台快电脑](#测试结果)、快网络上测的，你那里可能要几分钟。解压后占 3 GB。需要 64 位 Windows 11 和 16 GB 内存。
 
 然后运行 `.\rattle-win watch hello`，打开 `hello\src\main.rt` 改点什么。每次保存后，几秒钟就能知道证明还成不成立。语言本身请看 Rattle 的[官方指南](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md)（英文）。
 
@@ -89,7 +89,7 @@ Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattl
 
 每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序，再[确认写错的那个会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
 
-- **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。两边都只给 4 GB 或 8 GB 内存时，最后生成的程序也完全相同。
+- **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
 - **测试功能。** Rattle 有一些专门检验测试运行器的项目。其中三个附有标准报告，覆盖通过、失败、panic 和永不结束的测试，`rattle-win test --unproved` 给出的报告与之逐行相同。另外五个完成了证明，测试也都通过。

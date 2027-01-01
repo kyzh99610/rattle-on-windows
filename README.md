@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) &nbsp; [![Release](https://img.shields.io/github/v/release/kyzh99610/rattle-on-windows?label=release&color=1f7338)](https://github.com/kyzh99610/rattle-on-windows/releases/latest) [![Checks](https://img.shields.io/github/actions/workflow/status/kyzh99610/rattle-on-windows/check.yml?branch=main&label=proves%20%26%20runs)](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1f7338)](LICENSE)
 
-[Rattle](https://github.com/anthropics/rattle) is a language like Rust whose compiler checks proofs about your code. Anthropic released it for Linux, where building the compiler takes four to six hours. **Here it's a 350 MB download, and 31 seconds after we started it, our first proven program was running on Windows.**
+[Rattle](https://github.com/anthropics/rattle) is a language like Rust whose compiler checks proofs about your code. Anthropic released it for Linux, where building the compiler takes four to six hours. **Here it's a 350 MB download, and 24 seconds after we started it, our first proven program was running on Windows.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.svg">
@@ -22,7 +22,7 @@ curl.exe -LO https://github.com/kyzh99610/rattle-on-windows/releases/latest/down
 .\rattle-win run hello
 ```
 
-The 31 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory.
+The 24 seconds were on [a fast PC](#what-we-tested) with a fast connection, so it may take you a few minutes. Unpacked, it takes 3 GB. You need 64-bit Windows 11 and 16 GB of memory.
 
 Then run `.\rattle-win watch hello`, open `hello\src\main.rt` and change something. Each time you save, it tells you within seconds whether the proof still holds. Rattle's [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains the language.
 
@@ -89,7 +89,7 @@ Set `RATTLE_WIN_TRACE=1` to print each system call.
 
 After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, and [checks that the wrong one is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD and Windows 11 Pro. You don't need one like it, and graphics cards play no part.
 
-- **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished program when both had only 4 or 8 GB.
+- **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished ray tracer, with `--release` and without, even when Windows had only 4 GB for it.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
 - **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
 - **Tests.** Rattle comes with crates that test its own test runner. For the three with an expected report (passing, failing, panicking and endless tests), `rattle-win test --unproved` gave the same one, line for line. Five more were proved and passed.
