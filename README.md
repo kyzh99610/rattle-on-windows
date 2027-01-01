@@ -74,6 +74,27 @@ Rattle's proof checker refuses files with Windows line ends. `rattle-win new` ad
 
 Checking a proof needs several GB, so steps take turns, even those of separate commands. One step may reserve half of what Windows has left. Set `RATTLE_WIN_MEMORY` to a number of GB to change that. 4 is the least that we tried. If the optimizer's tables don't fit, they go into temporary files. They are mostly empty, and Windows deletes them afterwards.
 
+## Check proofs on GitHub
+
+Rattle's compiler takes four to six hours to build on 12 cores. GitHub's free runners have 4, and stop a job after six hours. With the action in this repository, a small crate was checked there after 25 seconds, download included. To check every push and pull request, put this in `.github/workflows/proofs.yml`:
+
+```yaml
+name: Proofs
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: kyzh99610/rattle-on-windows@v0
+        with:
+          run: |
+            check my-crate
+            test my-crate
+```
+
+Each line under `run` is a command as above, without the `rattle-win`. Your repository needs a `.gitattributes` with `* text=auto eol=lf`, or Git on Windows changes the line ends and the proof checker refuses the files.
+
 ## How it works
 
 Rattle's compiler, and every program that it makes, is a static Linux program. `rattle-win` puts such a program in memory, and its machine code then runs directly on your processor. Two things in it mean something else on Windows, so they are rewritten before it starts:

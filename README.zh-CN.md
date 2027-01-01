@@ -74,6 +74,27 @@ Rattle 的证明检查器不接受 Windows 换行符。`rattle-win new` 会加�
 
 检查证明要占用好几 GB 内存，所以各个步骤会排队执行，同时开几个命令也一样。每一步最多占用 Windows 剩余可用量的一半。把环境变量 `RATTLE_WIN_MEMORY` 设成一个数字（单位 GB）可以改变上限，我们试过的最小值是 4。如果优化器的表放不下，就会放进临时文件。这些表大部分是空的，用完后 Windows 会自动删除。
 
+## 在 GitHub 上检查证明
+
+构建 Rattle 的编译器，12 个核心也要四到六个小时，而 GitHub 的免费机器只有 4 个核心，任务跑满六个小时就会被停掉。用本仓库的 action，在那里从下载到检查完一个小项目只用了 25 秒。想让每次推送和每个 pull request 都自动检查，就把这段存成 `.github/workflows/proofs.yml`：
+
+```yaml
+name: Proofs
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: kyzh99610/rattle-on-windows@v0
+        with:
+          run: |
+            check my-crate
+            test my-crate
+```
+
+`run` 下面每行一条命令，写法和上面一样，只是不用写 `rattle-win`。仓库里要有一个 `.gitattributes`，内容是 `* text=auto eol=lf`，不然 Git 在 Windows 上会改掉换行符，证明检查器就不收这些文件了。
+
 ## 原理
 
 Rattle 编译器和它生成的程序都是静态链接的 Linux 程序。`rattle-win` 把这样的程序装进内存，机器码直接在你的处理器上运行。其中有两样东西在 Windows 上含义不同，所以要在启动前改写：
