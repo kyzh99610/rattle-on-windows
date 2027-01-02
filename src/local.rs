@@ -187,7 +187,7 @@ impl Local {
                 self.moves();
                 return 0;
             }
-            Err(error) if older::is_at(name) => match older::start().then(|| older::wait(|| find(name, self.kind).ok())).flatten() { Some(post) => post, None => return error },
+            Err(error) if older::is_at(name) => match older::start().and_then(|helper| older::wait(helper, || find(name, self.kind).ok())) { Some(post) => post, None => return error },
             Err(error) => return error,
         };
         if self.kind == Kind::Datagram {

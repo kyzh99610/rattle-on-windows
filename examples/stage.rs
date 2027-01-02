@@ -7,16 +7,16 @@
 //! until TEXT [SECONDS]     waits for a window whose title has this in it
 //! list                     says which windows there are, the newest first
 //! use NUMBER               the window of that list that all of the following is about, which is otherwise the newest
-//! shot FILE                writes a picture of the window, as BMP
+//! shot FILE                writes a picture of the window, as BMP, and says how many colours it has
 //! focus                    gives it the keyboard
 //! move X Y, down [BUTTON], up [BUTTON], click X Y [BUTTON], wheel STEPS
-//! key NUMBER..., type TEXT, press SHIFT KEY, say TEXT (without keys), drop FILE
+//! key NUMBER..., type TEXT, press NUMBER... (together), say TEXT (without keys), drop FILE
 //! size WIDTH HEIGHT, close, post MESSAGE W L
 //! ended [SECONDS]          waits for all programs to end, and says with what
 //! copy TEXT, clipboard     fills the clipboard, and says what is in it
 //! ```
 //!
-//! With `--apart`, they have a clipboard of their own.
+//! With `--apart`, they have a clipboard of their own, but Windows doesn't draw them.
 
 #![allow(non_snake_case)]
 use std::ffi::c_void;
@@ -47,6 +47,7 @@ unsafe extern "system" {
     fn GetClassNameW(w: H, to: *mut u16, room: i32) -> i32;
     fn GetWindowRect(w: H, to: *mut Edges) -> i32;
     fn GetClientRect(w: H, to: *mut Edges) -> i32;
+    fn ClientToScreen(w: H, at: *mut [i32; 2]) -> i32;
     fn GetWindowLongPtrW(w: H, which: i32) -> isize;
     fn PrintWindow(w: H, dc: H, flags: u32) -> i32;
     fn PostMessageW(w: H, what: u32, a: usize, b: isize) -> i32;
@@ -134,7 +135,13 @@ impl Stage {
             for n in [54 + dots.len() as u32, 0, 54, 40, wide as u32, -high as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] { bytes.extend(n.to_le_bytes()); }
             bytes.extend(dots);
             std::fs::write(file, bytes).unwrap();
-            println!("shot {file} {wide}x{high}{}", if done == 0 { " FAILED" } else { "" });
+            // Only what the program draws counts, without the frame around it.
+            let (mut inner, mut at) = (Edges::default(), [0i32; 2]);
+            GetClientRect(w, &mut inner); ClientToScreen(w, &mut at);
+            let (left, top) = ((at[0] - r.left).max(0) as usize, (at[1] - r.top).max(0) as usize);
+            let line = |y: usize| dots.chunks_exact(4).skip(y * wide as usize + left).take(inner.right as usize);
+            let colours: std::collections::BTreeSet<&[u8]> = (top..(top + inner.bottom as usize).min(high as usize)).flat_map(line).map(|dot| &dot[..3]).collect();
+            println!("shot {file} {wide}x{high} with {} colours{}", colours.len(), if done == 0 { " FAILED" } else { "" });
             SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc);
         }
     }
@@ -211,7 +218,11 @@ fn main() {
             "click" => { stage.at = (of(0) as i32, of(1) as i32); stage.mouse(0x200, 0); pause(20); stage.button(of(2) as usize, true); stage.button(of(2) as usize, false); }
             "wheel" => stage.mouse(0x20a, ((of(0) * 120) as u32 as usize) << 16),
             "key" => for scan in n { stage.key(scan as u32, true); stage.key(scan as u32, false); },
-            "press" => { stage.key(of(0) as u32, true); stage.key(of(1) as u32, true); stage.key(of(1) as u32, false); stage.key(of(0) as u32, false); }
+            "press" => {
+                let keys = || (0..rest.split_whitespace().count()).map(|n| of(n) as u32);
+                keys().for_each(|key| stage.key(key, true));
+                keys().rev().for_each(|key| stage.key(key, false));
+            }
             "type" => for c in rest.encode_utf16() {
                 let code = unsafe { VkKeyScanW(c) };
                 let scan = unsafe { MapVirtualKeyW(code as u32 & 0xff, 0) };

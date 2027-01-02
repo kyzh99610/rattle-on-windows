@@ -161,6 +161,20 @@ jobs:
           "$said"
           if ($LASTEXITCODE -or "$said" -ne "1") { throw "ripgrep should find one line" }
 
+      - name: Use programs with windows
+        shell: bash
+        run: |
+          cargo build --release --example stage
+          bash tests/windows.sh "$RUNNER_TEMP/try" "$RUNNER_TEMP/try/rattle-win.exe"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows
+          path: ${{ runner.temp }}/try/windows
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Refuse a program that breaks its promise
         run: |
           Set-Location "$env:RUNNER_TEMP\try"

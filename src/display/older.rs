@@ -5,13 +5,14 @@
 use crate::files;
 use crate::{bundle, tree, win::*};
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Once, atomic::{AtomicBool, Ordering::SeqCst}};
 use std::time::{Duration, Instant};
 
 const SOCKET: &[u8] = b"/tmp/.X11-unix/X0";
 pub const DISPLAY: &str = ":0";
 const HELPER: &str = "/usr/bin/xwayland-satellite";
+const SERVER: &str = "/usr/bin/Xwayland";
 /// Tells the bridge in that process to end it in time.
 pub const VARIABLE: &str = "RATTLE_WIN_SERVES_X11";
 
@@ -29,31 +30,40 @@ pub fn use_it() {
     ONCE.call_once(|| { unsafe { CreateEventW(std::ptr::null(), 1, 0, sign().as_ptr()) }; });
 }
 
-/// Starts it. Returns whether that has a point.
-pub fn start() -> bool {
-    if tree::root().is_none() || bundle::own().is_some() { return false; }
-    if !files::resolve(HELPER).is_ok_and(|path| path.is_file()) {
-        static ONCE: Once = Once::new();
-        const ERRORS: u32 = -12i32 as u32;
-        ONCE.call_once(|| if files::is_console(unsafe { GetStdHandle(ERRORS) }) { eprintln!("rattle-win: this program needs X11 to show windows. Install the package xwayland-satellite for that, such as with `apk add xwayland-satellite`."); });
-        return false;
+/// Tells it once, if somebody reads it.
+fn tell(text: &str) {
+    static ONCE: Once = Once::new();
+    const ERRORS: u32 = -12i32 as u32;
+    ONCE.call_once(|| if files::is_console(unsafe { GetStdHandle(ERRORS) }) { eprintln!("rattle-win: {text}"); });
+}
+
+/// Starts it, if that has a point.
+pub fn start() -> Option<Child> {
+    if tree::root().is_none() || bundle::own().is_some() { return None; }
+    if [HELPER, SERVER].iter().any(|name| !files::resolve(name).is_ok_and(|path| path.is_file())) {
+        tell("this program needs X11 to show windows. In Alpine Linux, `apk add xwayland xwayland-satellite mesa-egl` installs what that takes.");
+        return None;
     }
     use_it();
     const NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(own) = std::env::current_exe() else { return false };
+    let own = std::env::current_exe().ok()?;
     let mut command = Command::new(own);
     command.args(["in", tree::root().unwrap_or_default(), HELPER, DISPLAY]).env(VARIABLE, "1").env_remove(tree::VARIABLE).env_remove("RATTLE_WIN_TRACE").creation_flags(NO_WINDOW);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()
 }
 
-/// Waits until somebody listens there.
-pub fn wait<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
+/// Waits until somebody listens there. Another program may have started it at the same time, and then this helper ends
+/// while the other one begins.
+pub fn wait<T>(mut helper: Child, mut find: impl FnMut() -> Option<T>) -> Option<T> {
     const LONGEST: Duration = Duration::from_secs(15);
-    let start = Instant::now();
-    while start.elapsed() < LONGEST {
+    const FOR_ANOTHER: Duration = Duration::from_secs(2);
+    let (start, mut ended) = (Instant::now(), None);
+    while start.elapsed() < LONGEST && ended.is_none_or(|at: Instant| at.elapsed() < FOR_ANOTHER) {
         if let Some(found) = find() { return Some(found); }
+        if ended.is_none() && !matches!(helper.try_wait(), Ok(None)) { ended = Some(Instant::now()); }
         std::thread::sleep(Duration::from_millis(10));
     }
+    tell("the X11 server doesn't start. In Alpine Linux, `xwayland-satellite :1` tells why, and often the package mesa-egl is missing.");
     None
 }
 
