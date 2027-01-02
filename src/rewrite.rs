@@ -216,12 +216,15 @@ fn side_by_side<T: Sync, R: Send>(parts: &[T], run: impl Fn(&T) -> R + Sync) -> 
     done.into_iter().map(|one| one.1).collect()
 }
 
-/// Whether this can hardly be a part of a table: a call right after its number was set, or a field of the thread's data
-/// at a fixed place.
+/// Whether this can hardly be a part of a table: a call right after its number was set, a field of the thread's data
+/// at a fixed place, or one whose place was read just before, as libraries do for data of their own.
 fn is_surely_code(list: &[Instruction], n: usize) -> bool {
     let i = &list[n];
     if touches_pointer(i) {
-        return i.memory_base() == Register::None && i.memory_index() == Register::None && (i.memory_displacement64() as i32).unsigned_abs() < 1 << 16;
+        if i.memory_index() != Register::None || (i.memory_displacement64() as i32).unsigned_abs() >= 1 << 16 { return false; }
+        let base = i.memory_base();
+        let reads_place = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register && i.op0_register() == base && i.is_ip_rel_memory_operand();
+        return base == Register::None || base.is_gpr64() && list[n.saturating_sub(3)..n].iter().any(reads_place);
     }
     list[n.saturating_sub(6)..n].iter().any(|i| i.op0_kind() == OpKind::Register && i.op0_register().full_register() == Register::RAX && i.op1_kind() != OpKind::Memory)
 }
@@ -548,6 +551,19 @@ mod tests {
         read_function(&code, 0x40_0000, true, &mut whole).unwrap();
         let all = |found: &Found| found.patches.iter().map(|p| (p.at, p.length, p.before.len(), p.after.len())).collect::<Vec<_>>();
         assert!(all(&parts) == all(&whole) && parts.traps == whole.traps && parts.patches.len() > 1000);
+    }
+
+    #[test]
+    fn code_that_no_table_tells_of_is_found_by_its_form() {
+        // mov rax, [rip + 0x25b1f8d]; mov r11, fs:[rax]; jmp [r11 + 0x898], and then the same without what comes first.
+        let code = [0x48, 0x8b, 0x05, 0x8d, 0x1f, 0x5b, 0x02, 0x64, 0x4c, 0x8b, 0x18, 0x41, 0xff, 0xa3, 0x98, 0x08, 0, 0, 0x64, 0x4c, 0x8b, 0x18, 0x90, 0x90];
+        let patches = |is_function| {
+            let (end, mut found) = (0x1000 + code.len() as u64, Found::default());
+            read_regions(&code, 0x1000, &[Region { start: 0x1000, end: 0x1012, is_function }, Region { start: 0x1012, end, is_function }], &mut found).unwrap();
+            found.patches.iter().map(|p| (p.at, p.length)).collect::<Vec<_>>()
+        };
+        assert_eq!(patches(false), [(0x1000, 11)]);
+        assert_eq!(patches(true), [(0x1000, 11), (0x1012, 5)]);
     }
 
     #[test]
