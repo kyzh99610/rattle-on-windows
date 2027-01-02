@@ -128,9 +128,10 @@ pub fn folder(name: &str) -> Option<Vec<(String, u8)>> {
     if !is_own && family::other(number).is_none() { return None; }
     let task = format!("task/{number}");
     Some(match what {
-        "" => [all(&OF_ALL, FILE), all(&["cwd", "exe", "root"], LINK), all(&["fd", "task"], FOLDER), if is_own { all(&OF_OWN, FILE) } else { vec![] }].concat(),
+        "" => [all(&OF_ALL, FILE), all(&["cwd", "exe", "root"], LINK), all(&["fd", "task"], FOLDER), if is_own { [all(&OF_OWN, FILE), all(&["fdinfo"], FOLDER)].concat() } else { vec![] }].concat(),
         "fd" if is_own => files::numbers().into_iter().map(|n| (n.to_string(), LINK)).collect(),
         "fd" => vec![],
+        "fdinfo" if is_own => files::numbers().into_iter().map(|n| (n.to_string(), FILE)).collect(),
         "task" => vec![(number.to_string(), FOLDER)],
         _ if what == task => all(&OF_ALL, FILE),
         _ => return None,
@@ -158,6 +159,7 @@ fn about_self(name: &str) -> Option<String> {
         "cgroup" => "0::/\n".into(),
         "mounts" => mounts(),
         "mountinfo" => mounts().lines().enumerate().map(|(n, line)| { let part: Vec<&str> = line.split(' ').collect(); format!("{} 1 0:{} / {} {} - {} {} {3}\n", n + 20, n + 20, part[1], part[3], part[2], part[0]) }).collect(),
+        _ if let Some(number) = name.strip_prefix("fdinfo/") => files::about_number(number.parse().ok()?)?,
         "loginuid" => u32::MAX.to_string(),
         "oom_score_adj" | "oom_score" | "oom_adj" => "0\n".into(),
         _ => return None,
@@ -289,7 +291,8 @@ fn about_computer(name: &str) -> Option<String> {
         "/proc/sys/net/core/somaxconn" => "4096\n".into(),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => format!("0-{}\n", all - 1),
         "/sys/kernel/mm/transparent_hugepage/enabled" => "always madvise [never]\n".into(),
-        "/etc/machine-id" => own_id("machine") + "\n",
+        // Some systems come without one, or with an empty file that they fill when they start.
+        "/etc/machine-id" if tree::root().is_none_or(|root| std::fs::metadata(std::path::Path::new(root).join("etc").join("machine-id")).map_or(0, |about| about.len()) == 0) => own_id("machine") + "\n",
         "/etc/resolv.conf" => name_servers(&adapters()).iter().map(|server| format!("nameserver {server}\n")).collect(),
         "/etc/hosts" => {
             let own = std::env::var("SystemRoot").ok().and_then(|root| std::fs::read(format!("{root}\\System32\\drivers\\etc\\hosts")).ok());

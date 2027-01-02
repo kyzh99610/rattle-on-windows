@@ -158,7 +158,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             88 => files::symbolic_link(a, HERE, b),
             89 => files::read_link(HERE, a, b, d),
             90 => files::set_mode(HERE, a, b),
-            91 => files::set_open_mode(a, b),
+            91 => files::set_open_mode(a, b, false),
             95 => UMASK.swap(a as u32 & 0o777, SeqCst) as i64,
             96 => time_of_day(a, b),
             97 => { put(b, limit(a)); 0 }
@@ -236,6 +236,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             265 => files::link(a, b, d, e),
             266 => files::symbolic_link(a, b, d),
             267 => files::read_link(a, b, d, e),
+            452 if e & 0x1000 != 0 && get::<u8>(b) == 0 => files::set_open_mode(a, d, true),
             268 | 452 => files::set_mode(a, b, d),
             269 | 439 => files::access(a, b, d),
             270 => {

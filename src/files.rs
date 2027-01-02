@@ -332,6 +332,14 @@ pub fn describe_number(number: u64) -> Option<String> {
     })
 }
 
+/// What `/proc/self/fdinfo` says about a number.
+pub fn about_number(number: u64) -> Option<String> {
+    let open = find_any(number)?;
+    let mut at = 0;
+    if let What::File(handle) = open.what && open.kind() == Kind::File { unsafe { SetFilePointerEx(handle, 0, &mut at, 1) }; }
+    Some(format!("pos:\t{at}\nflags:\t0{:o}\nmnt_id:\t1\nino:\t{number}\n", open.status()))
+}
+
 /// The name of an open file, without its folder.
 pub fn name_of(open: &Open) -> String {
     let What::File(handle) = open.what else { return String::new() };
@@ -872,7 +880,14 @@ pub unsafe fn open_new(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
                 return add(What::Object(Box::new(side)), status, closes);
             }
             if proc::folder(text).is_some() { return if flags & 3 != 0 { EISDIR } else { add(What::Object(Box::new(OwnFolder(text.trim_end_matches('/').into()))), status, closes) }; }
-            if let Some(number) = proc::number_in(text) { return match find(number) { Some(open) => place(open, 0, closes), None => ENOENT }; }
+            if let Some(number) = proc::number_in(text) {
+                let Some(open) = find_any(number) else { return ENOENT };
+                if open.status() & PLACE == 0 || is_place { return place(open, 0, closes); }
+                // What only names a place is opened there now.
+                let What::File(handle) = open.what else { return -40 };
+                let Some(name) = full_name(handle).and_then(|name| std::ffi::CString::new(linux_name(&name)).ok()) else { return ENOENT };
+                return open_new(HERE, name.as_ptr() as u64, flags & !NOT_THROUGH_LINKS, mode);
+            }
         }
         let is_link_itself = flags & NOT_THROUGH_LINKS != 0 || creates && fresh;
         let (at, name) = (name, if creates { match find_path(folder, name, !is_link_itself) { Ok(path) => path, Err(error) => return error } } else if is_link_itself { own_path!(folder, name) } else { path!(folder, name) });
@@ -1140,7 +1155,9 @@ pub unsafe fn fstat(number: u64, to: u64) -> i64 {
     let open = any!(number);
     let mode = match &open.what {
         What::File(handle) => unsafe {
-            let result = describe(*handle, to, None, 0o644);
+            // Only what names a place can be a link itself.
+            let link = if open.status() & PLACE == 0 { None } else { full_name(*handle).and_then(|name| link_at(&name.encode_utf16().chain([0]).collect::<Vec<_>>())) };
+            let result = describe(*handle, to, link, 0o644);
             if open.options.load(SeqCst) & HAS_NO_NAME != 0 && result == 0 { put(to + 16, 0u64); }
             return result;
         },
@@ -1242,6 +1259,20 @@ unsafe fn describe(handle: Handle, to: u64, link: Option<String>, usual: u32) ->
 }
 
 /// Linux's newer `stat`. An empty name with the right flag means the open file itself.
+const BASIC: u32 = 0x7ff;
+const HAS_MOUNT: u32 = 0x1000;
+const IS_MOUNTED_THERE: u64 = 0x2000;
+
+/// Whether `stat` has described the root of the Linux system.
+unsafe fn is_root(about: u64) -> bool {
+    static ROOT: LazyLock<Option<[u64; 2]>> = LazyLock::new(|| {
+        tree::root()?;
+        let mut all = [0u64; 18];
+        (unsafe { stat(HERE, c"/".as_ptr() as u64, all.as_mut_ptr() as u64, true) } == 0).then_some([all[0], all[1]])
+    });
+    *ROOT == Some(unsafe { get(about) })
+}
+
 pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
     unsafe {
         let mut old = [0u8; 144];
@@ -1249,7 +1280,7 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
         let result = stat_at(folder, name, at, flags);
         if result < 0 { return result; }
         put(to, [0u8; 256]);
-        put(to, 0x7ffu32);
+        put(to, BASIC | HAS_MOUNT);
         put(to + 4, 4096u32);
         put(to + 16, get::<u64>(at + 16) as u32);
         put(to + 20, get::<[u32; 2]>(at + 28));
@@ -1265,6 +1296,10 @@ pub unsafe fn statx(folder: u64, name: u64, flags: u64, to: u64) -> i64 {
         let device = get::<u64>(at + 40) as u32;
         put(to + 128, [device >> 8 & 0xfff, device & 0xff]);
         put(to + 140, get::<u64>(at) as u32);
+        // Each disk is mounted once, and only at its root.
+        put(to + 144, get::<u64>(at) + 1);
+        put(to + 56, IS_MOUNTED_THERE);
+        if is_root(at) { put(to + 8, IS_MOUNTED_THERE); }
         0
     }
 }
@@ -1329,8 +1364,14 @@ pub unsafe fn read_link(folder: u64, name: u64, to: u64, size: u64) -> i64 {
         let whole = in_own_folder(folder, name);
         let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
         let special = if name == 0 { None } else { CStr::from_ptr(name as *const _).to_str().ok().and_then(proc::link) };
+        // Without a name, the number is that of a link itself.
+        let is_open = name != 0 && get::<u8>(name) == 0 && folder as u32 != HERE as u32;
         let target = match special {
             Some(text) => text,
+            None if is_open => {
+                let open = any!(folder);
+                match full_name(handle!(open)).filter(|_| open.status() & PLACE != 0).and_then(|name| link_at(&name.encode_utf16().chain([0]).collect::<Vec<_>>())) { Some(target) => target, None => return ENOENT }
+            }
             None => {
                 let (at, name) = (name, own_path!(folder, name));
                 if exists(&name).is_none() { return name_error(&name); }
@@ -1720,8 +1761,9 @@ pub unsafe fn set_open_owner(number: u64, owner: [u32; 2]) -> i64 {
     full_name(handle).map_or(0, |name| keep_owner(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), owner, false))
 }
 
-pub unsafe fn set_open_mode(number: u64, mode: u64) -> i64 {
-    let open = open!(number);
+pub unsafe fn set_open_mode(number: u64, mode: u64, may_be_place: bool) -> i64 {
+    let open = any!(number);
+    if !may_be_place && open.status() & PLACE != 0 { return EBADF; }
     let What::File(handle) = open.what else { return 0 };
     match full_name(handle) { Some(name) => unsafe { set_writable(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), mode) }, None => 0 }
 }
@@ -1764,6 +1806,21 @@ unsafe fn set_times_of(name: &[u16], read: *const u64, written: *const u64, how:
     })
 }
 
+/// What Linux calls the kind of disk that only it has. Programs ask for it to be sure that `/proc` is the true one.
+fn kind_of_own_disk(name: &str) -> Option<u64> {
+    let is_in = |folder: &str| name.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if is_in("/proc") { Some(0x9fa0) } else if is_in("/sys") { Some(0x6265_6572) } else { None }
+}
+
+unsafe fn describe_own_disk(kind: u64, to: u64) -> i64 {
+    unsafe {
+        put(to, [0u64; 15]);
+        put(to, [kind, 4096]);
+        put(to + 64, [255u64, 4096]);
+    }
+    0
+}
+
 /// How big the disk is and how much of it is free.
 unsafe fn disk(name: &[u16], to: u64) -> i64 {
     const NTFS: u64 = 0x5346_544e;
@@ -1781,10 +1838,18 @@ unsafe fn disk(name: &[u16], to: u64) -> i64 {
     0
 }
 
-pub unsafe fn disk_of_path(name: u64, to: u64) -> i64 { unsafe { disk(&path!(HERE, name), to) } }
+pub unsafe fn disk_of_path(name: u64, to: u64) -> i64 {
+    unsafe {
+        let whole = if name == 0 { None } else { in_own_folder(HERE, name) };
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
+        if name != 0 && let Ok(text) = CStr::from_ptr(name as *const _).to_str() && let Some(kind) = kind_of_own_disk(text) && (text == "/sys" || proc::folder(text).is_some() || proc::text(text).is_some()) { return describe_own_disk(kind, to); }
+        disk(&path!(HERE, name), to)
+    }
+}
 
 pub unsafe fn disk_of_open(number: u64, to: u64) -> i64 {
     let open = any!(number);
+    if let Some(kind) = open.object().and_then(|object| object.folder()).and_then(kind_of_own_disk) { return unsafe { describe_own_disk(kind, to) }; }
     match full_name(handle!(open)) { Some(name) => unsafe { disk(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), to) }, None => EINVAL }
 }
 
