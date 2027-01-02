@@ -8,6 +8,8 @@ for library in glibc musl; do
   echo "with $library:"
   node "$here/programs.mjs" compare "$folder/$library" "$loader" || wrong=1
 done
+# Programs in there start the system's own shell.
+mkdir -p "$folder/tree/bin" && cp "$folder/busybox/busybox" "$folder/tree/bin/sh"
 for library in glibc musl; do
   echo "with $library in a shared library:"
   export RATTLE_WIN_ROOT="$folder/tree"; mkdir -p "$folder/tree/home"
