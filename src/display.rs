@@ -16,7 +16,7 @@ mod text;
 mod window;
 mod wire;
 
-use crate::events::{AGAIN, Object};
+use crate::events::{Waits, AGAIN, Object};
 use crate::files::{Open, Parcel};
 use crate::pipes::{self, About, Kind, Paired};
 use crate::tree;
@@ -183,7 +183,7 @@ fn listen(pair: &Paired, to: &mpsc::Sender<Arrived>, told: &AtomicBool, hub: Win
     loop {
         let seen = pair.turn().now();
         let is_over = loop {
-            match pair.receive(&mut buffer, true, false) {
+            match pair.receive(&mut buffer, true, Waits::Never) {
                 Ok(got) if got.size > 0 => { if to.send(Arrived::Bytes(buffer[..got.size].to_vec(), got.gifts.map_or(vec![], Parcel::open))).is_err() { return; } }
                 Err(AGAIN) => break false,
                 _ => break true,

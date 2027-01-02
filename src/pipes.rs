@@ -2,7 +2,7 @@
 //! Linux to the byte: how much fits, which writes stay whole, and what one end hears once the other is gone.
 
 use crate::display::older;
-use crate::events::{self, AGAIN, EBADF, EINVAL, EPIPE, ERR, HUP, IN, OUT, Object, RDHUP, Turn, when};
+use crate::events::{Waits, self, AGAIN, EBADF, EINVAL, EPIPE, ERR, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::signals::{self, RESTARTS};
 use crate::files::{Open, Parcel, Receiver};
 use crate::shared::{Guard, Pass, Process, Shared, State, pass};
@@ -596,14 +596,14 @@ impl Paired {
         Some(Ok(Got { size: done, whole, who, name, gifts }))
     }
 
-    pub fn receive(&self, to: &mut [u8], removes: bool, waits: bool) -> Result<Got, i64> {
+    pub fn receive(&self, to: &mut [u8], removes: bool, waits: Waits) -> Result<Got, i64> {
         loop {
             let seen = self.both.turn.now();
             if let Some(result) = self.try_receive(to, removes) { return result; }
-            if !waits { return Err(AGAIN); }
+            if waits.is_over() { return Err(AGAIN); }
             if self.is_over() { return Ok(Got::default()); }
-            if signals::interrupts() { return Err(RESTARTS); }
-            self.both.turn.wait(seen, None);
+            if signals::interrupts() { return Err(waits.when_interrupted()); }
+            self.both.turn.wait(seen, waits.end());
         }
     }
 

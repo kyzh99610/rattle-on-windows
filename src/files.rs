@@ -31,6 +31,8 @@ pub struct Description {
     list: Mutex<Option<Vec<Entry>>>,
     /// Options of a socket that Windows doesn't keep.
     options: AtomicU32,
+    /// How many microseconds a socket of this computer waits at most, for reading and for writing. 0 is for ever.
+    pub limits: [AtomicU64; 2],
     /// What names this opened file among the owners of locks, and shows that this process has it. Few need that.
     owner: OnceLock<(u64, AtomicIsize)>,
     /// Shows programs that watch files that this one was written to and is still open.
@@ -74,6 +76,13 @@ impl Description {
         if is_on { self.options.fetch_or(bit, SeqCst) } else { self.options.fetch_and(!bit, SeqCst) };
     }
     pub fn remembers(&self, level: u64, name: u64) -> bool { self.options.load(SeqCst) >> ((level * 5 + name) % 32) & 1 != 0 }
+
+    /// How long it waits if it may do so at all.
+    pub fn waits(&self, writes: bool) -> events::Waits {
+        let limit = self.limits[writes as usize].load(SeqCst);
+        if limit == 0 { return events::Waits::ForEver; }
+        std::time::Instant::now().checked_add(std::time::Duration::from_micros(limit)).map_or(events::Waits::ForEver, events::Waits::Until)
+    }
 
     /// What it is ready for and how often that changed, where this process knows.
     pub fn state(&self) -> Option<(u32, [u32; 2])> {
@@ -193,8 +202,8 @@ pub struct Receiver { pub handle: Handle, pub process: Process }
 pub struct Given { numbers: Vec<Option<(u32, bool)>>, opens: Vec<GivenOpen> }
 pass!(Given { numbers, opens });
 #[derive(Clone)]
-struct GivenOpen { kind: u8, status: u32, options: u32, owner: u64, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
-pass!(GivenOpen { kind, status, options, owner, news, pump, rest });
+struct GivenOpen { kind: u8, status: u32, options: u32, limits: [u64; 2], owner: u64, news: [u32; 2], pump: Option<u64>, rest: Vec<u8> }
+pass!(GivenOpen { kind, status, options, limits, owner, news, pump, rest });
 
 const FILE: u8 = 0;
 const SOCKET: u8 = 1;
@@ -219,7 +228,7 @@ impl Giving<'_> {
         if let Some(at) = self.opens.iter().position(|o| Arc::ptr_eq(o, open)) { return Ok(at as u32); }
         let at = self.opens.len();
         self.opens.push(open.clone());
-        self.given.push(GivenOpen { kind: FILE, status: open.status(), options: open.options.load(SeqCst), owner: 0, news: open.news(), pump: None, rest: vec![] });
+        self.given.push(GivenOpen { kind: FILE, status: open.status(), options: open.options.load(SeqCst), limits: open.limits.each_ref().map(|limit| limit.load(SeqCst)), owner: 0, news: open.news(), pump: None, rest: vec![] });
         let (kind, rest) = match &open.what {
             What::File(handle) => { let mut rest = vec![]; (self.handle(*handle) as u64).put(&mut rest); (FILE, rest) }
             What::Socket(socket) => (SOCKET, socket.give(self.to)?),
@@ -265,7 +274,7 @@ fn unpack(given: &Given) -> (Vec<Open>, Table) {
         };
         let pump = OnceLock::new();
         if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End::new(pipe, false)); }
-        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into(), owner: if one.owner == 0 { OnceLock::new() } else { (one.owner, locks::hold(one.owner).into()).into() }, writer: OnceLock::new(), is_watched: 0.into() })
+        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into(), limits: one.limits.map(AtomicU64::new), owner: if one.owner == 0 { OnceLock::new() } else { (one.owner, locks::hold(one.owner).into()).into() }, writer: OnceLock::new(), is_watched: 0.into() })
     }).collect();
     for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
     let table: Table = given.numbers.iter().map(|n| n.map(|(at, closes)| (opens[at as usize].clone(), closes))).collect();
@@ -328,6 +337,7 @@ pub fn describe_number(number: u64) -> Option<String> {
         Kind::Stream => format!("{}:[{number}]", if matches!(open.what, What::Socket(_)) { "socket" } else { "pipe" }),
         Kind::Device => "/dev/null".into(),
         _ if open.object().is_some_and(|object| object.watches().is_some()) => "anon_inode:inotify".into(),
+        _ if open.object().is_some_and(|object| object.ending().is_some()) => "anon_inode:[pidfd]".into(),
         _ => format!("anon_inode:[{number}]"),
     })
 }
@@ -360,7 +370,7 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn new_open(what: What, status: u32) -> Open {
-    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into(), owner: OnceLock::new(), writer: OnceLock::new(), is_watched: 0.into() })
+    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into(), limits: Default::default(), owner: OnceLock::new(), writer: OnceLock::new(), is_watched: 0.into() })
 }
 
 /// What the number stands for, even if it's only a place.
@@ -481,7 +491,7 @@ pub unsafe fn read(number: u64, to: u64, size: u64) -> i64 {
         },
         What::Socket(_) if size == 0 => 0,
         What::Socket(_) => unsafe { net::receive_from(number, to, size, 0, 0, 0) },
-        What::Object(object) => events::read(&**object, to_slice(), waits),
+        What::Object(object) => events::read(&**object, to_slice(), if waits { open.waits(false) } else { events::Waits::Never }),
         What::Epoll(_) => EINVAL,
     }
 }
@@ -504,7 +514,7 @@ pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
         What::Socket(_) => return unsafe { net::send_to(number, from, size, 0, 0, 0) },
         What::Object(object) => {
             let from = if size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(from as *const u8, size as usize) } };
-            return events::write(&**object, from, status & NONBLOCKING == 0);
+            return events::write(&**object, from, if status & NONBLOCKING == 0 { open.waits(true) } else { events::Waits::Never });
         }
         What::Epoll(_) => return EINVAL,
     };

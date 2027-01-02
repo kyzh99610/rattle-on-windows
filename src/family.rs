@@ -357,11 +357,13 @@ pub unsafe fn wait(which: i32, to: u64, options: u64, usage: u64) -> i64 {
 pub unsafe fn wait_for(kind: u64, which: u64, to: u64, options: u64, usage: u64) -> i64 {
     const AT_ONCE: u64 = 1;
     const KEEPS: u64 = 0x0100_0000;
-    let which = which as u32;
-    if kind > 2 || options & 14 == 0 { return EINVAL; }
+    const BY_ENDING: u64 = 3;
+    if kind > BY_ENDING || options & 14 == 0 { return EINVAL; }
+    let (kind, which, waits) = if kind == BY_ENDING { match ending(which) { Ok((which, waits)) => (1, which, waits), Err(error) => return error } } else { (kind, which as u32, true) };
     let group = if which == 0 { own_group() } else { which };
     let wants = |c: &Child| match kind { 0 => true, 1 => c.number == which, _ => is_in(c, group) };
-    match next_ended(wants, options & AT_ONCE == 0, options & KEEPS != 0, options & 14) {
+    match next_ended(wants, options & AT_ONCE == 0 && waits, options & KEEPS != 0, options & 14) {
+        Ok(None) if !waits && options & AT_ONCE == 0 => EAGAIN,
         Ok(found) => unsafe {
             if to != 0 { match found { Some((number, 0xffff, _)) => about_halt(number, GOES_ON).write(to), Some((number, status, _)) if status & 0xff == 0x7f => about_halt(number, status >> 8).write(to), Some((number, status, _)) => about_end(number, status).write(to), None => put(to, [0u8; 128]) } }
             if let Some((.., time)) = found { give_usage(time, usage); }
@@ -369,6 +371,65 @@ pub unsafe fn wait_for(kind: u64, which: u64, to: u64, options: u64, usage: u64)
         },
         Err(error) => error,
     }
+}
+
+// A number for an open file that stands for a program
+
+/// What `pidfd_open` gives. It's ready to read once that program has ended.
+pub struct Ending { number: u32, process: Process }
+
+impl Ending {
+    fn is_over(&self) -> bool {
+        // One's own child has only ended once `wait` may tell of it.
+        if let Some(child) = CHILDREN.lock().unwrap().iter().find(|c| c.number == self.number) { return child.status.is_some() && child.is_told; }
+        self.process != Process::own() && !self.process.is_alive()
+    }
+
+    pub fn receive(from: &mut &[u8]) -> Ending {
+        let (number, process) = Pass::take(from);
+        Ending { number, process }
+    }
+}
+
+impl Object for Ending {
+    fn ready(&self) -> u32 { events::when(self.is_over(), events::IN) }
+    fn turn(&self) -> &Turn { &CHANGED }
+    /// Nobody tells when the child of another program ends.
+    fn due(&self) -> Option<Instant> {
+        const PAUSE: Duration = Duration::from_millis(20);
+        let is_child = CHILDREN.lock().unwrap().iter().any(|c| c.number == self.number);
+        (!is_child && self.process != Process::own()).then(|| Instant::now() + PAUSE)
+    }
+    fn news(&self) -> [u32; 2] { [self.is_over() as u32, 0] }
+    fn ending(&self) -> Option<&Ending> { Some(self) }
+    fn give(&self, _to: &Receiver) -> Option<(u8, Vec<u8>)> {
+        let mut bytes = vec![];
+        (self.number, self.process).put(&mut bytes);
+        Some((events::ENDING, bytes))
+    }
+}
+
+pub fn open_ending(which: i32, flags: u64) -> i64 {
+    const NONBLOCKING: u64 = 0o4000;
+    const ONE_THREAD: u64 = 0o200;
+    if which <= 0 || flags & !(NONBLOCKING | ONE_THREAD) != 0 { return EINVAL; }
+    let number = which as u32;
+    let child = CHILDREN.lock().unwrap().iter().find(|c| c.number == number).map(|c| c.process);
+    let Some(process) = child.or_else(|| (number == self::number()).then(Process::own)).or_else(|| other(number).map(|its| its.process)) else { return ESRCH };
+    files::add_open(files::new_open(What::Object(Box::new(Ending { number, process })), 2 | (flags & NONBLOCKING) as u32), true)
+}
+
+/// The program that such a number stands for.
+fn ending(number: u64) -> Result<(u32, bool), i64> {
+    let open = files::find(number).ok_or(events::EBADF)?;
+    let which = open.object().and_then(|object| object.ending()).map(|ending| ending.number).ok_or(events::EBADF)?;
+    Ok((which, open.status() & 0o4000 == 0))
+}
+
+/// `pidfd_send_signal`.
+pub fn kill_by(number: u64, signal: u64, flags: u64) -> i64 {
+    if flags & !7 != 0 { return EINVAL; }
+    ending(number).map_or_else(|error| error, |(which, _)| kill(which as i32, signal))
 }
 
 fn own_group() -> u32 { SEAT.get().map_or(number(), |seat| seat.lock().group) }

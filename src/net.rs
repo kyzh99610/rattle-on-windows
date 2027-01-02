@@ -2,7 +2,8 @@
 
 use crate::calls::{get, put};
 use crate::shared::Pass;
-use crate::{events, local, signals};
+use crate::events::{self, Waits};
+use crate::{local, signals};
 use crate::local::Local;
 use crate::pipes::{Kind, Who};
 use crate::files::{self, NONBLOCKING, Open, What};
@@ -267,7 +268,7 @@ pub unsafe fn connect(number: u64, to: u64, size: i32) -> i64 {
     if let Some(named) = named(number) {
         const NOBODY: u16 = 0;
         if size >= 2 && named.kind() == Kind::Datagram && unsafe { get::<u16>(to) } == NOBODY { return named.disconnect(); }
-        return match unsafe { local::name_at(to, size) } { Ok(name) => named.connect(&name, waits(&named.0, 0)), Err(error) => error };
+        return match unsafe { local::name_at(to, size) } { Ok(name) => named.connect(&name, waits_here(&named.0, 0, true)), Err(error) => error };
     }
     let (address, size) = unsafe { address(to, size) };
     let socket = socket!(number);
@@ -358,7 +359,7 @@ pub unsafe fn accept(number: u64, from: u64, from_size: u64, kind: i32) -> i64 {
     if let Some(error) = refused_by_pair(number) { return error; }
     if let Some(named) = named(number) {
         const CLOSES_ON_EXEC: i32 = 0o200_0000;
-        return match named.accept(waits(&named.0, 0)) {
+        return match named.accept(waits_here(&named.0, 0, false)) {
             Ok((open, name)) => {
                 open.set_status(2 | kind as u32 & NONBLOCKING);
                 unsafe { local::tell_name(&name, from, from_size) };
@@ -438,6 +439,8 @@ const AGAIN: i64 = -11;
 const DONT_WAIT: u64 = 0x40;
 
 fn waits(open: &Open, flags: u64) -> bool { flags & DONT_WAIT == 0 && open.status() & NONBLOCKING == 0 }
+/// The same for sockets of this computer, whose limits Windows doesn't know.
+fn waits_here(open: &Open, flags: u64, writes: bool) -> Waits { if waits(open, flags) { open.waits(writes) } else { Waits::Never } }
 
 /// Waits here until a socket is ready, as a signal couldn't end a call to Windows that waits. Returns what the call
 /// has to say if it ends without that. A call with a limit of its own never starts again.
@@ -459,7 +462,7 @@ fn until_ready(socket: &Found, wanted: u32) -> Option<i64> {
 unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i32, gifts: &[Open]) -> i64 {
     let all_bytes = || -> Vec<u8> { buffers.iter().filter(|b| b.len > 0).flat_map(|b| unsafe { std::slice::from_raw_parts(b.buf, b.len as usize) }).copied().collect() };
     if let Some(open) = paired(number) {
-        let (text, waits) = (all_bytes(), waits(&open, flags));
+        let (text, waits) = (all_bytes(), waits_here(&open, flags, true));
         let Some(object) = open.object() else { return -88 };
         let Some(pair) = object.pair().filter(|_| !gifts.is_empty()) else { return events::write(object, &text, waits) };
         let mut gifts = match pair.pack(gifts) { Ok(gifts) => gifts, Err(error) => return error };
@@ -467,7 +470,7 @@ unsafe fn send(number: u64, buffers: &[WsaBuf], flags: u64, to: u64, to_size: i3
     }
     if let Some(named) = named(number) {
         let name = if to == 0 || to_size == 0 { None } else { match unsafe { local::name_at(to, to_size) } { Ok(name) => Some(name), Err(error) => return error } };
-        return named.send(&all_bytes(), name.as_deref(), gifts, waits(&named.0, flags));
+        return named.send(&all_bytes(), name.as_deref(), gifts, waits_here(&named.0, flags, true));
     }
     let (address, size) = unsafe { address(to, to_size) };
     let (to, mut sent) = (if to == 0 { std::ptr::null() } else { address.as_ptr() }, 0);
@@ -522,14 +525,14 @@ unsafe fn receive(number: u64, buffers: &[WsaBuf], flags: u64, from: u64, from_s
     if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
         let mut text = vec![0; buffers.iter().map(|b| b.len as usize).sum::<usize>().min(1 << 20)];
         let Some(object) = open.object() else { return -88 };
-        let (removes, waits) = (flags & PEEK == 0, waits(&open, flags));
+        let (removes, waits) = (flags & PEEK == 0, waits_here(&open, flags, false));
         let mut ask = |from: usize| match (object.pair(), object.local()) {
             (Some(pair), _) => pair.receive(&mut text[from..], removes, waits),
             (_, Some(local)) => local.receive(&mut text, removes, waits),
             _ => Err(-88),
         };
         let mut got = match ask(0) { Ok(got) => got, Err(error) => return error };
-        let gets_all = flags & WAITS_FOR_ALL != 0 && removes && waits && object.pair().is_some_and(|p| p.kind() == Kind::Stream);
+        let gets_all = flags & WAITS_FOR_ALL != 0 && removes && waits != Waits::Never && object.pair().is_some_and(|p| p.kind() == Kind::Stream);
         let room: usize = buffers.iter().map(|b| b.len as usize).sum::<usize>().min(1 << 20);
         while gets_all && got.gifts.is_none() && got.size > 0 && got.size < room {
             let Ok(next) = ask(got.size) else { break };
@@ -768,6 +771,13 @@ pub unsafe fn set_option(number: u64, level: u64, name: u64, value: u64, size: i
     if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
         if level != 1 || name == ONE_PORT_FOR_MANY { return -95; }
         if name >= NEWER { return NO_SUCH_OPTION; }
+        if let (20 | 21, 16..) = (name, size) {
+            let [seconds, micros] = unsafe { get::<[i64; 2]>(value) };
+            if !(0..1_000_000).contains(&micros) { return -33; }
+            // Linux takes a time in the past for none at all.
+            open.limits[(name == 21) as usize].store(if seconds < 0 { 1 } else { (seconds as u64).saturating_mul(1_000_000).saturating_add(micros as u64) }, SeqCst);
+            return 0;
+        }
         if matches!(name, 2 | 6 | 9 | 16) && size >= 4 { open.remember(level, name, unsafe { get::<i32>(value) } != 0); }
         return 0;
     }
@@ -828,6 +838,10 @@ pub unsafe fn get_option(number: u64, level: u64, name: u64, value: u64, size: u
             (1, FAMILY) => answer[0] = 1,
             (1, 30) => answer[0] = local.is_some_and(|l| pair.is_none() && l.listens()) as i32,
             (1, 28 | 31 | NEWER..) => return NO_SUCH_OPTION,
+            (1, 20 | 21) => {
+                let limit = open.limits[(name == 21) as usize].load(SeqCst);
+                ([answer[0], answer[2]], length) = ([(limit / 1_000_000) as i32, (limit % 1_000_000) as i32], 16);
+            }
             (1, 3) => answer[0] = kind, (1, 4) => answer[0] = pair.map_or(0, |p| p.take_error()), (1, 7 | 8) => answer[0] = crate::pipes::BUFFER as i32,
             (1, _) => answer[0] = open.remembers(level, name) as i32, _ => return -95,
         }

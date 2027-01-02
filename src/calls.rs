@@ -153,6 +153,8 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             54 => net::set_option(a, b, d, e, f as i32),
             55 => net::get_option(a, b, d, e, f),
             56 if a & 0x1_0100 == 0x1_0100 => c.spawn(a, b, d, e, f).map_or(-11, i64::from),
+            // Nobody gets a namespace of its own here. Programs that want to shut others in hear it as they would in a container.
+            56 if a & 0x7e02_0000 != 0 => -1,
             56 => family::divide(c, a, b, d, e, f),
             57 => family::divide(c, 0, 0, 0, 0, 0),
             58 => family::divide(c, 0x4100, 0, 0, 0, 0),
@@ -305,6 +307,8 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             324 => order_memory(a),
             328 => files::parts_at(a, b, d, e, files::write_at),
             332 => files::statx(a, b, d, f),
+            424 => family::kill_by(a, b, e),
+            434 => family::open_ending(a as i32, b),
             436 => files::close_range(a, b, d),
             441 => match events::after_span(e) { Ok(end) => signals::with_mask(c, f, g, || events::epoll_wait(a, b, d, end)), Err(error) => error },
             _ => {

@@ -4,11 +4,11 @@
 
 use crate::calls::{get, put};
 use crate::display::{self, older};
-use crate::events::{self, AGAIN, EINVAL, HUP, IN, OUT, Object, RDHUP, Turn, when};
+use crate::events::{Waits, self, AGAIN, EINVAL, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::files::{self, Open, Parcel, Receiver, What};
 use crate::pipes::{self, About, BUFFER, Got, Kind, Mail, Message, Paired, Who};
 use crate::shared::{Pass, Process, Shared, State, pass};
-use crate::signals::{self, RESTARTS};
+use crate::signals;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -178,7 +178,7 @@ impl Local {
         0
     }
 
-    pub fn connect(&self, name: &[u8], waits: bool) -> i64 {
+    pub fn connect(&self, name: &[u8], waits: Waits) -> i64 {
         let post = match find(name, self.kind) {
             Ok(post) => post,
             // Nobody else shows windows here, so the bridge does.
@@ -222,9 +222,9 @@ impl Local {
                 self.moves();
                 return 0;
             }
-            if !waits { return AGAIN; }
-            if signals::interrupts() { return RESTARTS; }
-            guest.post().turn.wait(seen, None);
+            if waits.is_over() { return AGAIN; }
+            if signals::interrupts() { return waits.when_interrupted(); }
+            guest.post().turn.wait(seen, waits.end());
         }
     }
 
@@ -236,7 +236,7 @@ impl Local {
     }
 
     /// The next connection, and the name of who made it.
-    pub fn accept(&self, waits: bool) -> Result<(Open, Vec<u8>), i64> {
+    pub fn accept(&self, waits: Waits) -> Result<(Open, Vec<u8>), i64> {
         if self.kind == Kind::Datagram { return Err(-95); }
         let post = self.post.get().ok_or(EINVAL)?;
         loop {
@@ -253,14 +253,14 @@ impl Local {
                 if let Some(open) = open { return Ok((open, message.name)); }
                 continue;
             }
-            if !waits { return Err(AGAIN); }
-            if signals::interrupts() { return Err(RESTARTS); }
-            post.turn.wait(seen, None);
+            if waits.is_over() { return Err(AGAIN); }
+            if signals::interrupts() { return Err(waits.when_interrupted()); }
+            post.turn.wait(seen, waits.end());
         }
     }
 
     /// Sends a datagram.
-    pub fn send(&self, text: &[u8], to: Option<&[u8]>, gifts: &[Open], waits: bool) -> i64 {
+    pub fn send(&self, text: &[u8], to: Option<&[u8]>, gifts: &[Open], waits: Waits) -> i64 {
         if self.kind != Kind::Datagram { return if to.is_some() { -95 } else { NOT_CONNECTED }; }
         if self.shut.load(SeqCst) & 2 != 0 { return -32; }
         if text.len() > BUFFER - 32 { return -90; }
@@ -287,9 +287,9 @@ impl Local {
                     return text.len() as i64;
                 }
             }
-            if !waits { return AGAIN; }
-            if signals::interrupts() { return RESTARTS; }
-            post.turn.wait(seen, None);
+            if waits.is_over() { return AGAIN; }
+            if signals::interrupts() { return waits.when_interrupted(); }
+            post.turn.wait(seen, waits.end());
         }
     }
 
@@ -312,13 +312,13 @@ impl Local {
         Some(Ok(got))
     }
 
-    pub fn receive(&self, to: &mut [u8], removes: bool, waits: bool) -> Result<Got, i64> {
+    pub fn receive(&self, to: &mut [u8], removes: bool, waits: Waits) -> Result<Got, i64> {
         loop {
             let seen = self.turn().now();
             if let Some(result) = self.try_receive(to, removes) { return result; }
-            if !waits { return Err(AGAIN); }
-            if signals::interrupts() { return Err(RESTARTS); }
-            self.turn().wait(seen, None);
+            if waits.is_over() { return Err(AGAIN); }
+            if signals::interrupts() { return Err(waits.when_interrupted()); }
+            self.turn().wait(seen, waits.end());
         }
     }
 
@@ -359,7 +359,7 @@ impl Object for Local {
 
     fn write(&self, from: &[u8]) -> Option<i64> {
         if let Some(pair) = self.pair.get() { return pair.write(from); }
-        match self.send(from, None, &[], false) { AGAIN => None, done => Some(done) }
+        match self.send(from, None, &[], Waits::Never) { AGAIN => None, done => Some(done) }
     }
 
     fn ready(&self) -> u32 {

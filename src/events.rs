@@ -4,6 +4,7 @@
 //! Windows, which tells through its own driver for them what each is ready for.
 
 use crate::calls::{get, put};
+use crate::family::Ending;
 use crate::files::{self, Description, Giving, Open, Receiver, What};
 use crate::local::Local;
 use crate::pipes::{BothEnds, self, End, Kind, Paired};
@@ -93,6 +94,7 @@ pub trait Object: Send + Sync {
     fn timer(&self) -> Option<&Timer> { None }
     fn signals(&self) -> Option<&Signals> { None }
     fn watches(&self) -> Option<&Watches> { None }
+    fn ending(&self) -> Option<&Ending> { None }
     fn shut_down(&self, _how: u64) -> i64 { -88 }
     /// The process ends, and nobody will let go of this.
     fn ends(&self) {}
@@ -110,6 +112,7 @@ pub const BOTH_ENDS: u8 = 9;
 pub const LOCAL: u8 = 10;
 pub const TERMINAL: u8 = 11;
 pub const WATCHES: u8 = 12;
+pub const ENDING: u8 = 13;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -124,6 +127,7 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         LOCAL => Box::new(Local::receive_from_another_process(from)?),
         TERMINAL => Box::new(ptys::receive(from)?),
         WATCHES => Box::new(Watches::receive(from)),
+        ENDING => Box::new(Ending::receive(from)),
         _ => return None,
     })
 }
@@ -132,25 +136,39 @@ thread_local! { static ONLY_LOOKS: Cell<bool> = const { Cell::new(false) }; }
 /// Whether this thread only asks for what is there now, and doesn't wait.
 pub fn only_looks() -> bool { ONLY_LOOKS.get() }
 
+/// How long a call waits if it can't go on at once.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Waits { Never, Until(Instant), ForEver }
+
+impl From<bool> for Waits { fn from(waits: bool) -> Waits { if waits { Waits::ForEver } else { Waits::Never } } }
+
+impl Waits {
+    pub fn is_over(self) -> bool { match self { Waits::Never => true, Waits::Until(end) => end <= Instant::now(), Waits::ForEver => false } }
+    pub fn end(self) -> Option<Instant> { if let Waits::Until(end) = self { Some(end) } else { None } }
+    /// What the call says when a signal comes. One with a limit never starts again, as it would wait longer then.
+    pub fn when_interrupted(self) -> i64 { if self.end().is_some() { EINTR } else { RESTARTS } }
+}
+
 /// Both are for blocking and nonblocking use.
-pub fn read(object: &dyn Object, to: &mut [u8], waits: bool) -> i64 {
-    ONLY_LOOKS.set(!waits);
-    let end = object.patience().filter(|_| waits).map(|time| Instant::now() + time);
+pub fn read(object: &dyn Object, to: &mut [u8], waits: impl Into<Waits>) -> i64 {
+    let waits = waits.into();
+    ONLY_LOOKS.set(waits == Waits::Never);
+    let end = object.patience().filter(|_| waits != Waits::Never).map(|time| Instant::now() + time);
     loop {
         let seen = object.turn().now();
         if let Some(result) = object.read(to) { return result; }
-        if !waits { return AGAIN; }
+        if waits.is_over() { return AGAIN; }
         if object.is_over() || end.is_some_and(|end| end <= Instant::now()) { return 0; }
-        if signals::interrupts() { return RESTARTS; }
-        object.turn().wait(seen, object.due().or(end));
+        if signals::interrupts() { return waits.when_interrupted(); }
+        object.turn().wait(seen, object.due().or(end).or(waits.end()));
     }
 }
 
-pub fn write(object: &dyn Object, from: &[u8], waits: bool) -> i64 { write_by(object, from, waits, |part| object.write(part)) }
+pub fn write(object: &dyn Object, from: &[u8], waits: impl Into<Waits>) -> i64 { write_by(object, from, waits, |part| object.write(part)) }
 
 /// The same with a way of writing that the caller knows.
-pub fn write_by(object: &dyn Object, from: &[u8], waits: bool, mut write: impl FnMut(&[u8]) -> Option<i64>) -> i64 {
-    let mut done = 0;
+pub fn write_by(object: &dyn Object, from: &[u8], waits: impl Into<Waits>, mut write: impl FnMut(&[u8]) -> Option<i64>) -> i64 {
+    let (mut done, waits) = (0, waits.into());
     loop {
         let seen = object.turn().now();
         match write(&from[done..]) {
@@ -159,9 +177,9 @@ pub fn write_by(object: &dyn Object, from: &[u8], waits: bool, mut write: impl F
             None => {}
         }
         if done == from.len() { return done as i64; }
-        if !waits { return if done > 0 { done as i64 } else { AGAIN }; }
-        if signals::interrupts() { return if done > 0 { done as i64 } else { RESTARTS }; }
-        object.turn().wait(seen, None);
+        if waits.is_over() { return if done > 0 { done as i64 } else { AGAIN }; }
+        if signals::interrupts() { return if done > 0 { done as i64 } else { waits.when_interrupted() }; }
+        object.turn().wait(seen, waits.end());
     }
 }
 
