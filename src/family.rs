@@ -17,7 +17,7 @@ use crate::events::{self, EINVAL, Object, Turn};
 use crate::files::{self, Giving, Open, Receiver, Table, What};
 use crate::shared::{self, Pass, Process, Shared, State, pass};
 use crate::signals::{self, Info, Sender};
-use crate::{image, memory, ptys, segments, system, tree, win::*};
+use crate::{display, image, memory, ptys, segments, system, tree, win::*};
 use std::ffi::{CStr, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -767,11 +767,13 @@ pub fn variables() -> Vec<Vec<u8>> {
         text.retain(|one| !own.iter().any(|o| one.split('=').next() == o.split('=').next()) && !one.starts_with(tree::VARIABLE) && !one.starts_with("PWD=") && !one.starts_with("OLDPWD="));
         text.extend(own.map(String::from));
         if of("TERM").is_none() { text.push("TERM=xterm-256color".into()); }
+        if of("WAYLAND_DISPLAY").is_none() && of("XDG_RUNTIME_DIR").is_none() && display::is_possible() { text.extend([format!("XDG_RUNTIME_DIR={}", display::FOLDER), format!("WAYLAND_DISPLAY={}", display::SOCKET)]); }
         return text.into_iter().map(String::into_bytes).collect();
     }
     for (name, value) in [("HOME", of("USERPROFILE").map(|home| files::linux_name(&home))), ("USER", of("USERNAME")), ("TERM", Some("xterm-256color".into()))] {
         if of(name).is_none() && let Some(value) = value { text.push(format!("{name}={value}")); }
     }
+    if of("WAYLAND_DISPLAY").is_none() { text.push(format!("WAYLAND_DISPLAY={}/{}", display::FOLDER, display::SOCKET)); }
     text.into_iter().map(String::into_bytes).collect()
 }
 

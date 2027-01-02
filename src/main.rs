@@ -7,6 +7,7 @@ mod alarms;
 mod bundle;
 mod calls;
 mod context;
+mod display;
 mod events;
 mod family;
 mod files;

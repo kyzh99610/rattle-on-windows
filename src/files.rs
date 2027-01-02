@@ -48,6 +48,7 @@ const ENOENT: i64 = -2;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EEXIST: i64 = -17;
+const NOT_ALLOWED: i64 = -1;
 const WRITES_ONLY: u32 = 1;
 const APPENDS: u32 = 0o2000;
 pub const NONBLOCKING: u32 = 0o4000;
@@ -490,6 +491,7 @@ pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
         }
         What::Epoll(_) => return EINVAL,
     };
+    let size = match may_write(&open, None, size) { Ok(size) => size, Err(error) => return error };
     let (mut done, mut end) = (0, Overlapped { offset: u64::MAX, ..Default::default() });
     let at = if status & APPENDS != 0 { &mut end as *mut _ } else { std::ptr::null_mut() };
     let may_wait = unsafe { GetFileType(handle) } != 1;
@@ -546,6 +548,7 @@ pub unsafe fn write_at(number: u64, from: u64, size: u64, offset: u64) -> i64 {
         Kind::Device => return unsafe { write(number, from, size) },
         _ => {}
     }
+    let size = match may_write(&open, Some(offset), size) { Ok(size) => size, Err(error) => return error };
     // As on Linux, a file that appends does so here too.
     let offset = if open.status() & APPENDS != 0 { u64::MAX } else { offset };
     let (mut done, mut at) = (0, Overlapped { offset, ..Default::default() });
@@ -1006,21 +1009,29 @@ const IS_PTS: u32 = 1 << 30;
 
 /// Opens a file with this text that is gone once it's closed.
 pub fn passing(text: &[u8], status: u32, closes: bool) -> i64 {
+    let handle = match file_with(text) { Ok(handle) => handle, Err(error) => return error };
+    let number = add(What::File(handle), status | LARGE, closes);
+    if let Some(open) = find(number as u64) { open.options.store(HAS_NO_NAME, SeqCst); }
+    number
+}
+
+/// The same for somebody else than the program.
+pub fn with_text(text: &[u8]) -> Option<Open> { file_with(text).ok().map(|handle| new_open(What::File(handle), LARGE)) }
+
+fn file_with(text: &[u8]) -> Result<Handle, i64> {
     let folder: Vec<u16> = std::env::temp_dir().into_os_string().encode_wide().chain([0]).collect();
     let mut name = [0u16; 300];
     unsafe {
-        if GetTempFileNameW(folder.as_ptr(), [b'r' as u16, b'w' as u16, 0].as_ptr(), 0, name.as_mut_ptr()) == 0 { return error(); }
+        if GetTempFileNameW(folder.as_ptr(), [b'r' as u16, b'w' as u16, 0].as_ptr(), 0, name.as_mut_ptr()) == 0 { return Err(error()); }
         // For a short time only, and deleted on closing.
         let handle = CreateFileW(name.as_ptr(), 0xc000_0000, 7, std::ptr::null(), 2, 0x0400_0100, 0);
-        if handle == INVALID { return error(); }
+        if handle == INVALID { return Err(error()); }
         let (mut done, mut now) = (0, 0);
         if WriteFile(handle, text.as_ptr(), text.len() as u32, &mut done, std::ptr::null_mut()) == 0 || SetFilePointerEx(handle, 0, &mut now, 0) == 0 {
             CloseHandle(handle);
-            return -5;
+            return Err(-5);
         }
-        let number = add(What::File(handle), status | LARGE, closes);
-        if let Some(open) = find(number as u64) { open.options.store(HAS_NO_NAME, SeqCst); }
-        number
+        Ok(handle)
     }
 }
 
@@ -1348,6 +1359,14 @@ pub unsafe fn control(number: u64, command: u64, value: u64) -> i64 {
             if let What::Socket(_) = open.what { unsafe { net::set_blocking(number, &wanted as *const u32 as u64) } } else { 0 }
         }
         5..=7 | 36..=38 => unsafe { lock_part(&open, command, value) },
+        1033 => match seals(&open) {
+            _ if !open.writes() => NOT_ALLOWED,
+            None => EINVAL,
+            Some(_) if value >= 0x40 => EINVAL,
+            Some((old, _)) if old & seal::SEAL != 0 => NOT_ALLOWED,
+            Some((old, _)) => if set_seals(&open, old | value as u32) { 0 } else { error() },
+        },
+        1034 => seals(&open).map_or(EINVAL, |found| found.0 as i64),
         1031 | 1032 => match open.object().and_then(|o| o.pipe()) { Some(pipe) if command == 1031 => pipe.set_capacity(value as u32), Some(pipe) => pipe.capacity(), None => EBADF },
         _ => EINVAL,
     }
@@ -1394,6 +1413,7 @@ pub unsafe fn truncate(number: u64, size: u64) -> i64 {
     if size > i64::MAX as u64 { return EINVAL; }
     let open = open!(number);
     if open.kind() != Kind::File || !open.writes() { return EINVAL; }
+    if seals(&open).is_some_and(|(seals, now)| size < now && seals & seal::SHRINK != 0 || size > now && seals & seal::GROW != 0) { return NOT_ALLOWED; }
     match unsafe { in_place(number, |handle| result((SetFilePointerEx(handle, size as i64, std::ptr::null_mut(), 0) != 0 && SetEndOfFile(handle) != 0) as i32)) } {
         ESPIPE => EINVAL,
         other => { if other == 0 { open.has_changed(); } other }
@@ -1784,6 +1804,7 @@ pub fn for_mapping(number: u64, writes: bool) -> Result<(Open, i64), i64> {
     if !open.reads() || writes && !open.writes() { return Err(-13); }
     let What::File(handle) = open.what else { return Err(-19) };
     if open.kind() != Kind::File { return Err(-19); }
+    if writes && is_sealed(&open, seal::WRITE | seal::WRITE_LATER) { return Err(NOT_ALLOWED); }
     let mut size = 0;
     unsafe { GetFileSizeEx(handle, &mut size) };
     Ok((open, size))
@@ -1918,7 +1939,56 @@ pub unsafe fn splice(from: u64, from_at: u64, to: u64, to_at: u64, size: u64, fl
 }
 
 /// A file that only this program has, and that is gone once it's closed.
-pub unsafe fn memory_file(flags: u64) -> i64 { if flags & !0x1f != 0 { EINVAL } else { passing(b"", 2, flags & 1 != 0) } }
+pub unsafe fn memory_file(flags: u64) -> i64 {
+    const MAY_SEAL: u64 = 2;
+    const NEVER_RUNS: u64 = 8;
+    if flags & !0x1f != 0 { return EINVAL; }
+    let number = passing(b"", 2, flags & 1 != 0);
+    if let Some(open) = find(number as u64) { set_seals(&open, if flags & NEVER_RUNS != 0 { seal::RUN } else if flags & MAY_SEAL != 0 { 0 } else { seal::SEAL }); }
+    number
+}
+
+/// What a program can promise about a file in memory, so that others may rely on it: that it never changes again in
+/// one of these ways.
+mod seal {
+    pub const SEAL: u32 = 1;
+    pub const SHRINK: u32 = 2;
+    pub const GROW: u32 = 4;
+    pub const WRITE: u32 = 8;
+    /// The same, but for what was mapped before.
+    pub const WRITE_LATER: u32 = 0x10;
+    pub const RUN: u32 = 0x20;
+}
+
+/// Nobody asks when such a file was made. So that time holds its seals, as all processes see it there.
+const SEALS: u32 = 0x5ea1_0000;
+
+fn set_seals(open: &Open, seals: u32) -> bool {
+    let What::File(handle) = open.what else { return false };
+    unsafe { SetFileTime(handle, &((SEALS | seals) as u64), std::ptr::null(), std::ptr::null()) != 0 }
+}
+
+/// The seals of a file in memory, and how long it is.
+fn seals(open: &Open) -> Option<(u32, u64)> {
+    let What::File(handle) = open.what else { return None };
+    if open.options.load(SeqCst) & HAS_NO_NAME == 0 { return None; }
+    let mut info = FileInfo::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) };
+    (info.created[1] == 0 && info.created[0] & !0xff == SEALS).then_some((info.created[0] & 0xff, (info.size_high as u64) << 32 | info.size_low as u64))
+}
+
+/// Whether what a file is sealed against rules this out.
+fn is_sealed(open: &Open, against: u32) -> bool { seals(open).is_some_and(|(seals, _)| seals & against != 0) }
+
+/// How much of this may be written at a place, or at the file's own if that is None.
+fn may_write(open: &Open, at: Option<u64>, size: u64) -> Result<u64, i64> {
+    let Some((seals, end)) = seals(open).filter(|found| found.0 & !(seal::SEAL | seal::SHRINK | seal::RUN) != 0 && size > 0) else { return Ok(size) };
+    if seals & (seal::WRITE | seal::WRITE_LATER) != 0 { return Err(NOT_ALLOWED); }
+    let (What::File(handle), mut now) = (&open.what, 0) else { return Ok(size) };
+    unsafe { SetFilePointerEx(*handle, 0, &mut now, 1) };
+    let at = if open.status() & APPENDS != 0 { end } else { at.unwrap_or(now as u64) };
+    if at >= end { Err(NOT_ALLOWED) } else { Ok(size.min(end - at)) }
+}
 
 #[cfg(test)]
 mod tests {

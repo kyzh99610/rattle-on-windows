@@ -3,6 +3,7 @@
 //! without passing open files on.
 
 use crate::calls::{get, put};
+use crate::display;
 use crate::events::{self, AGAIN, EINVAL, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::files::{self, Open, Parcel, Receiver, What};
 use crate::pipes::{self, About, BUFFER, Got, Kind, Mail, Message, Paired, Who};
@@ -178,7 +179,16 @@ impl Local {
     }
 
     pub fn connect(&self, name: &[u8], waits: bool) -> i64 {
-        let post = match find(name, self.kind) { Ok(post) => post, Err(error) => return error };
+        let post = match find(name, self.kind) {
+            Ok(post) => post,
+            // Nobody else shows windows here, so the bridge does.
+            Err(_) if self.kind == Kind::Stream && display::is_at(name) && self.pair.get().is_none() => {
+                let _ = self.pair.set(display::welcome(self.kind, About { who: pipes::who(), name: self.name() }, name));
+                self.moves();
+                return 0;
+            }
+            Err(error) => return error,
+        };
         if self.kind == Kind::Datagram {
             let own = self.post.get().map_or(u64::MAX, |own| own.id);
             let partner = post.lock().partner;

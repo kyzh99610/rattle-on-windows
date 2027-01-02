@@ -277,6 +277,7 @@ fn about_computer(name: &str) -> Option<String> {
         "/proc/sys/kernel/threads-max" => "1000000\n".into(),
         "/proc/sys/kernel/ngroups_max" => "65536\n".into(),
         "/proc/sys/kernel/cap_last_cap" => "40\n".into(),
+        "/proc/sys/kernel/overflowuid" | "/proc/sys/kernel/overflowgid" => "65534\n".into(),
         "/proc/sys/kernel/random/uuid" => new_id() + "\n",
         "/proc/sys/kernel/random/boot_id" => { static BOOT: LazyLock<String> = LazyLock::new(new_id); BOOT.clone() + "\n" }
         "/proc/sys/vm/overcommit_memory" => "1\n".into(),
