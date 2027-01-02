@@ -800,16 +800,17 @@ const OWN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 fn find(name: &str, path: Result<PathBuf, i64>, args: Vec<Vec<u8>>, depth: u32) -> Result<Target, i64> {
     const SHELLS: [&str; 6] = ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/dash", "/usr/bin/env"];
     let last = name.rsplit('/').next().unwrap_or(name);
-    let is_own = tree::root().is_some() && path.as_ref().is_ok_and(|p| p.is_file());
-    if !is_own && SHELLS.contains(&name) && !name.ends_with("env") && args.len() > 2 && args[1] == b"-c" {
+    // In a Linux system every name means just what it says. Elsewhere, Windows' programs stand in for those of Linux.
+    let is_in_tree = tree::root().is_some();
+    let is_own = is_in_tree && path.as_ref().is_ok_and(|p| p.is_file());
+    if !is_in_tree && SHELLS.contains(&name) && !name.ends_with("env") && args.len() > 2 && args[1] == b"-c" {
         let text = if args[2] == b"--" { args.get(3) } else { args.get(2) };
         return Ok(Target::Shell(text.map_or(String::new(), |t| String::from_utf8_lossy(t).into_owned())));
     }
-    if !is_own && name.ends_with("/env") && SHELLS.contains(&name) && args.len() > 1 {
+    if !is_in_tree && name.ends_with("/env") && SHELLS.contains(&name) && args.len() > 1 {
         let (program, args) = (String::from_utf8_lossy(&args[1]).into_owned(), args[1..].to_vec());
         return find(&program, in_path(&program).ok_or(ENOENT), args, depth);
     }
-    // In a Linux system every name means just what it says. Elsewhere, Windows' programs stand in for those of Linux.
     let found = path.ok().and_then(|p| if p.is_dir() || is_own { Some(p) } else if tree::has(&p.to_string_lossy()) { None } else { with_ending(&p) });
     let is_lost = || tree::root().is_none() && name.rsplit_once('/').is_some_and(|(folder, _)| ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"].contains(&folder));
     let (found, called) = match found {

@@ -81,7 +81,7 @@ pub fn trees() -> impl Iterator<Item = PathBuf> { TREES.iter().filter_map(|t| tr
 
 /// Where the toolchain is, or will be.
 pub fn folder() -> Result<PathBuf> {
-    match std::env::var_os("RATTLE_TOOLCHAIN") {
+    match std::env::var_os("RATTLE_TOOLCHAIN").filter(|folder| !folder.is_empty()) {
         Some(folder) => std::path::absolute(PathBuf::from(folder)).map_err(|e| e.to_string()),
         None => Ok(std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("toolchain")),
     }

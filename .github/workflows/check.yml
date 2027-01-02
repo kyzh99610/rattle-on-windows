@@ -151,6 +151,8 @@ jobs:
           $said = .\rattle-win alpine sh -c "g++ six.cpp -o six && ./six && python3 -c 'print(sum(range(10)))'"
           "$said"
           if ($LASTEXITCODE -or "$said" -ne "42 45") { throw "the programs should print 42 and 45" }
+          $said = .\rattle-win alpine env sh -c 'echo one; echo two'
+          if ("$said" -ne "one two") { throw "env should find Alpine's shell, which said $said" }
           .\rattle-win setup ubuntu
           .\rattle-win ubuntu apt-get update
           .\rattle-win ubuntu apt-get install -y ripgrep
