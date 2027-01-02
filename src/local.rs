@@ -8,7 +8,7 @@ use crate::events::{Waits, self, AGAIN, EINVAL, HUP, IN, OUT, Object, RDHUP, Tur
 use crate::files::{self, Open, Parcel, Receiver, What};
 use crate::pipes::{self, About, BUFFER, Got, Kind, Mail, Message, Paired, Who};
 use crate::shared::{Pass, Process, Shared, State, pass};
-use crate::signals;
+use crate::{signals, sound};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -184,6 +184,12 @@ impl Local {
             // Nobody else shows windows here, so the bridge does.
             Err(_) if self.kind == Kind::Stream && display::is_at(name) && self.pair.get().is_none() => {
                 let _ = self.pair.set(display::welcome(self.kind, About { who: pipes::who(), name: self.name() }, name));
+                self.moves();
+                return 0;
+            }
+            // It's the same with sound.
+            Err(_) if self.kind == Kind::Stream && sound::is_at(name) && self.pair.get().is_none() => {
+                let _ = self.pair.set(sound::welcome(About { who: pipes::who(), name: self.name() }, name));
                 self.moves();
                 return 0;
             }

@@ -1,5 +1,6 @@
 #!/bin/bash
 # Uses programs of Alpine Linux that have windows, in Git Bash on Windows: types into them, pastes, and makes them larger.
+# Also plays sound, most of it into a file, and the rest silently.
 # Nobody sees any of it, as each has a desktop of its own, and what pastes also has a clipboard of its own. Windows draws
 # nothing there, so the pictures are of the others.
 #   cargo build --release --example stage
@@ -10,7 +11,7 @@ cd "$1" || exit 1
 export RATTLE_TOOLCHAIN="$(pwd -W)/toolchain" MSYS_NO_PATHCONV=1
 mkdir -p windows
 linux() { "$loader" alpine "$@"; }
-linux apk add -q foot xterm xwayland xwayland-satellite mesa-egl font-dejavu mousepad > windows/installed.txt 2>&1 || { cat windows/installed.txt; exit 1; }
+linux apk add -q foot xterm xwayland xwayland-satellite mesa-egl font-dejavu mousepad gcc musl-dev pulseaudio-dev alsa-utils alsa-plugins-pulse > windows/installed.txt 2>&1 || { cat windows/installed.txt; exit 1; }
 run() { echo "run \"$(cygpath -m "$loader")\" alpine $*"; }
 
 # What the program in the window wrote into a file has to be this.
@@ -74,7 +75,30 @@ ended 10"; } | "$stage" > windows/mousepad.txt 2>&1
   says "writing and saving in an editor" text "hello,你好"; ends mousepad; shows mousepad 20
 }
 
-for one in foot xterm mousepad; do $one > "windows/$one.said" & done
+# PulseAudio's library, which most programs use for sound.
+hears() {
+  local said=$(node "$(cygpath -m "$here")/heard.mjs" "$2" "${@:4}" 2>&1)
+  if [ "$said" = "$3" ]; then echo "$1: fine"; else printf '%s: wrong\n  it should be\n%s\n  but it is\n%s\n' "$1" "$3" "$said"; fi
+}
+sound() {
+  linux sh -c "cat > /tmp/sound.c; gcc -O2 -o /tmp/sound /tmp/sound.c -lpulse -lm" < "$here/sound.c" > windows/sound.txt 2>&1
+  (RATTLE_WIN_SOUND=windows/sound.wav linux /tmp/sound >> windows/sound.txt 2>&1 && echo "sound into a file: fine" || echo "sound into a file: wrong") &
+  (linux env SILENT=1 /tmp/sound > windows/speaker.txt 2>&1 && echo "sound for the loudspeakers: fine" || echo "sound for the loudspeakers: wrong") &
+  wait
+  # Half the volume is an eighth of the numbers, as PulseAudio counts like the ear.
+  hears "what is heard" windows/sound.wav "2 channels, 48000 Hz, 2.3 s
+channel 0 from 0.1 to 0.4: 0.500 loud, 500 Hz
+channel 1 from 0.1 to 0.4: 0.500 loud, 500 Hz
+channel 0 from 1 to 1.4: 0.063 loud, 500 Hz
+channel 1 from 1 to 1.4: 0.063 loud, 500 Hz" 0.1 0.4 1 1.4
+  # ALSA's programs reach it through PulseAudio's library, too.
+  RATTLE_WIN_SOUND=windows/alsa.wav linux aplay -q windows/sound.wav > windows/alsa.txt 2>&1
+  hears "what ALSA plays" windows/alsa.wav "2 channels, 48000 Hz, $(node "$(cygpath -m "$here")/heard.mjs" windows/alsa.wav | sed 's/.*Hz, //')
+channel 0 from 0.1 to 0.4: 0.500 loud, 500 Hz
+channel 1 from 0.1 to 0.4: 0.500 loud, 500 Hz" 0.1 0.4
+}
+
+for one in foot xterm mousepad sound; do $one > "windows/$one.said" & done
 wait
 cat windows/*.said
-if grep -q ": wrong" windows/*.said; then tail -n +1 windows/{foot,xterm,mousepad}.txt; exit 1; fi
+if grep -q ": wrong" windows/*.said; then tail -n +1 windows/{foot,xterm,mousepad,sound,speaker,alsa}.txt; exit 1; fi

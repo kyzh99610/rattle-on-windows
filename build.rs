@@ -11,6 +11,6 @@ fn main() {
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("rules.rs"), code.concat()).unwrap();
 
     // Only programs with windows need these, and all others start faster without them.
-    for library in ["user32", "gdi32", "dwmapi", "imm32", "shell32", "shcore", "advapi32"] { println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll"); }
+    for library in ["user32", "gdi32", "dwmapi", "imm32", "shell32", "shcore", "advapi32", "ole32"] { println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll"); }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
 }

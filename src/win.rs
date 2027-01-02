@@ -146,6 +146,7 @@ unsafe extern "system" {
     pub fn ResumeThread(thread: Handle) -> u32;
     pub fn SuspendThread(thread: Handle) -> u32;
     pub fn GetCurrentThread() -> Handle;
+    pub fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
     pub fn GetThreadContext(thread: Handle, to: *mut u8) -> i32;
     pub fn SetThreadContext(thread: Handle, from: *const u8) -> i32;
     pub fn GetThreadTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;

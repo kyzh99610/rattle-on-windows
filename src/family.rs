@@ -17,7 +17,7 @@ use crate::events::{self, EINVAL, Object, Turn};
 use crate::files::{self, Giving, Open, Receiver, Table, What};
 use crate::shared::{self, Pass, Process, Shared, State, pass};
 use crate::signals::{self, Info, Sender};
-use crate::{display, image, memory, ptys, segments, system, tree, win::*};
+use crate::{display, image, memory, ptys, segments, sound, system, tree, win::*};
 use std::ffi::{CStr, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -829,6 +829,7 @@ pub fn variables() -> Vec<Vec<u8>> {
         text.extend(own.map(String::from));
         if of("TERM").is_none() { text.push("TERM=xterm-256color".into()); }
         if of("WAYLAND_DISPLAY").is_none() && of("XDG_RUNTIME_DIR").is_none() && display::is_possible() { text.extend([format!("XDG_RUNTIME_DIR={}", display::FOLDER), format!("WAYLAND_DISPLAY={}", display::SOCKET)]); }
+        if of("PULSE_SERVER").is_none() { text.push(format!("PULSE_SERVER={}", sound::address())); }
         if of("DISPLAY").is_none() { text.push(format!("DISPLAY={}", display::older::DISPLAY)); }
         return text.into_iter().map(String::into_bytes).collect();
     }

@@ -28,6 +28,7 @@ mod segments;
 mod setup;
 mod shared;
 mod signals;
+mod sound;
 mod steps;
 mod system;
 mod terminal;
