@@ -32,6 +32,11 @@ pub struct FileInfo {
     pub volume: u32, pub size_high: u32, pub size_low: u32, pub links: u32, pub index_high: u32, pub index_low: u32,
 }
 
+impl FileInfo { pub fn number(&self) -> u64 { (self.index_high as u64) << 32 | self.index_low as u64 } }
+
+#[repr(C)]
+pub struct FileId { pub size: u32, pub kind: u32, pub number: [u64; 2] }
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MemoryStatus { pub length: u32, pub load: u32, pub total: u64, pub free: u64, pub all_promises: u64, pub free_promises: u64, pub rest: [u64; 3] }
@@ -104,6 +109,9 @@ unsafe extern "system" {
     pub fn GetFileType(h: Handle) -> u32;
     pub fn GetFileInformationByHandle(h: Handle, info: *mut FileInfo) -> i32;
     pub fn DeleteFileW(name: *const u16) -> i32;
+    pub fn OpenFileById(near: Handle, id: *const FileId, access: u32, share: u32, sec: *const c_void, flags: u32) -> Handle;
+    pub fn SetFileInformationByHandle(h: Handle, what: i32, from: *const c_void, size: u32) -> i32;
+    pub fn ReadDirectoryChangesExW(h: Handle, to: *mut c_void, size: u32, is_deep: i32, what: u32, done: *mut u32, o: *mut Overlapped, run: *const c_void, form: u32) -> i32;
     pub fn GetFileInformationByHandleEx(h: Handle, what: i32, to: *mut c_void, size: u32) -> i32;
     pub fn RemoveDirectoryW(name: *const u16) -> i32;
     pub fn CreateDirectoryW(name: *const u16, sec: *const c_void) -> i32;
@@ -118,6 +126,7 @@ unsafe extern "system" {
     pub fn FreeConsole() -> i32;
     pub fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
     pub fn UnregisterWait(wait: Handle) -> i32;
+    pub fn UnregisterWaitEx(wait: Handle, done: Handle) -> i32;
     pub fn RegisterWaitForSingleObject(new: *mut Handle, h: Handle, run: OnWait, with: *mut c_void, ms: u32, flags: u32) -> i32;
     pub fn CreateEventW(sec: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
     pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;

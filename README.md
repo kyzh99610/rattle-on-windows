@@ -111,6 +111,7 @@ These are some that we tried:
 
 - **Your files** are under `/c`, `/d` and so on, and the shell starts in the folder that you're in. Windows programs such as `cmd.exe` work in there as well.
 - **The terminal** works as you know it: line editing, Ctrl+C, Ctrl+Z with `fg` and `bg`, and programs that fill the window. What runs in tmux goes on after you close the window.
+- **Development servers** such as Vite notice at once when you save a file, whether a Linux or a Windows program saves it. So do `tail -f` and `inotifywait`.
 - **The speed** is that of your processor. A small program starts in about 16 ms in Alpine and 19 ms in Ubuntu, and Windows' own `hostname.exe` took 17 ms. What starts thousands of them takes its time: installing Python took 3 seconds in Alpine and 47 in Ubuntu.
 - **Removing it** is easy. Each system is an ordinary folder beside `rattle-win.exe`, and deleting that removes everything.
 
@@ -221,7 +222,7 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 | Compared with Linux, or with what Rattle expects | Result |
 |---|---|
 | 280 random sequences of system calls, after every change | All 56,000 answers the same |
-| 14 C and C++ programs with two C libraries, and a script of BusyBox's shell, after every change | Every line the same |
+| 15 C and C++ programs with two C libraries, and a script of BusyBox's shell, after every change | Every line the same |
 | The steps of a proof, and the finished ray tracer | The same, byte for byte |
 | Rattle's first programs | 26 of 26 |
 | Programs from Rattle's tests that were compiled on Linux | 87 of 87 |
@@ -231,8 +232,8 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 <summary>How we tested, and where it differs</summary>
 
 - **The same answers as Linux.** [A test program](tests/random_calls.c) makes random system calls about files, folders, pipes, memory, locks, timers and signals, and writes down each answer. After every change, GitHub runs 280 such sequences on Linux and here, and all 56,000 answers have to be the same. We ran over 6,000 more, also with sockets. There, and in a few rare cases with files, some answers differ: Windows won't shorten a file that is mapped into memory, for example, or rename a folder with open files in it.
-- **The same words as Linux.** [Six C programs](tests/c) start programs, copy themselves, send each other signals and switch between contexts, and print what happens. [Eight more](tests/shared) are about shared libraries, files and their permissions, locks, terminals, job control and shared memory. GitHub builds them with two C libraries, glibc and musl, runs them on Linux and here, and every line has to be the same. Only the one in C++ is just for glibc. So does what [a script of BusyBox's shell](tests/busybox.sh) prints, which is 243 lines.
-- **Programs from packages.** In both Alpine 3.25 and Ubuntu 26.04, we compiled and ran programs in C++ and Rust, and ran Java, Node.js with workers, PHP, Perl, Git, Make and FFmpeg, and Python with NumPy, `asyncio` and all three ways of `multiprocessing`. In Ubuntu, PostgreSQL 18 answered queries with parallel workers, and no transaction of its benchmark `pgbench` failed. Redis answered about 70,000 requests in a second. Only what we looked at is known to work, of course.
+- **The same words as Linux.** [Six C programs](tests/c) start programs, copy themselves, send each other signals and switch between contexts, and print what happens. [Nine more](tests/shared) are about shared libraries, files and their permissions, hearing of changed files, locks, terminals, job control and shared memory. GitHub builds them with two C libraries, glibc and musl, runs them on Linux and here, and every line has to be the same. Only the one in C++ is just for glibc. So does what [a script of BusyBox's shell](tests/busybox.sh) prints, which is 243 lines.
+- **Programs from packages.** In both Alpine 3.25 and Ubuntu 26.04, we compiled and ran programs in C++ and Rust, and ran Java, Node.js with workers, PHP, Perl, Git, Make and FFmpeg, and Python with NumPy, `asyncio` and all three ways of `multiprocessing`. In Alpine, a Vite development server noticed files that Linux and Windows programs saved. In Ubuntu, PostgreSQL 18 answered queries with parallel workers, and no transaction of its benchmark `pgbench` failed. Redis answered about 70,000 requests in a second. Only what we looked at is known to work, of course.
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished ray tracer, with `--release` and without, even when Windows had only 4 GB for it.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
 - **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
@@ -244,9 +245,9 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 
 ## What it doesn't do
 
-- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 15,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
+- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 16,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
 - **Prove anything about C code or other programs.** It runs them, and a proof has to take their word.
-- **Be a whole Linux.** There is no Linux kernel here, so containers, debuggers such as `gdb`, and programs that need a window don't work. Programs can't yet ask to be told when a file changes (`inotify`), which some development servers do. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
+- **Be a whole Linux.** There is no Linux kernel here, so containers, debuggers such as `gdb`, and programs that need a window don't work. Programs hear when a file changes (`inotify`), but not when somebody only opens or reads one. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
 - **Keep users apart.** The Linux systems here remember owners and permissions, but don't enforce them. Everything that runs has your rights.
 - **Replace Bazel.** `rattle-win` has no Rattle crates from the network and no special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
 

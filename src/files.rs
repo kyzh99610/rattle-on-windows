@@ -4,11 +4,11 @@ use crate::calls::{get, put};
 use crate::events::{self, Epoll, Object, OUT};
 use crate::pipes::{self, End};
 use crate::shared::{Pass, Process, Shared, pass, with_anchors};
-use crate::{family, locks, net, proc, ptys, rules, signals, system, terminal, tree, win::*};
+use crate::{family, locks, net, proc, ptys, rules, signals, system, terminal, tree, watches, win::*};
 use std::ffi::{CStr, OsString};
 use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::MetadataExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub enum What {
@@ -33,6 +33,10 @@ pub struct Description {
     options: AtomicU32,
     /// What names this opened file among the owners of locks, and shows that this process has it. Few need that.
     owner: OnceLock<(u64, AtomicIsize)>,
+    /// Shows programs that watch files that this one was written to and is still open.
+    writer: OnceLock<Handle>,
+    /// Whether they watch this one, for a moment.
+    is_watched: AtomicU64,
 }
 
 pub type Open = Arc<Description>;
@@ -89,6 +93,14 @@ impl Description {
         locks::forget(|| self.to_lock(), *owner);
     }
 
+    /// Lets programs that watch files know of a change.
+    fn has_changed(&self) {
+        let What::File(handle) = self.what else { return };
+        if !watches::is_watched(handle, &self.is_watched) { return; }
+        self.writer.get_or_init(|| watches::show_writer(handle));
+        watches::tell_of_change(handle);
+    }
+
     /// What a lock is on. Programs can lock a pipe or a socket too, if they like.
     fn to_lock(&self) -> locks::File {
         const OTHER: u32 = u32::MAX;
@@ -127,6 +139,8 @@ impl Drop for Description {
             What::Socket(ref socket) => unsafe { closesocket(socket.handle); },
             _ => {}
         }
+        // Only now it's closed.
+        if let Some(&writer) = self.writer.get() { unsafe { CloseHandle(writer); } }
     }
 }
 
@@ -241,7 +255,7 @@ fn unpack(given: &Given) -> (Vec<Open>, Table) {
         };
         let pump = OnceLock::new();
         if let Some(pipe) = one.pump.and_then(Shared::open) { let _ = pump.set(End::new(pipe, false)); }
-        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into(), owner: if one.owner == 0 { OnceLock::new() } else { (one.owner, locks::hold(one.owner).into()).into() } })
+        Arc::new(Description { what, status: one.status.into(), news: one.news.map(AtomicU32::new), pump, list: Mutex::default(), options: one.options.into(), owner: if one.owner == 0 { OnceLock::new() } else { (one.owner, locks::hold(one.owner).into()).into() }, writer: OnceLock::new(), is_watched: 0.into() })
     }).collect();
     for (one, open) in given.opens.iter().zip(&opens) { if let What::Epoll(epoll) = &open.what { epoll.receive(&mut &one.rest[..], &opens); } }
     let table: Table = given.numbers.iter().map(|n| n.map(|(at, closes)| (opens[at as usize].clone(), closes))).collect();
@@ -303,6 +317,7 @@ pub fn describe_number(number: u64) -> Option<String> {
         Kind::Stream if let Some(side) = open.object().and_then(|object| object.terminal()) => side.name(),
         Kind::Stream => format!("{}:[{number}]", if matches!(open.what, What::Socket(_)) { "socket" } else { "pipe" }),
         Kind::Device => "/dev/null".into(),
+        _ if open.object().is_some_and(|object| object.watches().is_some()) => "anon_inode:inotify".into(),
         _ => format!("anon_inode:[{number}]"),
     })
 }
@@ -327,7 +342,7 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn new_open(what: What, status: u32) -> Open {
-    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into(), owner: OnceLock::new() })
+    Arc::new(Description { what, status: status.into(), news: Default::default(), pump: OnceLock::new(), list: Mutex::default(), options: 0.into(), owner: OnceLock::new(), writer: OnceLock::new(), is_watched: 0.into() })
 }
 
 /// What the number stands for, even if it's only a place.
@@ -482,7 +497,10 @@ pub unsafe fn write(number: u64, from: u64, size: u64) -> i64 {
     loop {
         if may_wait && signals::interrupts() { return signals::RESTARTS; }
         let Some(_waits) = (if may_wait { signals::waiting_for_windows().map(Some) } else { Some(None) }) else { continue };
-        if unsafe { WriteFile(handle, from as *const u8, most(size), &mut done, at) } != 0 { return done as i64; }
+        if unsafe { WriteFile(handle, from as *const u8, most(size), &mut done, at) } != 0 {
+            if !may_wait && done > 0 { open.has_changed(); }
+            return done as i64;
+        }
         match error() { INTERRUPTED if done > 0 => return done as i64, INTERRUPTED => {} error => return error }
     }
 }
@@ -531,7 +549,9 @@ pub unsafe fn write_at(number: u64, from: u64, size: u64, offset: u64) -> i64 {
     // As on Linux, a file that appends does so here too.
     let offset = if open.status() & APPENDS != 0 { u64::MAX } else { offset };
     let (mut done, mut at) = (0, Overlapped { offset, ..Default::default() });
-    unsafe { in_place(number, |handle| if WriteFile(handle, from as *const u8, most(size), &mut done, &mut at) != 0 { done as i64 } else { error() }) }
+    let result = unsafe { in_place(number, |handle| if WriteFile(handle, from as *const u8, most(size), &mut done, &mut at) != 0 { done as i64 } else { error() }) };
+    if result > 0 { open.has_changed(); }
+    result
 }
 
 unsafe fn parts(list: u64, count: u64) -> Result<Vec<[u64; 2]>, i64> {
@@ -749,7 +769,7 @@ unsafe fn text_of(at: u64) -> Option<Vec<u8>> { if at == 0 { None } else { unsaf
 fn as_path(name: &[u16]) -> PathBuf { OsString::from_wide(&name[..name.len() - 1]).into() }
 
 /// Where an open file or folder is now.
-fn full_name(handle: Handle) -> Option<String> {
+pub fn full_name(handle: Handle) -> Option<String> {
     let mut name = vec![0u16; 32768];
     let length = unsafe { GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, 0) } as usize;
     if length == 0 || length >= name.len() { None } else { String::from_utf16(&name[..length]).ok() }
@@ -1346,6 +1366,7 @@ pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
             (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
             (UNREAD, What::Socket(_)) => net::unread(number, to),
             (UNSENT, What::Socket(socket)) => { put(to, socket.unsent()); 0 }
+            (UNREAD, What::Object(object)) if let Some(all) = object.watches() => watches::tell_size(all, to),
             (UNREAD, What::Object(object)) => match object.pipe().map(End::waiting).or(object.pair().map(|p| p.waiting())).or(object.local().and_then(|l| l.waiting())) { Some(size) => { put(to, size as u32); 0 } None => -25 },
             (_, What::Epoll(_)) => EINVAL,
             (UNREAD, What::File(_)) if matches!(open.kind(), Kind::Folder | Kind::Device) => -25,
@@ -1375,7 +1396,7 @@ pub unsafe fn truncate(number: u64, size: u64) -> i64 {
     if open.kind() != Kind::File || !open.writes() { return EINVAL; }
     match unsafe { in_place(number, |handle| result((SetFilePointerEx(handle, size as i64, std::ptr::null_mut(), 0) != 0 && SetEndOfFile(handle) != 0) as i32)) } {
         ESPIPE => EINVAL,
-        other => other,
+        other => { if other == 0 { open.has_changed(); } other }
     }
 }
 
@@ -1512,6 +1533,32 @@ pub unsafe fn rename(from_folder: u64, from: u64, to_folder: u64, to: u64, flags
         if flags & KEEPS != 0 { return result(MoveFileExW(old.as_ptr(), new.as_ptr(), 0)); }
         // As on Linux, this replaces a file that somebody still reads.
         outcome(std::fs::rename(as_path(&old), as_path(&new)))
+    }
+}
+
+/// What `inotify` is to watch: its full name, which file it is, and whether it's a folder. Nothing tells of changes in what only
+/// Linux has.
+pub unsafe fn to_watch(name: u64, follows: bool, wants_folder: bool) -> Result<(String, Option<watches::File>, bool), i64> {
+    const ONLY_SEES: u32 = 0x80;
+    const ALLOW_FOLDERS: u32 = 0x0200_0000;
+    unsafe {
+        if name == 0 { return Err(-14); }
+        let whole = in_own_folder(HERE, name);
+        let name = whole.as_ref().map_or(name, |whole| whole.as_ptr() as u64);
+        if let Ok(text) = CStr::from_ptr(name as *const _).to_str() {
+            let is_folder = proc::folder(text).is_some();
+            if is_folder || is_device(name) || proc::text(text).is_some() { return if wants_folder && !is_folder { Err(ENOTDIR) } else { Ok((text.into(), None, is_folder)) }; }
+        }
+        let path = if follows { path(HERE, name)? } else { own_path(HERE, name)? };
+        let open = |how| CreateFileW(path.as_ptr(), ONLY_SEES, 7, std::ptr::null(), 3, how, 0);
+        let handle = match if follows { open(ALLOW_FOLDERS) } else { INVALID } { INVALID => open(ITSELF), handle => handle };
+        if handle == INVALID { return Err(name_error(&path)); }
+        let mut info = FileInfo::default();
+        GetFileInformationByHandle(handle, &mut info);
+        let (place, is_folder) = (full_name(handle), info.attributes & 0x10 != 0 && (follows || link_at(&path).is_none()));
+        CloseHandle(handle);
+        if wants_folder && !is_folder { return Err(ENOTDIR); }
+        Ok((place.ok_or(ENOENT)?, Some((info.volume, info.number())), is_folder))
     }
 }
 

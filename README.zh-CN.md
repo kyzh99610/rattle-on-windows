@@ -111,6 +111,7 @@ println!("where.exe ended with {} and printed {} bytes", found.status, found.tex
 
 - **你的文件**在 `/c`、`/d` 等目录下，shell 打开时就在你当前的文件夹里。`cmd.exe` 这样的 Windows 程序在里面照样能用。
 - **终端**和平时一样：命令行编辑、Ctrl+C、Ctrl+Z 配合 `fg` 和 `bg`，占满整个窗口的程序也没问题。tmux 里的程序在窗口关掉之后还会继续运行。
+- **开发服务器**（例如 Vite）能立刻发现你保存了文件，不管是 Linux 程序还是 Windows 程序保存的。`tail -f` 和 `inotifywait` 也一样。
 - **速度**就是你处理器的速度。启动一个小程序，在 Alpine 里大约 16 毫秒，在 Ubuntu 里大约 19 毫秒，而 Windows 自己的 `hostname.exe` 是 17 毫秒。要连续启动几千个程序的事情会慢一些：装 Python，在 Alpine 里用了 3 秒，在 Ubuntu 里用了 47 秒。
 - **不想要了**，删掉就行。每个系统都是 `rattle-win.exe` 旁边的一个普通文件夹，删掉文件夹就什么都不剩。
 
@@ -221,7 +222,7 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 | 和 Linux 或 Rattle 的预期对比 | 结果 |
 |---|---|
 | 280 组随机系统调用，每次改动后都跑 | 56,000 个回答全部相同 |
-| 14 个 C 和 C++ 程序（两种 C 标准库）和一段 BusyBox shell 脚本，每次改动后都跑 | 每一行都相同 |
+| 15 个 C 和 C++ 程序（两种 C 标准库）和一段 BusyBox shell 脚本，每次改动后都跑 | 每一行都相同 |
 | 证明的各个步骤，以及生成的光线追踪器 | 逐字节相同 |
 | Rattle 的入门程序 | 26 个全部符合 |
 | Rattle 测试里在 Linux 上编译好的程序 | 87 个全部相同 |
@@ -231,8 +232,8 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 <summary>测试方法，以及和 Linux 不一样的地方</summary>
 
 - **回答和 Linux 相同。** 我们写了[一个测试程序](tests/random_calls.c)，随机调用和文件、文件夹、管道、内存、锁、定时器、信号有关的系统调用，并记下每个回答。每次改动之后，GitHub 都会在 Linux 和这里各跑 280 组，56,000 个回答必须全部相同。我们自己另外跑了六千多组，也包括套接字。套接字和少数文件操作的回答会有差别，例如 Windows 不允许把映射到内存里的文件截短，也不允许给里面有文件开着的文件夹改名。
-- **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。[另外八个](tests/shared)检查动态库、文件和权限、文件锁、终端、任务控制和共享内存。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍（其中用 C++ 写的那个只用 glibc），在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
-- **软件包里的程序。** 在 Alpine 3.25 和 Ubuntu 26.04 里，我们都编译并运行了 C++ 和 Rust 程序，运行了 Java、带 worker 的 Node.js、PHP、Perl、Git、Make 和 FFmpeg，还有 Python 的 NumPy、`asyncio` 和 `multiprocessing` 的三种启动方式。在 Ubuntu 里，PostgreSQL 18 用并行进程完成了查询，它自带的压力测试 `pgbench` 没有一个事务失败；Redis 每秒回答大约 7 万个请求。当然，没试过的程序我们不能保证。
+- **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。[另外九个](tests/shared)检查动态库、文件和权限、文件变动通知、文件锁、终端、任务控制和共享内存。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍（其中用 C++ 写的那个只用 glibc），在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
+- **软件包里的程序。** 在 Alpine 3.25 和 Ubuntu 26.04 里，我们都编译并运行了 C++ 和 Rust 程序，运行了 Java、带 worker 的 Node.js、PHP、Perl、Git、Make 和 FFmpeg，还有 Python 的 NumPy、`asyncio` 和 `multiprocessing` 的三种启动方式。在 Alpine 里，Vite 开发服务器能发现 Linux 程序和 Windows 程序保存的文件。在 Ubuntu 里，PostgreSQL 18 用并行进程完成了查询，它自带的压力测试 `pgbench` 没有一个事务失败；Redis 每秒回答大约 7 万个请求。当然，没试过的程序我们不能保证。
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
@@ -244,9 +245,9 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 
 ## 做不到的事
 
-- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 15,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
+- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 16,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
 - **不能证明 C 代码或其他程序。** 它能运行它们，但证明里只能相信它们的承诺。
-- **不是完整的 Linux。** 这里没有 Linux 内核，所以容器、`gdb` 这样的调试器和需要图形窗口的程序都用不了。程序暂时也没办法在文件变动时收到通知（`inotify`），有些开发服务器要用到它。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
+- **不是完整的 Linux。** 这里没有 Linux 内核，所以容器、`gdb` 这样的调试器和需要图形窗口的程序都用不了。文件变动时程序能收到通知（`inotify`），但如果只是有人打开或读取文件，就收不到。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
 - **不能把用户隔开。** 这里的 Linux 系统会记住文件的所有者和权限，但不会真的拦人。运行的所有程序都拥有你的权限。
 - **不能代替 Bazel。** `rattle-win` 不能从网上下载 Rattle 的 crate，也不支持给某个 crate 单独设置选项。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
 

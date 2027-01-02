@@ -10,6 +10,7 @@ use crate::pipes::{BothEnds, self, End, Kind, Paired};
 use crate::ptys::{self, Side};
 use crate::shared::{Pass, Shared, State, pass};
 use crate::signals::{self, EINTR, RESTARTS, Signals};
+use crate::watches::{self, Watches};
 use crate::{rules, win::*};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -91,6 +92,7 @@ pub trait Object: Send + Sync {
     fn is_over(&self) -> bool { false }
     fn timer(&self) -> Option<&Timer> { None }
     fn signals(&self) -> Option<&Signals> { None }
+    fn watches(&self) -> Option<&Watches> { None }
     fn shut_down(&self, _how: u64) -> i64 { -88 }
     /// The process ends, and nobody will let go of this.
     fn ends(&self) {}
@@ -107,6 +109,7 @@ pub const DEVICE: u8 = 8;
 pub const BOTH_ENDS: u8 = 9;
 pub const LOCAL: u8 = 10;
 pub const TERMINAL: u8 = 11;
+pub const WATCHES: u8 = 12;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -120,6 +123,7 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         BOTH_ENDS => { let id = u64::take(from); Box::new(BothEnds(End::new(Shared::open(id)?, false), End::new(Shared::open(id)?, true))) }
         LOCAL => Box::new(Local::receive_from_another_process(from)?),
         TERMINAL => Box::new(ptys::receive(from)?),
+        WATCHES => Box::new(Watches::receive(from)),
         _ => return None,
     })
 }
@@ -766,6 +770,12 @@ pub unsafe fn make_pair(family: u64, kind: u64, to: u64) -> i64 {
 pub fn make_counter(value: u64, flags: u64) -> i64 {
     if flags & !(CLOSES_ON_EXEC | NONBLOCKING as u64 | 1) != 0 { return EINVAL; }
     add(Counter { count: Shared::new(Count { value: value as u32 as u64, news: [0; 2] }, [1, 0]), takes_one: flags & 1 != 0 }, 2, flags)
+}
+
+/// `inotify_init1`.
+pub fn make_watches(flags: u64) -> i64 {
+    if flags & !(CLOSES_ON_EXEC | NONBLOCKING as u64) != 0 { return EINVAL; }
+    add(watches::make(), 0, flags)
 }
 
 pub fn make_timer(clock: u64, flags: u64) -> i64 {

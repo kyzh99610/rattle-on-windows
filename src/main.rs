@@ -33,6 +33,7 @@ mod terminal;
 mod testing;
 mod tree;
 mod unpack;
+mod watches;
 mod win;
 
 /// How large the first thread's stack may get, which others read as their limit too. RATTLE_WIN_STACK is a number of MB.

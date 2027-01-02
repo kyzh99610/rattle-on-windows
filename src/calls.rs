@@ -2,7 +2,7 @@
 
 use crate::files::{self, HERE};
 use crate::signals::{self, EINTR, RESTARTS, Sender};
-use crate::{alarms, context::Context, events, family, image, memory, net, rules, segments, system, win::*};
+use crate::{alarms, context::Context, events, family, image, memory, net, rules, segments, system, watches, win::*};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -233,6 +233,9 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
                 let [mask, size] = if g == 0 { [0; 2] } else { get(g) };
                 signals::with_mask(c, mask, size, || select(a, [b, d, e], f, false))
             }
+            253 => events::make_watches(0),
+            254 => watches::add(a, b, d),
+            255 => watches::remove(a, b),
             271 => match events::after_span(d) { Ok(end) => signals::with_mask(c, e, f, || events::poll(a, b, end)), Err(error) => error },
             // Locks that a thread holds when it ends. What ends here, ends as a whole.
             273 => 0,
@@ -251,6 +254,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             291 => events::make_epoll(a),
             292 => if a as u32 == b as u32 || d & !0o200_0000 != 0 { -22 } else { files::copy_to(a, b, d != 0) },
             293 => events::make_pipe(a, b),
+            294 => events::make_watches(a),
             297 if a as u32 == family::number() => signals::raise_with(d, e, Some(b as u32)),
             302 => { if e != 0 { let old = limit(b); if d != 0 { let done = set_limit(b, d); if done != 0 { return done; } } put(e, old); 0 } else if d != 0 { set_limit(b, d) } else { 0 } }
             160 => set_limit(a, b),

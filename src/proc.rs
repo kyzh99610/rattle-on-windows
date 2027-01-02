@@ -282,6 +282,8 @@ fn about_computer(name: &str) -> Option<String> {
         "/proc/sys/vm/overcommit_memory" => "1\n".into(),
         "/proc/sys/vm/max_map_count" => "1048576\n".into(),
         "/proc/sys/fs/file-max" | "/proc/sys/fs/nr_open" => "1048576\n".into(),
+        "/proc/sys/fs/inotify/max_user_watches" | "/proc/sys/fs/inotify/max_user_instances" => "1048576\n".into(),
+        "/proc/sys/fs/inotify/max_queued_events" => "16384\n".into(),
         "/proc/sys/fs/pipe-max-size" => "1048576\n".into(),
         "/proc/sys/net/core/somaxconn" => "4096\n".into(),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => format!("0-{}\n", all - 1),
