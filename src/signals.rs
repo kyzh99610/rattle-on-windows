@@ -271,6 +271,12 @@ pub fn is_deaf_to(signal: u32) -> bool { is_ignored(signal) || me().is_some_and(
 
 const IO: u64 = 2;
 
+/// What each thread does right now, one in a line.
+pub fn what_threads_do() -> String {
+    let number = unsafe { GetCurrentThreadId() };
+    THREADS.lock().unwrap().iter().filter(|t| t.id != number).map(|t| format!("  {} {}\n", t.id, unsafe { context::what_it_does(t.handle, t.context as *const Context) })).collect()
+}
+
 /// Makes a thread look for its signals now. The list of threads is locked, so that it can't go away meanwhile.
 unsafe fn nudge(thread: &Thread) {
     unsafe {

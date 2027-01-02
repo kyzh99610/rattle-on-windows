@@ -12,6 +12,7 @@
 //! move X Y, down [BUTTON], up [BUTTON], click X Y [BUTTON], wheel STEPS
 //! key NUMBER..., type TEXT, press SHIFT KEY, say TEXT (without keys), drop FILE
 //! size WIDTH HEIGHT, close, post MESSAGE W L
+//! ended [SECONDS]          waits for all programs to end, and says with what
 //! copy TEXT, clipboard     fills the clipboard, and says what is in it
 //! ```
 //!
@@ -244,10 +245,10 @@ fn main() {
             },
             "post" => stage.post(of(0) as u32, of(1) as usize, of(2) as isize),
             "ended" => for one in &stage.started {
-                let mut code = 0;
-                let is_over = unsafe { WaitForSingleObject(one.process, if of(0) > 0 { of(0) as u32 } else { 2000 }) } == 0;
+                let (mut code, began) = (0, std::time::Instant::now());
+                let is_over = unsafe { WaitForSingleObject(one.process, 1000 * if of(0) > 0 { of(0) as u32 } else { 2 }) } == 0;
                 unsafe { GetExitCodeProcess(one.process, &mut code) };
-                println!("{}", if is_over { format!("ended with {code}") } else { "still runs".into() });
+                println!("{}", if is_over { format!("ended with {code} after {} ms", began.elapsed().as_millis()) } else { "still runs".into() });
             },
             other => println!("what is {other}?"),
         }

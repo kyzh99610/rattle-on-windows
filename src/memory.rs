@@ -251,14 +251,22 @@ impl Arena {
     }
 
     /// Rattle has proved that nothing there is in use.
-    fn find(&self, size: u64) -> Option<u64> { [self.next, self.start].into_iter().find_map(|from| rules::place(&self.used, from, size, self.end())) }
+    ///
+    /// Programs that need a large piece at an even address ask for it again and again until they get one. So each starts
+    /// at one, as it does on newer Linuxes. Others want to go on right where a piece ends.
+    fn find(&self, size: u64, wanted: u64) -> Option<u64> {
+        if wanted != 0 && wanted % PAGE == 0 && self.in_range(wanted, size) && rules::is_free(&self.used, (wanted, wanted + size)) { return Some(wanted); }
+        let even = match size { 0..0x10_0000 => PAGE, 0x10_0000..0x20_0000 => 0x10_0000, _ => 0x20_0000 };
+        let whole = size + (even - PAGE);
+        [self.next, self.start].into_iter().find_map(|from| rules::place(&self.used, from, whole, self.end())).map(|at| at.next_multiple_of(even))
+    }
 
-    /// New memory anywhere.
-    fn take(&mut self, size: u64) -> Option<u64> {
+    /// New memory, at the wanted place if it's free.
+    fn take(&mut self, size: u64, wanted: u64) -> Option<u64> {
         // The other half stays free for small pieces, which are never views.
         if self.may_view && size >= LARGE && self.taken + size > *LIMIT / 2 && let Some(at) = self.view(size) { return Some(at); }
         if !self.has_room(size) { return None; }
-        let at = self.find(size)?;
+        let at = self.find(size, wanted)?;
         if !commit(at, size) { return None; }
         self.add(at, size);
         self.next = at + size;
@@ -424,22 +432,22 @@ pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
     if is_done { 0 } else { ENOMEM }
 }
 
-pub fn map(size: u64, protection: u64) -> i64 {
+pub fn map(wanted: u64, size: u64, protection: u64) -> i64 {
     if protection == 0 && let Some(size) = pages(size) {
         let mut arena = ARENA.lock().unwrap();
-        let Some(at) = arena.find(size) else { return ENOMEM };
+        let Some(at) = arena.find(size, wanted) else { return ENOMEM };
         arena.add_asleep(at, size);
         arena.next = at + size;
         return at as i64;
     }
-    let at = map_writable(size);
+    let at = map_writable(wanted, size);
     if at > 0 && protection & 7 != 3 { protect(at as u64, size, protection); }
     at
 }
 
-fn map_writable(size: u64) -> i64 {
+fn map_writable(wanted: u64, size: u64) -> i64 {
     let Some(size) = pages(size) else { return if size == 0 { EINVAL } else { ENOMEM } };
-    ARENA.lock().unwrap().take(size).map_or(ENOMEM, |at| at as i64)
+    ARENA.lock().unwrap().take(size, wanted).map_or(ENOMEM, |at| at as i64)
 }
 
 /// `mmap` of a file. What others write to it shows up here too, and what this writes to a shared one reaches the file.
@@ -501,7 +509,7 @@ fn map_copy(at: Option<u64>, size: u64, protection: u64, file: &[u8], offset: u6
                 } else if !arena.renew(&parts, PAGE_READWRITE) { return ENOMEM; }
                 at
             }
-            None => match arena.take(size) { Some(at) => at, None => return ENOMEM },
+            None => match arena.take(size, 0) { Some(at) => at, None => return ENOMEM },
         }
     };
     let from = file.get(usize::try_from(offset).unwrap_or(usize::MAX)..).unwrap_or_default();
@@ -645,7 +653,7 @@ pub fn remap(at: u64, old: u64, new: u64, may_move: bool) -> i64 {
         }
     }
     if !may_move { return ENOMEM; }
-    let Some(to) = arena.take(new) else { return ENOMEM };
+    let Some(to) = arena.take(new, 0) else { return ENOMEM };
     unsafe { std::ptr::copy_nonoverlapping(at as *const u8, to as *mut u8, old as usize) };
     arena.free(&parts);
     to as i64
@@ -706,10 +714,25 @@ mod tests {
     static ALONE: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn large_pieces_start_at_even_addresses_and_wishes_are_granted() {
+        let _alone = ALONE.lock().unwrap();
+        for (size, even) in [(0x10_0000, 0x10_0000), (0x1f_f000, 0x10_0000), (0x20_0000, 0x20_0000), (0x70_1000, 0x20_0000)] {
+            let (small, large) = (map(0, PAGE, 3) as u64, map(0, size, 3) as u64);
+            assert_eq!(large % even, 0);
+            // Right behind it there is room, and then there isn't any more.
+            let behind = map(large + size, 3 * PAGE, 3) as u64;
+            assert_eq!(behind, large + size);
+            let other = map(large + size, 3 * PAGE, 3) as u64;
+            assert!(other != behind);
+            for (at, size) in [(small, PAGE), (large, size), (behind, 3 * PAGE), (other, 3 * PAGE)] { assert_eq!(unmap(at, size), 0); }
+        }
+    }
+
+    #[test]
     fn what_sleeps_costs_nothing_until_it_gets_rights() {
         let _alone = ALONE.lock().unwrap();
         let (before, huge) = (taken(), 1 << 40);
-        let at = map(huge, 0) as u64;
+        let at = map(0, huge, 0) as u64;
         assert!(at as i64 > 0 && taken() == before);
         // Some of it wakes up, in two ways, and the rest still sleeps.
         assert_eq!(protect(at + 16 * PAGE, 4 * PAGE, 3), 0);
@@ -743,14 +766,14 @@ mod tests {
     fn reservations_count_and_are_limited() {
         let _alone = ALONE.lock().unwrap();
         let before = taken();
-        let at = map(10 * PAGE, 3);
+        let at = map(0, 10 * PAGE, 3);
         assert!(at > 0 && taken() == before + 10 * PAGE);
         // Freeing the middle leaves the two ends.
         assert_eq!(unmap(at as u64 + 2 * PAGE, 3 * PAGE), 0);
         assert_eq!(taken(), before + 7 * PAGE);
         assert_eq!(unmap(at as u64, 10 * PAGE), 0);
         assert_eq!(taken(), before);
-        assert_eq!(map(*LIMIT + PAGE, 3), ENOMEM);
+        assert_eq!(map(0, *LIMIT + PAGE, 3), ENOMEM);
         assert_eq!(taken(), before);
     }
 
@@ -759,7 +782,7 @@ mod tests {
         let _alone = ALONE.lock().unwrap();
         let (before, size) = (taken(), (*LIMIT / 2).max(LARGE) / STEP * STEP + STEP);
         ARENA.lock().unwrap().may_view = true;
-        let all: Vec<u64> = (0..8).map(|_| map(size, 3) as u64).collect();
+        let all: Vec<u64> = (0..8).map(|_| map(0, size, 3) as u64).collect();
         assert!(all.iter().all(|&at| (at as i64) > 0) && taken() == before);
         let words = |at: u64| [0, size / 2, size - 8].map(|n| (at + n) as *mut u64);
         for &at in &all {
@@ -777,7 +800,7 @@ mod tests {
         assert_eq!(unsafe { words(all[1])[2].read() }, all[1]);
         for &at in &all { assert_eq!(unmap(at, size), 0); }
         // Parts can get their rights one by one, as in a reservation that a program fills later.
-        let at = map(size, 0) as u64;
+        let at = map(0, size, 0) as u64;
         assert_eq!(protect(at + PAGE, PAGE, 3), 0);
         unsafe { ((at + PAGE) as *mut u64).write(5) };
         assert_eq!(unmap(at, size), 0);

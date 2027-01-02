@@ -5,7 +5,7 @@ use crate::signals::{self, EINTR, RESTARTS, Sender};
 use crate::{alarms, context::Context, events, family, image, memory, net, rules, segments, system, watches, win::*};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 pub fn is_traced() -> bool {
@@ -13,10 +13,27 @@ pub fn is_traced() -> bool {
     *TRACED
 }
 
-/// With a 2 it tells of each call when it begins too, which shows the one that never ends.
-fn shows_all() -> bool {
-    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RATTLE_WIN_TRACE").is_some_and(|how| how == "2"));
-    *ALL
+/// How often each call was made, and how many microseconds all of them took.
+static SPENT: [[AtomicU64; 2]; 512] = [const { [const { AtomicU64::new(0) }; 2] }; 512];
+
+pub fn is_counted() -> bool {
+    static COUNTS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RATTLE_WIN_TRACE").is_some_and(|how| how == "now"));
+    *COUNTS
+}
+
+/// The calls that took the longest since the last time that somebody asked.
+pub fn what_took_long() -> String {
+    let mut all: Vec<(u64, u64, usize)> = SPENT.iter().enumerate().map(|(call, [count, time])| (time.swap(0, SeqCst), count.swap(0, SeqCst), call)).filter(|one| one.1 != 0).collect();
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.iter().take(24).map(|(time, count, call)| format!("  call {call}: {count} times, {} ms\n", time / 1000)).collect()
+}
+
+/// With a 2 it tells of each call when it begins too, which shows the one that never ends. With `main` it does so for
+/// the first thread of each process only, as all threads of a large program take too long to tell of. With `now` it
+/// tells of none, but says every five seconds what each thread is doing.
+fn shows(begins: bool, call: u64) -> bool {
+    static HOW: LazyLock<String> = LazyLock::new(|| std::env::var("RATTLE_WIN_TRACE").unwrap_or_default());
+    is_traced() && match HOW.as_str() { "main" => crate::FIRST_THREAD.get() == Some(&unsafe { GetCurrentThreadId() }), "now" => false, "2" => true, _ => !begins || matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441) }
 }
 
 pub unsafe fn get<T: Copy>(at: u64) -> T { unsafe { (at as *const T).read_unaligned() } }
@@ -51,14 +68,19 @@ unsafe fn one_call(c: &mut Context) -> bool {
     if call == 60 {
         unsafe { Context::exit_thread(c) };
     }
-    if is_traced() && (shows_all() || matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441)) { eprintln!("[{} call {call} {args:x?} … at {}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::place_of(c.rip), c.rsp); }
+    let began = is_counted().then(Instant::now);
+    if shows(true, call) { eprintln!("[{} call {call} {args:x?} … at {}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::place_of(c.rip), c.rsp); }
     let result = unsafe { answer(c, call, args) };
+    if let Some(began) = began && let Some([count, time]) = SPENT.get(call as usize) {
+        count.fetch_add(1, SeqCst);
+        time.fetch_add(began.elapsed().as_micros() as u64, SeqCst);
+    }
     if result == events::EPIPE {
         const NO_SIGNAL: u64 = 0x4000;
         let (target, flags) = match call { 1 | 18 | 20 | 40 | 296 | 328 => (args[0], 0), 44 => (args[0], args[3]), 46 => (args[0], args[2]), 307 => (args[0], args[3]), 275 => (args[2], 0), 276 => (args[1], 0), _ => (0, NO_SIGNAL) };
         if flags & NO_SIGNAL == 0 && files::signals_end(target) { signals::pipe_broke(); }
     }
-    if is_traced() {
+    if shows(false, call) {
         let name = match call { 2 | 4 | 6 | 21 | 76 | 80 | 82..=90 | 137 => args[0], 257 | 258 | 262..=265 | 267..=269 | 280 | 316 | 332 | 439 | 452 => args[1], 266 => args[2], _ => 0 };
         let name = if name == 0 { String::new() } else { format!(" {:?}", unsafe { std::ffi::CStr::from_ptr(name as *const _) }) };
         eprintln!("[{} call {call} {args:x?}{name} = {result}]", unsafe { GetCurrentThreadId() });
@@ -82,7 +104,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             8 => files::seek(a, b as i64, d as u32),
             9 if e & 0x10_0020 == 0x10_0020 && a != 0 => memory::map_at(a, b, d),
             9 if e & 0x31 == 0x21 => memory::map_shared(b, d),
-            9 if e & 0x20 != 0 && e & 0x10 == 0 => memory::map(b, d),
+            9 if e & 0x20 != 0 && e & 0x10 == 0 => memory::map(a, b, d),
             9 if e & 0x20 != 0 => memory::map_over(a, b, d),
             9 => memory::map_file(a, b, d, e, f, g),
             10 => memory::protect(a, b, d),

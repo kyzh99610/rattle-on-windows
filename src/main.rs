@@ -117,6 +117,12 @@ fn run(file: Vec<u8>, args: Vec<Vec<u8>>) -> Result<(), String> {
 /// What the process needs before the program can run in it.
 pub fn prepare() {
     let _ = FIRST_THREAD.set(unsafe { win::GetCurrentThreadId() });
+    if calls::is_counted() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            eprintln!("[{} now:\n{}{}]", family::number(), signals::what_threads_do(), calls::what_took_long());
+        });
+    }
     unsafe {
         win::SetConsoleOutputCP(65001);
         win::SetConsoleCP(65001);

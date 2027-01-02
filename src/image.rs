@@ -68,6 +68,13 @@ pub fn shown(at: u64) -> u64 { in_stub(at).map_or(at, |(site, is_done)| if is_do
 /// The system call that comes back to `at`.
 pub fn shown_call(at: u64) -> u64 { in_stub(at).map_or(at - 2, |s| s.0) }
 
+/// Whether an address in the program's code comes right after something that calls.
+pub fn comes_from_call(at: u64) -> bool {
+    if !parts().any(|p| p.code.0 + 8 <= at && at < p.code.1) { return false; }
+    let before: [u8; 7] = unsafe { crate::calls::get(at - 7) };
+    before[2] == 0xe8 || [5, 4, 1, 0].iter().any(|&n| before[n] == 0xff && before[n + 1] >> 3 & 7 == 2)
+}
+
 /// How far into the program or into which library an address is, for messages.
 pub fn place_of(at: u64) -> String {
     let at = shown(at);
@@ -305,7 +312,7 @@ fn load_helper(name: &str) -> Result<(u64, u64), String> {
     let file = tree::find(name).and_then(|path| std::fs::read(path).ok()).ok_or_else(|| problem("no Linux folder here has that. `rattle-win setup alpine` and `rattle-win setup ubuntu` download one".into()))?;
     let Layout { entry, segments, .. } = layout(&file).map_err(problem)?;
     let size = segments.iter().map(|s| s.address.saturating_add(s.in_memory)).max().unwrap_or(0);
-    let base = memory::map(size, 3);
+    let base = memory::map(0, size, 3);
     if size == 0 || size > 1 << 30 || base < 0 { return Err(problem("there is no memory left for it".into())); }
     let base = base as u64;
     for s in &segments {

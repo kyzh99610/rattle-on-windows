@@ -404,6 +404,28 @@ pub fn set_spare(to: [u64; 2]) { for (n, to) in to.into_iter().enumerate() { uns
 #[repr(C, align(16))]
 struct Registers([u8; 1232]);
 
+/// Says where another thread is in the program or in which call, and who called that.
+pub unsafe fn what_it_does(thread: Handle, context: *const Context) -> String {
+    const NUMBERS_AND_PLACE: u32 = 0x10_0003;
+    let mut registers = Registers([0; 1232]);
+    let at = registers.0.as_mut_ptr();
+    unsafe {
+        at.add(0x30).cast::<u32>().write(NUMBERS_AND_PLACE);
+        // Nothing may take memory before the thread goes on, as it may be about to do the same.
+        if SuspendThread(thread) == u32::MAX { return "has ended".into(); }
+        GetThreadContext(thread, at);
+        ResumeThread(thread);
+        let (c, rip) = (&*context, get::<u64>(at as u64 + 0xf8));
+        let name = String::from_utf8_lossy(&c.name).trim_end_matches('\0').to_string();
+        let (what, rsp) = if image::is_program(rip) { (format!("runs at {}", image::place_of(rip)), get::<u64>(at as u64 + 0x98)) }
+            else { (format!("is in call {} {:x?} at {}", c.rax, [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9], image::place_of(c.rip)), c.rsp) };
+        let mut stack = [0u64; 512];
+        ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), std::ptr::null_mut());
+        let callers: Vec<String> = stack.iter().filter(|&&at| image::comes_from_call(at)).take(12).map(|&at| image::place_of(at)).collect();
+        format!("{name:?} {what}, called by {}", callers.join(", "))
+    }
+}
+
 /// Makes another thread look for signals, if it runs the program's code or is about to go back to it. In all other
 /// places it will look by itself. Until it runs again, this must not wait for anything that the thread may hold.
 pub unsafe fn interrupt(thread: Handle, context: *mut Context) {
