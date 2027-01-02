@@ -10,6 +10,7 @@ import {spawn} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {remove} from './remove.mjs'
 
 const [what, folder, loader = 'target/release/rattle-win.exe'] = process.argv.slice(2), program = path.resolve(folder, 'random_calls')
 const kinds = (process.env.KINDS ?? 'f p m l g fp fpmlg').split(' '), [from, to] = (process.env.SEEDS ?? '1-40').split('-').map(Number), steps = process.env.STEPS ?? '200'
@@ -23,9 +24,9 @@ function run([kind, seed]) {
     const timer = setTimeout(() => child.kill(), 20000)
     child.stdout.on('data', d => out.push(d))
     child.stderr.on('data', d => errors.push(d))
-    child.on('close', code => {
+    child.on('close', async code => {
       clearTimeout(timer)
-      fs.rmSync(cwd, {recursive: true, force: true, maxRetries: 5})
+      await remove(cwd)
       done(Buffer.concat(out).toString('latin1') + (code === 0 ? '' : `ended with ${code}: ${Buffer.concat(errors)}\n`))
     })
   })

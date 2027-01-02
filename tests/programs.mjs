@@ -8,6 +8,7 @@ import {spawn} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {remove} from './remove.mjs'
 
 const [what, folder, loader = 'target/release/rattle-win.exe'] = process.argv.slice(2)
 const names = process.env.ONLY?.split(' ') ?? fs.readdirSync(new URL(process.env.SOURCES ?? 'c', import.meta.url)).map(f => path.parse(f).name).filter(f => fs.existsSync(path.join(folder, f))).sort()
@@ -22,9 +23,9 @@ function run(name) {
     const timer = setTimeout(() => { hangs = true; child.kill('SIGKILL') }, limit)
     child.stdout.on('data', d => out.push(d))
     child.stderr.on('data', d => errors.push(d))
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
       clearTimeout(timer)
-      fs.rmSync(cwd, {recursive: true, force: true, maxRetries: 5})
+      await remove(cwd)
       // A shell says it this way, too.
       const end = hangs ? 'hangs' : `ends with ${code ?? 128 + os.constants.signals[signal]}`
       done({text: Buffer.concat(out).toString('utf8') + end + '\n', errors: Buffer.concat(errors).toString('utf8')})
