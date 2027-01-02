@@ -153,8 +153,17 @@ static RECEIVED: Mutex<Option<Table>> = Mutex::new(None);
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     if let Some(table) = RECEIVED.lock().unwrap().take() { return Mutex::new(table); }
-    Mutex::new((0..3).map(|i| Some((new_open(What::File(unsafe { GetStdHandle((-10i32 - i) as u32) }), 2), false))).collect())
+    Mutex::new((0..3).map(|i| Some((new_open(What::File(standard((-10i32 - i) as u32)), 2), false))).collect())
 });
+
+/// The input, the output or the one for errors. Windows gives none of them to a program that starts without a console,
+/// but Linux programs take it for granted that they have all three.
+fn standard(which: u32) -> Handle {
+    const INVALID_HANDLE: u32 = 6;
+    let handle = unsafe { GetStdHandle(which) };
+    if !matches!(handle, 0 | -1) && (unsafe { GetFileType(handle) } != 0 || unsafe { GetLastError() } != INVALID_HANDLE) { return handle; }
+    std::fs::OpenOptions::new().read(true).write(true).open("NUL").map_or(handle, |file| std::os::windows::io::IntoRawHandle::into_raw_handle(file) as Handle)
+}
 pub const MOST_NUMBERS: usize = 1 << 20;
 
 /// The numbers of the program, or of the child that the thread plays.

@@ -117,6 +117,12 @@ unsafe extern "system" {
     pub fn EnumDisplayMonitors(dc: Handle, clip: *const Edges, run: unsafe extern "system" fn(Handle, Handle, *mut Edges, *mut c_void) -> i32, with: *mut c_void) -> i32;
     pub fn EnumDisplaySettingsW(name: *const u16, which: u32, to: *mut Mode) -> i32;
     pub fn GetDpiForWindow(w: Window) -> u32;
+    pub fn GetWindow(w: Window, which: u32) -> Window;
+    pub fn GetActiveWindow() -> Window;
+    pub fn SetActiveWindow(w: Window) -> Window;
+    pub fn SetPropW(w: Window, name: *const u16, value: Handle) -> i32;
+    pub fn GetPropW(w: Window, name: *const u16) -> Handle;
+    pub fn FindWindowExW(parent: Window, after: Window, class: *const u16, title: *const u16) -> Window;
     pub fn SetThreadDpiAwarenessContext(how: isize) -> isize;
     pub fn GetKeyboardLayout(thread: u32) -> Handle;
     pub fn ToUnicodeEx(key: u32, scan: u32, state: *const u8, to: *mut u16, room: i32, flags: u32, layout: Handle) -> i32;

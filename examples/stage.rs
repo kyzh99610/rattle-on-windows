@@ -8,6 +8,7 @@
 //! list                     says which windows there are, the newest first
 //! use NUMBER               the window of that list that all of the following is about, which is otherwise the newest
 //! shot FILE                writes a picture of the window, as BMP
+//! focus                    gives it the keyboard
 //! move X Y, down [BUTTON], up [BUTTON], click X Y [BUTTON], wheel STEPS
 //! key NUMBER..., type TEXT, press SHIFT KEY
 //! size WIDTH HEIGHT, close, post MESSAGE W L
@@ -40,7 +41,7 @@ unsafe extern "system" {
     fn GetClipboardData(format: u32) -> H;
     fn SetClipboardData(format: u32, data: H) -> H;
     fn EnumClipboardFormats(after: u32) -> u32;
-    fn EnumDesktopWindows(d: H, run: unsafe extern "system" fn(H, *mut Vec<H>) -> i32, with: *mut Vec<H>) -> i32;
+    fn EnumDesktopWindows(d: H, run: unsafe extern "system" fn(H, *mut c_void) -> i32, with: *mut c_void) -> i32;
     fn GetWindowTextW(w: H, to: *mut u16, room: i32) -> i32;
     fn GetClassNameW(w: H, to: *mut u16, room: i32) -> i32;
     fn GetWindowRect(w: H, to: *mut Edges) -> i32;
@@ -50,6 +51,9 @@ unsafe extern "system" {
     fn PostMessageW(w: H, what: u32, a: usize, b: isize) -> i32;
     fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetDC(w: H) -> H;
+    fn SetForegroundWindow(w: H) -> i32;
+    fn GetWindowThreadProcessId(w: H, process: *mut u32) -> u32;
+    fn GetGUIThreadInfo(thread: u32, to: *mut Focus) -> i32;
     fn MapVirtualKeyW(code: u32, how: u32) -> u32;
     fn VkKeyScanW(c: u16) -> i16;
     fn SetThreadDpiAwarenessContext(how: isize) -> isize;
@@ -78,15 +82,23 @@ unsafe extern "system" {
 }
 
 fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
-unsafe extern "system" fn note(w: H, all: *mut Vec<H>) -> i32 { unsafe { if GetWindowLongPtrW(w, -16) & 0x1000_0000 != 0 { (*all).push(w) } }; 1 }
+unsafe extern "system" fn note(w: H, all: *mut c_void) -> i32 { unsafe { if GetWindowLongPtrW(w, -16) & 0x1000_0000 != 0 { (*all.cast::<Vec<H>>()).push(w) } }; 1 }
 fn text_of(w: H, get: unsafe extern "system" fn(H, *mut u16, i32) -> i32) -> String { let mut to = [0; 300]; let n = unsafe { get(w, to.as_mut_ptr(), 300) }; String::from_utf16_lossy(&to[..n as usize]) }
+
+#[repr(C)]
+struct Focus { size: u32, flags: u32, windows: [H; 6], caret: Edges }
+/// Whether a window has the keyboard, as far as its own thread knows.
+fn has_focus(w: H) -> bool {
+    let mut focus = Focus { size: size_of::<Focus>() as u32, flags: 0, windows: [0; 6], caret: Edges::default() };
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut focus) != 0 && focus.windows[1] == w }
+}
 
 struct Stage { desktop: H, name: Vec<u16>, job: H, started: Vec<Started>, window: H, at: (i32, i32), held: usize }
 
 impl Stage {
     fn windows(&self) -> Vec<H> {
-        let mut all = vec![];
-        unsafe { EnumDesktopWindows(self.desktop, note, &mut all) };
+        let mut all = Vec::<H>::new();
+        unsafe { EnumDesktopWindows(self.desktop, note, (&raw mut all).cast()) };
         all.retain(|&w| text_of(w, GetClassNameW).starts_with("rattle-win"));
         all
     }
@@ -181,9 +193,10 @@ fn main() {
             "list" => for (n, w) in stage.windows().into_iter().enumerate() {
                 let (mut all, mut inside) = (Edges::default(), Edges::default());
                 unsafe { GetWindowRect(w, &mut all); GetClientRect(w, &mut inside) };
-                println!("{n}: {:?} at {},{} {}x{} inside {}x{} style {:#x} {:#x}", text_of(w, GetWindowTextW), all.left, all.top, all.right - all.left, all.bottom - all.top, inside.right, inside.bottom, unsafe { GetWindowLongPtrW(w, -16) } as u32, unsafe { GetWindowLongPtrW(w, -20) });
+                println!("{n}{} {:?} at {},{} {}x{} inside {}x{} style {:#x} {:#x}", if has_focus(w) { "*" } else { ":" }, text_of(w, GetWindowTextW), all.left, all.top, all.right - all.left, all.bottom - all.top, inside.right, inside.bottom, unsafe { GetWindowLongPtrW(w, -16) } as u32, unsafe { GetWindowLongPtrW(w, -20) });
             },
             "use" => stage.window = stage.windows().get(of(0) as usize).copied().unwrap_or(0),
+            "focus" => { unsafe { SetForegroundWindow(stage.window) }; pause(50); }
             "shot" => stage.shot(rest),
             "move" => { stage.at = (of(0) as i32, of(1) as i32); stage.mouse(0x200, 0); pause(20); }
             "down" | "up" => stage.button(of(0) as usize, what == "down"),

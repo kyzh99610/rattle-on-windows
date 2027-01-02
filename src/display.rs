@@ -53,12 +53,13 @@ pub fn welcome(kind: Kind, about: About, name: &[u8]) -> Paired {
 }
 
 /// What a program can have from a display, and the newest version of it that this one knows.
-const GLOBALS: [(&str, u32); 23] = [
+const GLOBALS: [(&str, u32); 25] = [
     ("wl_compositor", 6), ("wl_subcompositor", 1), ("wl_shm", 1), ("wl_seat", 8), ("wl_data_device_manager", 3), ("xdg_wm_base", 6),
     ("zxdg_decoration_manager_v1", 1), ("org_kde_kwin_server_decoration_manager", 1), ("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1),
     ("zxdg_output_manager_v1", 3), ("wp_cursor_shape_manager_v1", 2), ("xdg_activation_v1", 1), ("zwp_text_input_manager_v3", 1),
     ("zwp_relative_pointer_manager_v1", 1), ("zwp_pointer_constraints_v1", 1), ("zwp_idle_inhibit_manager_v1", 1), ("wp_presentation", 1),
     ("wp_single_pixel_buffer_manager_v1", 1), ("zwp_primary_selection_device_manager_v1", 1), ("xdg_toplevel_icon_manager_v1", 1), ("xdg_system_bell_v1", 1), ("xdg_wm_dialog_v1", 1),
+    ("zxdg_exporter_v2", 1), ("zxdg_importer_v2", 1),
 ];
 /// The screens' numbers come after those.
 const FIRST_SCREEN: u32 = 100;
@@ -69,7 +70,7 @@ pub enum Thing {
     Memory, Pool(Rc<Pool>), Buffer(Rc<Buffer>), Dots, Screen(usize), ScreenMore, ScreenInfo,
     Seat, Pointer, Keyboard, Shapes, Shape, Relatives, Relative, Holds, Hold,
     Base, Positioner(Positioner), Xdg(Id), Top(Id), Menu(Id), Frames, Frame(Id), OldFrames, OldFrame(Id), Dialogs, Dialog,
-    Views, View(Id), Fractions, Fraction(Id), Times, Awake, AwakeFor, Starts, Start, Bell, Icons, Icon(Icon),
+    Exports, Export, Imports, Import(String), Views, View(Id), Fractions, Fraction(Id), Times, Awake, AwakeFor, Starts, Start, Bell, Icons, Icon(Icon),
     Exchange { is_primary: bool }, Device { is_primary: bool }, Source { is_primary: bool }, Offer { is_primary: bool },
     Texts, Text,
 }
@@ -348,7 +349,7 @@ impl Display {
                 }
                 _ => a.is_bad = true,
             },
-            Thing::Screen(_) | Thing::ScreenInfo | Thing::Frame(_) | Thing::OldFrame(_) | Thing::Dialog | Thing::AwakeFor | Thing::Fraction(_) if code == 0 => self.end_small(me),
+            Thing::Screen(_) | Thing::ScreenInfo | Thing::Frame(_) | Thing::OldFrame(_) | Thing::Dialog | Thing::Export | Thing::AwakeFor | Thing::Fraction(_) if code == 0 => self.end_small(me),
             Thing::ScreenMore => match code {
                 0 => self.forget(me),
                 1 => { let (new, screen) = (a.number(), a.number()); self.add(new, Thing::ScreenInfo, version); if let Some((Thing::Screen(n), _)) = self.things.get(&screen) { let n = *n; self.describe_more(new, n, screen, version); } }
@@ -380,6 +381,14 @@ impl Display {
             },
             Thing::Dialogs => match code { 0 => self.forget(me), 1 => { let (new, _) = (a.number(), a.number()); self.add(new, Thing::Dialog, version); } _ => a.is_bad = true },
             Thing::Dialog => if code > 2 { a.is_bad = true; },
+            // A program tells another one the name of its window, so that it can put its own in front.
+            Thing::Exports => match code {
+                0 => self.forget(me),
+                1 => { let (new, id) = (a.number(), a.number()); self.add(new, Thing::Export, version); let name = format!("{:x}.{id}", self.hub); self.out.tell(new, 0, &[T(&name)]); }
+                _ => a.is_bad = true,
+            },
+            Thing::Imports => match code { 0 => self.forget(me), 1 => { let (new, name) = (a.number(), a.text().unwrap_or_default()); self.add(new, Thing::Import(name), version); } _ => a.is_bad = true },
+            Thing::Import(name) => match code { 0 => self.forget(me), 1 => { let (name, id) = (name.clone(), a.number()); self.set_foreign_owner(id, name); } _ => a.is_bad = true },
             Thing::Views => match code { 0 => self.forget(me), 1 => { let (new, id) = (a.number(), a.number()); self.add(new, Thing::View(id), version); } _ => a.is_bad = true },
             &mut Thing::View(id) => {
                 let surface = self.surfaces.get_mut(&id);
@@ -451,7 +460,7 @@ impl Display {
             Thing::Seat | Thing::Pointer | Thing::Keyboard | Thing::Shapes | Thing::Shape | Thing::Relatives | Thing::Relative | Thing::Holds | Thing::Hold => self.seat_request(me, version, code, a),
             &mut (Thing::Exchange { is_primary } | Thing::Device { is_primary } | Thing::Source { is_primary } | Thing::Offer { is_primary }) => self.exchange_request(me, version, is_primary, code, a),
             Thing::Texts | Thing::Text => self.text_request(me, version, code, a),
-            Thing::Screen(_) | Thing::ScreenInfo | Thing::AwakeFor | Thing::Fraction(_) => a.is_bad = true,
+            Thing::Screen(_) | Thing::ScreenInfo | Thing::AwakeFor | Thing::Fraction(_) | Thing::Export => a.is_bad = true,
         }
     }
 
@@ -504,6 +513,8 @@ impl Display {
             "zxdg_decoration_manager_v1" => { self.knows_frames = true; Thing::Frames }
             "org_kde_kwin_server_decoration_manager" => { self.knows_frames = true; self.out.tell(new, 0, &[U(2)]); Thing::OldFrames }
             "wp_viewporter" => Thing::Views,
+            "zxdg_exporter_v2" => Thing::Exports,
+            "zxdg_importer_v2" => Thing::Imports,
             "wp_fractional_scale_manager_v1" => Thing::Fractions,
             "zxdg_output_manager_v1" => Thing::ScreenMore,
             "wp_cursor_shape_manager_v1" => Thing::Shapes,

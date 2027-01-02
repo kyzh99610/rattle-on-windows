@@ -13,6 +13,12 @@ pub fn is_traced() -> bool {
     *TRACED
 }
 
+/// With a 2 it tells of each call when it begins too, which shows the one that never ends.
+fn shows_all() -> bool {
+    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RATTLE_WIN_TRACE").is_some_and(|how| how == "2"));
+    *ALL
+}
+
 pub unsafe fn get<T: Copy>(at: u64) -> T { unsafe { (at as *const T).read_unaligned() } }
 pub unsafe fn put<T>(at: u64, value: T) { unsafe { (at as *mut T).write_unaligned(value) } }
 
@@ -45,7 +51,7 @@ unsafe fn one_call(c: &mut Context) -> bool {
     if call == 60 {
         unsafe { Context::exit_thread(c) };
     }
-    if is_traced() && matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441) { eprintln!("[{} call {call} {args:x?} … at {}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::place_of(c.rip), c.rsp); }
+    if is_traced() && (shows_all() || matches!(call, 7 | 23 | 35 | 202 | 230 | 232 | 270 | 271 | 281 | 441)) { eprintln!("[{} call {call} {args:x?} … at {}, rsp {:#x}]", unsafe { GetCurrentThreadId() }, image::place_of(c.rip), c.rsp); }
     let result = unsafe { answer(c, call, args) };
     if result == events::EPIPE {
         const NO_SIGNAL: u64 = 0x4000;

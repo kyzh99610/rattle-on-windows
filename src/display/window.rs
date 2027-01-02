@@ -190,6 +190,21 @@ fn make(look: &Rc<Look>, more: u32, style: u32, place: Rect, owner: Window) -> W
     window
 }
 
+/// What each window says about itself to other programs here.
+const OF_DISPLAY: &str = "rattle-win display";
+const OF_SURFACE: &str = "rattle-win surface";
+
+/// The window that a program of Linux, maybe another one, gave this name.
+fn find_foreign(name: &str) -> Window {
+    let Some((display, surface)) = name.split_once('.').and_then(|(d, s)| Some((Handle::from_str_radix(d, 16).ok()?, s.parse::<Handle>().ok()?))) else { return 0 };
+    let (of_display, of_surface) = (wide(OF_DISPLAY), wide(OF_SURFACE));
+    let mut window = 0;
+    loop {
+        window = unsafe { FindWindowExW(0, window, class(), std::ptr::null()) };
+        if window == 0 || unsafe { GetPropW(window, of_display.as_ptr()) == display && GetPropW(window, of_surface.as_ptr()) == surface } { return window; }
+    }
+}
+
 /// Shows a picture with its own alpha above everything that the window is on.
 pub fn show_layer(window: Window, canvas: &Canvas, x: i32, y: i32) {
     const BY_ALPHA: u32 = 2;
@@ -292,6 +307,8 @@ pub struct Shown {
     pub title: String,
     pub name: String,
     pub owner: Id,
+    /// The name of a window of another program that this one belongs to.
+    foreign_owner: String,
     wants_max: bool,
     wants_full: bool,
     is_active: bool,
@@ -308,7 +325,7 @@ pub struct Shown {
 impl Shown {
     fn new(xdg: Id, scale: f64) -> Shown {
         Shown { xdg, role: 0, kind: Kind::None, window: 0, look: Rc::default(), canvas: None, scale, dots: (0, 0), geometry: None, least: (0, 0), most: (0, 0), is_moved: true, serial: 0, answered: 0, told: None,
-            title: String::new(), name: String::new(), owner: 0, wants_max: false, wants_full: false, is_active: false, is_sizing: false, before_full: Placement::default(), icon: 0, own_icon: Icon::default(),
+            title: String::new(), name: String::new(), owner: 0, foreign_owner: String::new(), wants_max: false, wants_full: false, is_active: false, is_sizing: false, before_full: Placement::default(), icon: 0, own_icon: Icon::default(),
             positioner: Positioner::default(), place: Rect::default() }
     }
 
@@ -601,7 +618,7 @@ impl Display {
         let dots = window.to_dots((inner.w, inner.h));
         let (w, h) = window.whole(dots, dpi);
         // In the middle of the window that it belongs to, or of the screen, and a bit beside the last one.
-        let owner = self.windows.get(&window.owner).map_or(0, |w| w.window);
+        let owner = self.windows.get(&window.owner).map_or_else(|| find_foreign(&window.foreign_owner), |w| w.window);
         let work = self.screens.iter().find(|s| s.is_first).or(self.screens.first()).map_or(Rect::new(0, 0, 1280, 720), |s| s.work);
         let middle = if owner != 0 { let mut edges = Edges::default(); unsafe { GetWindowRect(owner, &mut edges) }; Rect::new(edges.left, edges.top, edges.width(), edges.height()) } else { work };
         let beside = if owner != 0 { 0 } else { (self.windows.values().filter(|w| w.window != 0 && w.kind == Kind::Top).count() as i32 % 8) * (28.0 * window.scale) as i32 };
@@ -613,6 +630,7 @@ impl Display {
         (window.window, window.dots, window.is_moved) = (handle, dots, true);
         unsafe {
             SetWindowTextW(handle, wide(&window.title).as_ptr());
+            for (name, value) in [(OF_DISPLAY, self.hub), (OF_SURFACE, id as Handle)] { SetPropW(handle, wide(name).as_ptr(), value); }
             DragAcceptFiles(handle, 1);
             // Dots that the program leaves clear show what is behind the window.
             let nowhere = CreateRectRgn(0, 0, -1, -1);
@@ -626,9 +644,16 @@ impl Display {
         self.paint(id);
         const SHOW: i32 = 5;
         const SHOW_MAXIMIZED: i32 = 3;
+        for window in self.windows.values().filter(|w| w.owner == id && w.window != 0) { unsafe { SetWindowLongPtrW(window.window, -8, handle) }; }
         unsafe { ShowWindow(handle, if is_max { SHOW_MAXIMIZED } else { SHOW }); SetForegroundWindow(handle) };
         if is_full { self.fill_screen(id, true); }
         self.say_where(id);
+    }
+
+    pub fn set_foreign_owner(&mut self, id: Id, name: String) {
+        let Some(window) = self.windows.get_mut(&id) else { return };
+        window.foreign_owner = name;
+        if window.window != 0 { unsafe { SetWindowLongPtrW(window.window, -8, find_foreign(&window.foreign_owner)) }; }
     }
 
     /// A program that drew another size than the window has gets that, unless somebody else decides about it.
@@ -727,6 +752,7 @@ impl Display {
             let mut new = Shown::new(old.xdg, old.scale);
             (new.role, new.kind, new.owner, new.positioner) = (old.role, old.kind, old.owner, old.positioner);
             (new.title, new.name, new.own_icon) = (std::mem::take(&mut old.title), std::mem::take(&mut old.name), std::mem::take(&mut old.own_icon));
+            new.foreign_owner = std::mem::take(&mut old.foreign_owner);
             *old = new;
         }
     }
@@ -741,7 +767,13 @@ impl Display {
             let handle = std::mem::take(&mut window.window);
             window.look.shown.set((0, 0, 0));
             window.canvas = None;
-            unsafe { DestroyWindow(handle) };
+            const OWNER: u32 = 4;
+            unsafe {
+                // Otherwise Windows may choose any other window, even one of another program.
+                let owner = GetWindow(handle, OWNER);
+                if owner != 0 && GetActiveWindow() == handle && SetActiveWindow(owner) == 0 { SetForegroundWindow(owner); }
+                DestroyWindow(handle);
+            }
             LOOKS.with_borrow_mut(|all| all.remove(&handle));
         }
         self.update_focus();

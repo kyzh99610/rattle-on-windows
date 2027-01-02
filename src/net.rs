@@ -756,6 +756,9 @@ fn option(level: u64, name: u64) -> Option<(i32, i32)> {
 fn is_remembered(level: u64, name: u64) -> bool { matches!((level, name), (1, 2 | 15) | (6, 12) | (0, 10 | 11) | (41, 23 | 25)) }
 
 const NO_SUCH_OPTION: i64 = -92;
+/// Programs don't count on the options that Linux got later, such as 77, which opens the process on the other side. They
+/// have to hear that these are missing.
+const NEWER: u64 = 47;
 
 /// Linux acknowledges at once until a program says otherwise.
 fn starts_on(level: u64, name: u64) -> bool { (level, name) == (6, 12) }
@@ -764,6 +767,7 @@ pub unsafe fn set_option(number: u64, level: u64, name: u64, value: u64, size: i
     const ONE_PORT_FOR_MANY: u64 = 15;
     if let Some(open) = paired(number).or(named(number).map(|n| n.0)) {
         if level != 1 || name == ONE_PORT_FOR_MANY { return -95; }
+        if name >= NEWER { return NO_SUCH_OPTION; }
         if matches!(name, 2 | 6 | 9 | 16) && size >= 4 { open.remember(level, name, unsafe { get::<i32>(value) } != 0); }
         return 0;
     }
@@ -823,7 +827,7 @@ pub unsafe fn get_option(number: u64, level: u64, name: u64, value: u64, size: u
             }
             (1, FAMILY) => answer[0] = 1,
             (1, 30) => answer[0] = local.is_some_and(|l| pair.is_none() && l.listens()) as i32,
-            (1, 28 | 31 | 59) => return -92,
+            (1, 28 | 31 | NEWER..) => return NO_SUCH_OPTION,
             (1, 3) => answer[0] = kind, (1, 4) => answer[0] = pair.map_or(0, |p| p.take_error()), (1, 7 | 8) => answer[0] = crate::pipes::BUFFER as i32,
             (1, _) => answer[0] = open.remembers(level, name) as i32, _ => return -95,
         }
