@@ -202,6 +202,7 @@ impl Record {
     }
 
     fn is_folder(&self) -> bool { self.attributes & 0x10 != 0 && !self.is_special() }
+
     /// Whether this is what's known already. Windows also gives the times when it tells of a new name, but those may be from a
     /// later change, which is still to come then.
     fn is_echo_of(&self, before: Known) -> bool {
@@ -215,6 +216,7 @@ impl Record {
         // Giving it a name sets its time of change, and the first record may not have that yet.
         self.changed == before.changed || self.changed <= before.named
     }
+
     /// Making or writing a file sets both times. Moving it or changing its permissions sets only one.
     fn is_written(&self) -> bool { self.written == self.changed }
 }
