@@ -79,6 +79,7 @@ unsafe extern "system" {
     fn CreateJobObjectW(a: *const c_void, name: *const u16) -> H;
     fn AssignProcessToJobObject(job: H, process: H) -> i32;
     fn TerminateJobObject(job: H, code: u32) -> i32;
+    fn SetInformationJobObject(job: H, what: i32, from: *const c_void, size: u32) -> i32;
     fn GetExitCodeProcess(h: H, code: *mut u32) -> i32;
 }
 
@@ -176,7 +177,13 @@ fn main() {
     let name = wide(&name);
     let desktop = unsafe { CreateDesktopW(own.as_ptr(), null(), null(), 0, 0x1000_01ff, null()) };
     assert!(desktop != 0 && unsafe { SetThreadDesktop(desktop) } != 0, "no desktop: {}", std::io::Error::last_os_error());
-    let mut stage = Stage { desktop, name, job: unsafe { CreateJobObjectW(null(), null()) }, started: vec![], window: 0, at: (0, 0), held: 0 };
+    // Whatever happens to this program, nothing that it started stays behind.
+    const LIMITS: i32 = 9;
+    const ENDS_WITH_US: u64 = 0x2000;
+    let (job, mut limits) = (unsafe { CreateJobObjectW(null(), null()) }, [0u64; 18]);
+    limits[2] = ENDS_WITH_US;
+    unsafe { SetInformationJobObject(job, LIMITS, limits.as_ptr().cast(), size_of_val(&limits) as u32) };
+    let mut stage = Stage { desktop, name, job, started: vec![], window: 0, at: (0, 0), held: 0 };
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let (what, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));

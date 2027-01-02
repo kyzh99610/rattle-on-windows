@@ -422,7 +422,10 @@ pub unsafe fn what_it_does(thread: Handle, context: *const Context) -> String {
         let mut stack = [0u64; 512];
         ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), std::ptr::null_mut());
         let callers: Vec<String> = stack.iter().filter(|&&at| image::comes_from_call(at)).take(12).map(|&at| image::place_of(at)).collect();
-        format!("{name:?} {what}, called by {}", callers.join(", "))
+        let ([mut user, mut kernel], mut rest) = ([0u64; 2], [0u64; 2]);
+        let [created, ended] = &mut rest;
+        GetThreadTimes(thread, created, ended, &mut kernel, &mut user);
+        format!("{name:?} ({} ms) {what}, called by {}", (user + kernel) / 10_000, callers.join(", "))
     }
 }
 

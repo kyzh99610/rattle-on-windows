@@ -654,6 +654,20 @@ unsafe fn checked_path(folder: u64, at: u64, follows: bool) -> Result<Vec<u16>, 
 /// The same for what may not exist yet, where a slash at the end says nothing.
 unsafe fn plain_path(folder: u64, at: u64) -> Result<Vec<u16>, i64> { unsafe { find_path(folder, at, false) } }
 
+/// The name with its first part replaced, if that is one of the links in `/proc/self` to a file or folder. Such a link
+/// at the end only counts if that is to be followed.
+fn behind_own_link(text: &str, follows: bool) -> std::borrow::Cow<'_, str> {
+    let found = || {
+        let what = text.strip_prefix("/proc/")?.split_once('/')?.1;
+        let size = text.len() - what.len() + if what.starts_with("fd/") { 3 + what[3..].find('/').unwrap_or(what.len() - 3) } else { what.find('/').filter(|_| what.starts_with("cwd/") || what.starts_with("root/"))? };
+        let (link, rest) = text.split_at(size);
+        if rest.is_empty() && !follows { return None; }
+        let to = proc::link(link).filter(|to| to.starts_with('/') && !to.starts_with("/dev/"))?;
+        Some(format!("{}{rest}", to.trim_end_matches('/')))
+    };
+    found().map_or(text.into(), |name| if name.is_empty() { "/".into() } else { name.into() })
+}
+
 unsafe fn find_path(folder: u64, at: u64, follows: bool) -> Result<Vec<u16>, i64> {
     if at == 0 { return Err(-14); }
     let text = unsafe { CStr::from_ptr(at as *const _) }.to_str().map_err(|_| ENOENT)?;
@@ -661,6 +675,7 @@ unsafe fn find_path(folder: u64, at: u64, follows: bool) -> Result<Vec<u16>, i64
     // C's `realpath` takes `C:/a` for the name of something in the current folder. No such folder can exist.
     let drive = (0..text.len()).rev().find(|&at| matches!(&text.as_bytes()[at..], [b'/', drive, b':'] | [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()));
     let text = drive.map_or(text, |at| &text[at + 1..]);
+    let text = &*behind_own_link(text, follows);
     let bytes = text.as_bytes();
     // In a tree, names may have what Windows doesn't allow. Elsewhere, `\` is more likely a part of a Windows path.
     let coded = |place: &str| if tree::has(place) { tree::encode_path(text) } else if tree::root().is_some() { tree::encode_path(&text.replace('\\', "/")) } else { text.to_string() };
@@ -1414,6 +1429,7 @@ pub unsafe fn control(number: u64, command: u64, value: u64) -> i64 {
             None => EINVAL,
             Some(_) if value >= 0x40 => EINVAL,
             Some((old, _)) if old & seal::SEAL != 0 => NOT_ALLOWED,
+            Some(_) if value as u32 & seal::WRITE != 0 && crate::memory::may_be_written(&open) => -16,
             Some((old, _)) => if set_seals(&open, old | value as u32) { 0 } else { error() },
         },
         1034 => seals(&open).map_or(EINVAL, |found| found.0 as i64),
@@ -2049,6 +2065,15 @@ fn seals(open: &Open) -> Option<(u32, u64)> {
     let mut info = FileInfo::default();
     unsafe { GetFileInformationByHandle(handle, &mut info) };
     (info.created[1] == 0 && info.created[0] & !0xff == SEALS).then_some((info.created[0] & 0xff, (info.size_high as u64) << 32 | info.size_low as u64))
+}
+
+/// Whether two opened files are the same one.
+pub fn is_same(one: &Open, other: &Open) -> bool {
+    let about = |open: &Open| {
+        let (What::File(handle), mut info) = (&open.what, FileInfo::default()) else { return None };
+        (unsafe { GetFileInformationByHandle(*handle, &mut info) } != 0).then_some((info.volume, info.number()))
+    };
+    Arc::ptr_eq(one, other) || about(one).is_some_and(|one| about(other) == Some(one))
 }
 
 /// Whether what a file is sealed against rules this out.

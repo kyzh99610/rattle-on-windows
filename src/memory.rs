@@ -31,6 +31,12 @@ const EINVAL: i64 = -22;
 /// Where Windows lets a reservation begin.
 const STEP: u64 = 1 << 16;
 
+/// Huge pieces and libraries start at these places of the range, and everything else at its start. A library needs free
+/// room near it for what its code is rewritten to.
+const HUGE: u64 = 1 << 30;
+const FOR_HUGE: u64 = 1 << 40;
+const FOR_LIBRARIES: u64 = 1 << 41;
+
 /// Reservations from this size on can be views of files, in a program that is started with this variable.
 const LARGE: u64 = 1 << 28;
 pub const MAY_VIEW: &str = "RATTLE_WIN_VIEWS";
@@ -54,7 +60,7 @@ pub fn in_use() -> Vec<(u64, u64)> { ARENA.lock().unwrap().used.clone() }
 ///
 /// What is `asleep` is in use, and nothing can be read or written there yet. Many programs reserve more like that than the
 /// computer has, so it doesn't count as `taken` either, and Windows only keeps the addresses.
-struct Arena { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
+struct Arena { start: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, views: BTreeSet<u64>, may_view: bool, files: Vec<FileView> }
 
 /// A part of a file in memory. Only the first `there` bytes are in the file, and `left` has what the program didn't
 /// give back yet. What Windows put into memory starts at `base`. The file stays open as long, and keeps its locks.
@@ -78,7 +84,7 @@ static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
     const USUAL_PLACE: u64 = 0x1234_0000_0000;
     let start = somewhere(USUAL_PLACE, SPACE, MEM_RESERVE);
     assert!(start != 0, "Windows refused the address space");
-    Mutex::new(Arena { start, next: start, taken: 0, used: vec![], asleep: vec![], placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
+    Mutex::new(Arena { start, taken: 0, used: vec![], asleep: vec![], placed: BTreeMap::new(), views: BTreeSet::new(), may_view: std::env::var_os(MAY_VIEW).is_some(), files: vec![] })
 });
 
 /// New memory at this address, or at another one if that is taken.
@@ -123,8 +129,8 @@ pub fn copy_from(process: Handle, low: u64, high: u64, from: u64) -> bool {
 }
 
 /// What a copy of this program needs to have the same memory.
-pub struct Given { start: u64, next: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
-pass!(Given { start, next, taken, used, asleep, placed, files });
+pub struct Given { start: u64, taken: u64, used: Vec<(u64, u64)>, asleep: Vec<(u64, u64)>, placed: BTreeMap<u64, u64>, files: Vec<GivenView> }
+pass!(Given { start, taken, used, asleep, placed, files });
 struct GivenView { numbers: [u64; 7], left: Vec<(u64, u64)>, is_private: bool, open: Option<u32> }
 pass!(GivenView { numbers, left, is_private, open });
 
@@ -142,11 +148,11 @@ pub fn give(held: &Held, to: &mut Giving) -> Result<Given, i64> {
         let open = file.open.as_ref().map(|open| to.index(open)).transpose()?;
         all.push(GivenView { numbers: [file.base, file.at, file.size, file.there, section as u64, file.offset, file.shown], left: file.left.clone(), is_private: file.is_private, open });
     }
-    Ok(Given { start: arena.start, next: arena.next, taken: arena.taken, used: arena.used.clone(), asleep: arena.asleep.clone(), placed: arena.placed.clone(), files: all })
+    Ok(Given { start: arena.start, taken: arena.taken, used: arena.used.clone(), asleep: arena.asleep.clone(), placed: arena.placed.clone(), files: all })
 }
 
 pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
-    let Given { start, next, taken, used, asleep, placed, files: views } = given;
+    let Given { start, taken, used, asleep, placed, files: views } = given;
     if !reserve_at(start, SPACE) || !copy_from(from, start, start + SPACE, 0) { return false; }
     for (&at, &size) in &placed { if !reserve_at(at, size) || !copy_from(from, at, at + size, 0) { return false; } }
     let mut files = vec![];
@@ -163,7 +169,7 @@ pub fn receive(given: Given, opens: &[Open], from: Handle) -> bool {
         if !is_private { ANY_SHARED.store(true, Ordering::Relaxed); }
         files.push(file);
     }
-    *RECEIVED.lock().unwrap() = Some(Arena { start, next, taken, used, asleep, placed, views: BTreeSet::new(), may_view: false, files });
+    *RECEIVED.lock().unwrap() = Some(Arena { start, taken, used, asleep, placed, views: BTreeSet::new(), may_view: false, files });
     true
 }
 
@@ -252,24 +258,37 @@ impl Arena {
 
     /// Rattle has proved that nothing there is in use.
     ///
-    /// Programs that need a large piece at an even address ask for it again and again until they get one. So each starts
-    /// at one, as it does on newer Linuxes. Others want to go on right where a piece ends.
+    /// Everything goes into the first gap, as some allocators walk over all that lies between their pieces. What is so
+    /// large that it would drive the others apart has a part of the range for itself.
     fn find(&self, size: u64, wanted: u64) -> Option<u64> {
         if wanted != 0 && wanted % PAGE == 0 && self.in_range(wanted, size) && rules::is_free(&self.used, (wanted, wanted + size)) { return Some(wanted); }
+        self.find_from(if size < HUGE { 0 } else { FOR_HUGE }, size)
+    }
+
+    /// Programs that need a large piece at an even address ask for it again and again until they get one. So each starts
+    /// at one, as it does on newer Linuxes.
+    fn find_from(&self, part: u64, size: u64) -> Option<u64> {
         let even = match size { 0..0x10_0000 => PAGE, 0x10_0000..0x20_0000 => 0x10_0000, _ => 0x20_0000 };
-        let whole = size + (even - PAGE);
-        [self.next, self.start].into_iter().find_map(|from| rules::place(&self.used, from, whole, self.end())).map(|at| at.next_multiple_of(even))
+        [part, 0].into_iter().find_map(|part| {
+            let mut from = self.start + part;
+            loop {
+                let at = rules::place(&self.used, from, size, self.end())?;
+                from = at.next_multiple_of(even);
+                if from == at || self.in_range(from, size) && rules::is_free(&self.used, (from, from + size)) { return Some(from); }
+            }
+        })
     }
 
     /// New memory, at the wanted place if it's free.
-    fn take(&mut self, size: u64, wanted: u64) -> Option<u64> {
+    fn take(&mut self, size: u64, wanted: u64) -> Option<u64> { self.take_at(size, |arena| arena.find(size, wanted)) }
+
+    fn take_at(&mut self, size: u64, find: impl FnOnce(&Arena) -> Option<u64>) -> Option<u64> {
         // The other half stays free for small pieces, which are never views.
         if self.may_view && size >= LARGE && self.taken + size > *LIMIT / 2 && let Some(at) = self.view(size) { return Some(at); }
         if !self.has_room(size) { return None; }
-        let at = self.find(size, wanted)?;
+        let at = find(self)?;
         if !commit(at, size) { return None; }
         self.add(at, size);
-        self.next = at + size;
         Some(at)
     }
 
@@ -437,7 +456,6 @@ pub fn map(wanted: u64, size: u64, protection: u64) -> i64 {
         let mut arena = ARENA.lock().unwrap();
         let Some(at) = arena.find(size, wanted) else { return ENOMEM };
         arena.add_asleep(at, size);
-        arena.next = at + size;
         return at as i64;
     }
     let at = map_writable(wanted, size);
@@ -509,7 +527,7 @@ fn map_copy(at: Option<u64>, size: u64, protection: u64, file: &[u8], offset: u6
                 } else if !arena.renew(&parts, PAGE_READWRITE) { return ENOMEM; }
                 at
             }
-            None => match arena.take(size, 0) { Some(at) => at, None => return ENOMEM },
+            None => match arena.take_at(size, |arena| arena.find_from(FOR_LIBRARIES, size)) { Some(at) => at, None => return ENOMEM },
         }
     };
     let from = file.get(usize::try_from(offset).unwrap_or(usize::MAX)..).unwrap_or_default();
@@ -581,6 +599,11 @@ fn show(wanted: u64, file: &FileView) -> Option<u64> {
         }
         Some(base as u64)
     }
+}
+
+/// Whether the program has a part of this file in memory where it may write to it.
+pub fn may_be_written(open: &Open) -> bool {
+    ARENA.lock().unwrap().files.iter().any(|file| !file.is_private && file.can_write() && file.open.as_ref().is_some_and(|other| files::is_same(open, other)))
 }
 
 /// `msync`.
