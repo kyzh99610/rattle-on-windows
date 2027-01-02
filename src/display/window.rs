@@ -38,6 +38,7 @@ pub const WM_SYSKEYUP: u32 = 0x105;
 pub const WM_IME_START: u32 = 0x10d;
 pub const WM_IME_COMPOSITION: u32 = 0x10f;
 const WM_IME_SETCONTEXT: u32 = 0x281;
+const WM_IME_CHAR: u32 = 0x286;
 pub const WM_MOUSEMOVE: u32 = 0x200;
 pub const WM_MOUSEWHEEL: u32 = 0x20a;
 pub const WM_MOUSEHWHEEL: u32 = 0x20e;
@@ -152,7 +153,9 @@ pub unsafe extern "system" fn run(window: Window, what: u32, w: usize, l: isize)
             WM_IME_SETCONTEXT if look.writes_itself.get() => DefWindowProcW(window, what, w, l & !0x8000_0000),
             WM_IME_START..=WM_IME_COMPOSITION => { super::happened(window, what, w, l); if look.writes_itself.get() { 0 } else { usual() } }
             WM_KEYDOWN | WM_KEYUP | WM_MOUSEMOVE..=WM_MOUSEHWHEEL | WM_MOUSELEAVE | WM_CLOSE | WM_DROPFILES => { super::happened(window, what, w, l); 0 }
-            WM_CHAR => 0,
+            WM_CHAR => { super::happened(window, what, w, l); 0 }
+            // What the input method finished is in its other message.
+            WM_IME_CHAR => 0,
             // Windows keeps what closes a window or opens its menu for itself.
             WM_SYSKEYDOWN | WM_SYSKEYUP => { super::happened(window, what, w, l); if matches!(w, 0x73 | 0x20) { usual() } else { 0 } }
             WM_DPICHANGED => {

@@ -112,6 +112,7 @@ const BEAT: u32 = 0x8002;
 const FETCHED: u32 = 0x8003;
 const WM_TIMER: u32 = 0x113;
 const SLOW_BEAT: usize = 1;
+const GATHERED: usize = 2;
 
 thread_local! {
     static DISPLAY: RefCell<Option<Display>> = const { RefCell::new(None) };
@@ -164,7 +165,10 @@ fn serve(pair: Paired) {
 
     let mut message = Message::default();
     while unsafe { GetMessageW(&mut message, 0, 0, 0) } > 0 {
-        unsafe { TranslateMessage(&message); DispatchMessageW(&message) };
+        // Linux programs make characters of keys themselves. Only an input method's keys, and characters without one, need
+        // Windows for that.
+        if matches!((message.what, message.w & 0xffff), (window::WM_KEYDOWN | window::WM_SYSKEYDOWN, 0xe5 | 0xe7)) { unsafe { TranslateMessage(&message) }; }
+        unsafe { DispatchMessageW(&message) };
         take_turn();
         if DISPLAY.with_borrow(|display| display.as_ref().is_none_or(|d| d.is_over)) { break; }
     }
@@ -245,6 +249,7 @@ impl Display {
                 window::WM_MOUSEMOVE..=window::WM_MOUSEHWHEEL | window::WM_MOUSELEAVE | window::WM_CAPTURECHANGED | window::WM_INPUT => self.mouse_happened(id, what, w, l),
                 window::WM_KEYDOWN | window::WM_KEYUP | window::WM_SYSKEYDOWN | window::WM_SYSKEYUP | window::WM_SETFOCUS | window::WM_KILLFOCUS | window::WM_INPUTLANGCHANGE => self.key_happened(id, what, w, l),
                 window::WM_IME_START..=window::WM_IME_COMPOSITION => self.text_happened(id, what, l),
+                window::WM_CHAR => self.character_happened(w as u16),
                 window::WM_DROPFILES => self.files_dropped(id, w as Handle),
                 _ => self.window_happened(id, what, w, l),
             };
@@ -253,6 +258,7 @@ impl Display {
             ARRIVED => self.read(),
             BEAT => { self.is_beating = false; self.beat(unsafe { GetMessageTime() } as u32, false); }
             WM_TIMER if w == SLOW_BEAT => { unsafe { KillTimer(self.hub, SLOW_BEAT) }; self.beat(unsafe { GetMessageTime() } as u32, true); }
+            WM_TIMER if w == GATHERED => { unsafe { KillTimer(self.hub, GATHERED) }; self.go_on_writing(); }
             window::WM_CLIPBOARDUPDATE => self.clipboard_changed(),
             window::WM_DISPLAYCHANGE => self.screens_changed(),
             FETCHED => self.fetched(),

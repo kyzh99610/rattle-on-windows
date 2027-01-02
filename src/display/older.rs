@@ -6,7 +6,7 @@ use crate::files;
 use crate::{bundle, tree, win::*};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Once;
+use std::sync::{Once, atomic::{AtomicBool, Ordering::SeqCst}};
 use std::time::{Duration, Instant};
 
 const SOCKET: &[u8] = b"/tmp/.X11-unix/X0";
@@ -57,9 +57,14 @@ pub fn wait<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
     None
 }
 
+static SERVES: AtomicBool = AtomicBool::new(false);
+/// Whether the windows here are those of X11 programs.
+pub fn serves() -> bool { SERVES.load(SeqCst) }
+
 /// In the process of the helper: ends it a while after the last one who used it.
 pub fn keep() {
     if std::env::var_os(VARIABLE).is_none() { return; }
+    SERVES.store(true, SeqCst);
     // Programs that it starts are others.
     unsafe { std::env::remove_var(VARIABLE) };
     std::thread::spawn(|| {

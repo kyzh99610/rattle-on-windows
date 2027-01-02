@@ -10,7 +10,7 @@
 //! shot FILE                writes a picture of the window, as BMP
 //! focus                    gives it the keyboard
 //! move X Y, down [BUTTON], up [BUTTON], click X Y [BUTTON], wheel STEPS
-//! key NUMBER..., type TEXT, press SHIFT KEY
+//! key NUMBER..., type TEXT, press SHIFT KEY, say TEXT (without keys), drop FILE
 //! size WIDTH HEIGHT, close, post MESSAGE W L
 //! copy TEXT, clipboard     fills the clipboard, and says what is in it
 //! ```
@@ -213,6 +213,17 @@ fn main() {
             },
             "size" => { let w = stage.window(); unsafe { SetWindowPos(w, 0, 0, 0, of(0) as i32, of(1) as i32, 0x16) }; }
             "close" => stage.post(0x10, 0, 0),
+            "say" => for unit in rest.encode_utf16() { unsafe { PostMessageW(stage.window, 0x102, unit as usize, 1) }; },
+            "drop" => unsafe {
+                // Where the list of names starts, where the mouse is, and that the names are in UTF-16.
+                let head = [20u32, stage.at.0 as u32, stage.at.1 as u32, 0, 1];
+                let words: Vec<u16> = head.iter().flat_map(|n| [*n as u16, (*n >> 16) as u16]).chain(wide(rest)).chain([0]).collect();
+                const MOVEABLE: u32 = 2;
+                let memory = GlobalAlloc(MOVEABLE, words.len() * 2);
+                std::ptr::copy_nonoverlapping(words.as_ptr(), GlobalLock(memory), words.len());
+                GlobalUnlock(memory);
+                PostMessageW(stage.window, 0x233, memory as usize, 0);
+            },
             "copy" | "clipboard" => unsafe {
                 if OpenClipboard(0) == 0 { println!("the clipboard is busy"); continue; }
                 if what == "copy" {

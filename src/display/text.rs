@@ -6,8 +6,9 @@ use super::keys::SPARE;
 use super::picture::Rect;
 use super::surface::Id;
 use super::window::{WM_IME_COMPOSITION, WM_IME_START};
-use super::{Display, Thing, wire::Arg::*, wire::Request};
+use super::{Display, Thing, older, wire::Arg::*, wire::Request};
 use crate::win::Handle;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Default)]
 struct State { is_on: bool, is_secret: bool, at: Option<Rect> }
@@ -15,8 +16,11 @@ struct State { is_on: bool, is_secret: bool, at: Option<Rect> }
 /// A place of the program that text can go to.
 struct Input { id: Id, commits: u32, next: State, now: State }
 
+/// What is still to be written, in order.
+enum Piece { Text(String), Key(u32, bool) }
+
 #[derive(Default)]
-pub struct Text { inputs: Vec<Input>, is_writing: bool }
+pub struct Text { pending: VecDeque<Piece>, waits: bool, inputs: Vec<Input>, is_writing: bool, first_half: u16 }
 
 impl Display {
     pub fn text_request(&mut self, me: Id, version: u32, code: u16, a: &mut Request) {
@@ -111,10 +115,11 @@ impl Display {
             ImmGetCompositionStringW(method, what, text.as_mut_ptr().cast(), size as u32);
             text
         }).unwrap_or_default();
+        self.write_gathered();
         if what == WM_IME_START { self.place_method(); return; }
         let done = if what == WM_IME_COMPOSITION && has(DONE) { String::from_utf16_lossy(&read(DONE)) } else { String::new() };
         let writing = if what == WM_IME_COMPOSITION && has(WRITING) { read(WRITING) } else { vec![] };
-        if self.text.inputs.is_empty() { return self.type_text(&done); }
+        if self.text.inputs.is_empty() { self.add_text(&done); return self.write_gathered(); }
         let cursor = if has(CURSOR) { with_method(window, |method| unsafe { ImmGetCompositionStringW(method, CURSOR, std::ptr::null_mut(), 0) }).unwrap_or(0).max(0) as usize } else { writing.len() };
         let (before, text) = (String::from_utf16_lossy(&writing[..cursor.min(writing.len())]).len() as i32, String::from_utf16_lossy(&writing));
         if done.is_empty() && text.is_empty() && !self.text.is_writing { return; }
@@ -126,12 +131,50 @@ impl Display {
         }
     }
 
-    /// Presses a key for each character, after saying which one means what.
-    fn type_text(&mut self, text: &str) {
-        let all: Vec<char> = text.chars().collect();
-        for part in all.chunks(SPARE.count()) {
-            self.spare_keys(part);
-            for n in 0..part.len() as u32 { for is_down in [true, false] { self.tell_key(SPARE.start() + n, is_down); } }
+    /// A character that came without a key, such as from Windows' list of little pictures or from speech. Some come in two
+    /// halves.
+    pub fn character_happened(&mut self, unit: u16) {
+        let first = std::mem::take(&mut self.text.first_half);
+        if (0xd800..0xdc00).contains(&unit) { self.text.first_half = unit; return; }
+        let key = match unit { 8 => 14, 9 => 15, 10 | 13 => 28, 27 => 1, _ => 0 };
+        if key != 0 { for is_down in [true, false] { self.press_after_text(key, is_down); } return; }
+        if unit < 32 { return; }
+        self.add_text(&String::from_utf16_lossy(&[first, unit][(first == 0) as usize..]));
+        // More may follow at once.
+        if !self.text.waits { unsafe { SetTimer(self.hub, super::GATHERED, 10, 0) }; }
+    }
+
+    fn add_text(&mut self, text: &str) {
+        if let Some(Piece::Text(last)) = self.text.pending.back_mut() { last.push_str(text); } else if !text.is_empty() { self.text.pending.push_back(Piece::Text(text.into())); }
+    }
+
+    /// A key of the keyboard, which mustn't overtake text.
+    pub fn press_after_text(&mut self, key: u32, is_down: bool) {
+        self.write_gathered();
+        if self.text.pending.is_empty() { self.press(key, is_down); } else { self.text.pending.push_back(Piece::Key(key, is_down)); }
+    }
+
+    /// The time has come for what follows.
+    pub fn go_on_writing(&mut self) { self.text.waits = false; self.write_gathered(); }
+
+    /// Programs that don't know of text get a key for each character, after hearing which one means what.
+    pub fn write_gathered(&mut self) {
+        while !self.text.waits && let Some(piece) = self.text.pending.pop_front() {
+            let text = match piece { Piece::Key(key, is_down) => { self.press(key, is_down); continue; } Piece::Text(text) => text };
+            if self.text.inputs.iter().any(|i| i.now.is_on) {
+                for input in self.text.inputs.iter().filter(|i| i.now.is_on) {
+                    self.out.tell(input.id, 3, &[T(&text)]);
+                    self.out.tell(input.id, 5, &[U(input.commits)]);
+                }
+                continue;
+            }
+            if self.seat.focus.is_none() { continue; }
+            let end = text.char_indices().nth(SPARE.count() / 2).map_or(text.len(), |c| c.0);
+            if end < text.len() { self.text.pending.push_front(Piece::Text(text[end..].into())); }
+            let (keys, is_new) = self.spare_keys(&text[..end].chars().collect::<Vec<_>>());
+            for key in keys { for is_down in [true, false] { self.tell_key(key, is_down); } }
+            // X11 programs look up what a key means only when they come to it, so these need to keep their meaning a while.
+            if is_new && older::serves() { self.text.waits = true; unsafe { SetTimer(self.hub, super::GATHERED, 200, 0) }; }
         }
     }
 }

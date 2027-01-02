@@ -35,6 +35,9 @@ pub struct Seat {
     layout: Handle,
     has_third: bool,
     keymap: Option<(Open, u32)>,
+    /// The characters that the spare keys have, and when each was last needed.
+    spare: Vec<(char, u32)>,
+    spare_turn: u32,
     /// Parts of a step of the wheel that came already.
     wheel: [i32; 2],
 }
@@ -328,17 +331,30 @@ impl Display {
 
     fn make_keymap(&mut self) {
         let layout = unsafe { GetKeyboardLayout(0) };
-        if self.seat.keymap.is_none() || self.seat.layout != layout { self.write_keymap(layout, &[]); }
+        if self.seat.keymap.is_none() || self.seat.layout != layout { self.write_keymap(layout); }
     }
 
     /// Gives each of these characters a key that no keyboard has.
-    pub fn spare_keys(&mut self, characters: &[char]) {
-        self.write_keymap(self.seat.layout, characters);
-        for (id, _) in self.seat.keyboards.clone() { self.tell_keymap(id); }
+    /// Which spare key has each of these characters, of which there are at most as many as such keys. Programs may need
+    /// long to read a new table, so characters keep their keys until others need them.
+    pub fn spare_keys(&mut self, characters: &[char]) -> (Vec<u32>, bool) {
+        self.seat.spare_turn += 1;
+        let (turn, all, mut is_new) = (self.seat.spare_turn, &mut self.seat.spare, false);
+        for spare in all.iter_mut().filter(|s| characters.contains(&s.0)) { spare.1 = turn; }
+        for &c in characters {
+            if all.iter().any(|s| s.0 == c) { continue; }
+            is_new = true;
+            if all.len() < keys::SPARE.count() { all.push((c, turn)); } else if let Some(oldest) = all.iter_mut().min_by_key(|s| s.1) { *oldest = (c, turn); }
+        }
+        if is_new {
+            self.write_keymap(self.seat.layout);
+            for (id, _) in self.seat.keyboards.clone() { self.tell_keymap(id); }
+        }
+        (characters.iter().filter_map(|c| Some(keys::SPARE.start() + self.seat.spare.iter().position(|s| s.0 == *c)? as u32)).collect(), is_new)
     }
 
-    fn write_keymap(&mut self, layout: Handle, more: &[char]) {
-        let keys::Layout { text, has_third } = keys::describe(layout, more);
+    fn write_keymap(&mut self, layout: Handle) {
+        let keys::Layout { text, has_third } = keys::describe(layout, &self.seat.spare.iter().map(|s| s.0).collect::<Vec<_>>());
         let bytes = [text.as_bytes(), b"\0"].concat();
         (self.seat.layout, self.seat.has_third) = (layout, has_third);
         self.seat.keymap = crate::files::with_text(&bytes).map(|open| (open, bytes.len() as u32));
@@ -401,7 +417,7 @@ impl Display {
     pub fn key_happened(&mut self, root: Id, what: u32, w: usize, l: isize) {
         match what {
             WM_SETFOCUS => { self.seat.window = Some(root); self.seat.keys.clear(); self.update_focus(); self.update_holds(); }
-            WM_KILLFOCUS => if self.seat.window == Some(root) { self.seat.window = None; self.seat.keys.clear(); self.update_focus(); self.update_holds(); },
+            WM_KILLFOCUS => if self.seat.window == Some(root) { self.write_gathered(); self.seat.window = None; self.seat.keys.clear(); self.update_focus(); self.update_holds(); },
             WM_INPUTLANGCHANGE => {
                 let before = self.seat.layout;
                 self.make_keymap();
@@ -409,9 +425,10 @@ impl Display {
             }
             _ => {
                 let (is_down, mut scan, is_extended) = (matches!(what, WM_KEYDOWN | WM_SYSKEYDOWN), (l >> 16 & 0xff) as u32, l >> 24 & 1 != 0);
-                // The input method has taken this one.
+                // The input method has taken this one, or there is only a character, which comes next.
                 const TAKEN: usize = 0xe5;
-                if w == TAKEN { return; }
+                const ONLY_TEXT: usize = 0xe7;
+                if matches!(w & 0xffff, TAKEN | ONLY_TEXT) { return; }
                 // On some keyboards, Windows makes a control key up for each one for third meanings.
                 if w == 0x11 && !is_extended && self.seat.has_third && comes_with_alt() { return; }
                 if scan == 0 { const TO_SCAN: u32 = 0; scan = unsafe { MapVirtualKeyExW(w as u32, TO_SCAN, self.seat.layout) }; }
@@ -420,10 +437,14 @@ impl Display {
                 // Programs repeat keys by themselves.
                 if key == 0 || is_down == at.is_some() || self.seat.focus.is_none() { return; }
                 match at { Some(at) => { self.seat.keys.remove(at); } None => self.seat.keys.push(key) }
-                self.tell_key(key, is_down);
-                self.tell_modifiers(false);
+                self.press_after_text(key, is_down);
             }
         }
+    }
+
+    pub fn press(&mut self, key: u32, is_down: bool) {
+        self.tell_key(key, is_down);
+        self.tell_modifiers(false);
     }
 
     pub fn tell_key(&mut self, key: u32, is_down: bool) {
