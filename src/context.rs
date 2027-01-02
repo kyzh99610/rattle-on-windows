@@ -22,6 +22,8 @@ pub struct Context {
     pub attention: AtomicU32,
     /// The thread's own data in C code. Its current value is in the thread's slot.
     pub pointer: u64,
+    /// What the program set the register `gs` to. Windows needs the real one.
+    pub second_pointer: u64,
     /// Linux sets this number to 0 and wakes whoever waits there when the thread ends.
     pub clears: u64,
     /// The thread's stack, if it freed that itself.
@@ -132,12 +134,13 @@ unsafe extern "C" {
 
 pub fn entry_address() -> u64 { rw_entry as *const () as u64 }
 
-/// The thread's slots for its `Context`, its thread pointer, and a register that a stub needs.
-static INDEXES: OnceLock<[u32; 3]> = OnceLock::new();
+const SLOTS: usize = 5;
+/// The thread's slots for its `Context`, its two pointers, and two registers that a stub needs.
+static INDEXES: OnceLock<[u32; SLOTS]> = OnceLock::new();
 
-fn indexes() -> [u32; 3] {
+fn indexes() -> [u32; SLOTS] {
     *INDEXES.get_or_init(|| {
-        [(); 3].map(|()| {
+        [(); SLOTS].map(|()| {
             let index = unsafe { TlsAlloc() };
             assert!(index < 64, "Windows gave no thread slot that a stub can reach");
             index
@@ -153,18 +156,18 @@ pub fn current() -> Option<*mut Context> { Some(unsafe { TlsGetValue(tls_index()
 /// Takes the slots that the code in a copy of a program already has in it. False, if that can't work here.
 pub fn claim(given: &Given) -> bool {
     let (mut others, mut found) = (vec![], 0);
-    while found < 3 {
+    while found < SLOTS {
         let index = unsafe { TlsAlloc() };
         if index == u32::MAX { break; }
         if given.slots.contains(&index) { found += 1; } else { others.push(index); }
     }
     for index in others { unsafe { TlsFree(index) }; }
-    found == 3 && INDEXES.set(given.slots).is_ok() && entry_address() == given.entry
+    found == SLOTS && INDEXES.set(given.slots).is_ok() && entry_address() == given.entry
 }
 
 /// A thread's registers and all else that belongs to it, for a copy of it.
-pub struct Given { registers: [u64; 17], flags: u64, pointer: u64, spare: u64, clears: u64, handler_stack: [u64; 2], name: [u8; 16], vectors: Vec<u8>, slots: [u32; 3], entry: u64 }
-pass!(Given { registers, flags, pointer, spare, clears, handler_stack, name, vectors, slots, entry });
+pub struct Given { registers: [u64; 17], flags: u64, pointer: u64, second_pointer: u64, spare: [u64; 2], clears: u64, handler_stack: [u64; 2], name: [u8; 16], vectors: Vec<u8>, slots: [u32; SLOTS], entry: u64 }
+pass!(Given { registers, flags, pointer, second_pointer, spare, clears, handler_stack, name, vectors, slots, entry });
 
 impl Given {
     /// What is different for a child, which sees 0 as the result of its call.
@@ -179,8 +182,8 @@ impl Given {
 }
 
 pub fn slots() -> Slots {
-    let [context, pointer, spare] = indexes().map(|index| 0x1480 + 8 * index);
-    Slots { context, pointer, spare }
+    let [context, pointer, second_pointer, spare, second_spare] = indexes().map(|index| 0x1480 + 8 * index);
+    Slots { context, pointer, second_pointer, spare, second_spare }
 }
 
 fn vector_layout() -> Layout {
@@ -207,7 +210,7 @@ impl Context {
         *child = Context {
             rax: 0, rsp, vectors: area, rbx: self.rbx, rcx: self.rcx, rdx: self.rdx, rsi: self.rsi, rdi: self.rdi, rbp: self.rbp,
             r8: self.r8, r9: self.r9, r10: self.r10, r11: self.r11, r12: self.r12, r13: self.r13, r14: self.r14, r15: self.r15,
-            rip: self.rip, vector_mask: self.vector_mask, flags: self.flags, pointer: self.pointer, name: self.name, ..Default::default()
+            rip: self.rip, vector_mask: self.vector_mask, flags: self.flags, pointer: self.pointer, second_pointer: self.second_pointer, name: self.name, ..Default::default()
         };
         child
     }
@@ -216,7 +219,7 @@ impl Context {
     pub fn give(&self) -> Given {
         let (vectors, size) = self.vectors();
         let (registers, vectors) = unsafe { (get(self as *const _ as u64), std::slice::from_raw_parts(vectors, size).to_vec()) };
-        Given { registers, flags: self.flags, pointer: self.pointer, spare: spare(), clears: self.clears, handler_stack: self.handler_stack, name: self.name, vectors, slots: indexes(), entry: entry_address() }
+        Given { registers, flags: self.flags, pointer: self.pointer, second_pointer: self.second_pointer, spare: spare(), clears: self.clears, handler_stack: self.handler_stack, name: self.name, vectors, slots: indexes(), entry: entry_address() }
     }
 
     /// Only for the calling thread.
@@ -227,6 +230,7 @@ impl Context {
         }
         (self.flags, self.handler_stack, self.name, self.clears) = (given.flags, given.handler_stack, given.name, given.clears);
         self.set_pointer(given.pointer);
+        self.set_second_pointer(given.second_pointer);
         set_spare(given.spare);
     }
 
@@ -250,6 +254,7 @@ impl Context {
         unsafe {
             TlsSetValue(tls_index(), context.cast());
             (*context).set_pointer((*context).pointer);
+            (*context).set_second_pointer((*context).second_pointer);
             rw_enter(context)
         }
     }
@@ -284,6 +289,12 @@ impl Context {
     pub fn set_pointer(&mut self, to: u64) {
         self.pointer = to;
         unsafe { TlsSetValue(indexes()[1], to as *mut c_void) };
+    }
+
+    /// Only for the calling thread.
+    pub fn set_second_pointer(&mut self, to: u64) {
+        self.second_pointer = to;
+        unsafe { TlsSetValue(indexes()[2], to as *mut c_void) };
     }
 
     /// Starts a thread as `clone` does, and returns its id.
@@ -386,9 +397,9 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
 
 const BREAKPOINT: u32 = 0x8000_0003;
 
-/// What a thread's stub kept of the register that it needs for itself.
-pub fn spare() -> u64 { unsafe { TlsGetValue(indexes()[2]) as u64 } }
-pub fn set_spare(to: u64) { unsafe { TlsSetValue(indexes()[2], to as *mut c_void) }; }
+/// What a thread's stub kept of the registers that it needs for itself.
+pub fn spare() -> [u64; 2] { [3, 4].map(|n| unsafe { TlsGetValue(indexes()[n]) as u64 }) }
+pub fn set_spare(to: [u64; 2]) { for (n, to) in to.into_iter().enumerate() { unsafe { TlsSetValue(indexes()[3 + n], to as *mut c_void) }; } }
 
 #[repr(C, align(16))]
 struct Registers([u8; 1232]);

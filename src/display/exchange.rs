@@ -440,7 +440,7 @@ fn start_of_dots(picture: &[u8]) -> usize {
 /// The usual kinds of such a picture as a PNG file. It isn't made any smaller.
 fn to_png(picture: &[u8]) -> Option<Vec<u8>> {
     let number = |at: usize| Some(i32::from_le_bytes(picture.get(at..at + 4)?.try_into().ok()?));
-    let (w, h, bits) = (number(4)?, number(8)?, number(14)? >> 16);
+    let (w, h, bits) = (number(4)?, number(8)?, number(14)? & 0xffff);
     if w <= 0 || h == 0 || !matches!(bits, 24 | 32) { return None; }
     let (wide, high, size) = (w as usize, h.unsigned_abs() as usize, bits as usize / 8);
     let (stride, dots) = ((wide * size).next_multiple_of(4), picture.get(start_of_dots(picture)..)?);

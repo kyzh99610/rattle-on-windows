@@ -1,8 +1,9 @@
 //! Programs that link C, such as the `rattle` command itself, keep each thread's data behind the register `fs`, and
-//! Windows forgets that register whenever it switches threads. They also make system calls in code of any shape.
+//! Windows forgets that register whenever it switches threads. A few use `gs` for more, which Windows needs for itself.
+//! They also make system calls in code of any shape.
 //!
 //! So this finds both kinds of instructions in the program's functions, and turns each into a jump to a stub that does
-//! the same with the thread pointer kept in one of the thread's Windows slots. No stub touches the stack, because such
+//! the same with the two pointers kept in the thread's Windows slots. No stub touches the stack, because such
 //! code keeps data below `rsp`, and for the same reason nothing here relies on Windows handling a fault.
 
 use iced_x86::{
@@ -14,9 +15,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 /// Where a thread's slots are, seen from `gs`.
-pub struct Slots { pub context: u32, pub pointer: u32, pub spare: u32 }
+pub struct Slots { pub context: u32, pub pointer: u32, pub second_pointer: u32, pub spare: u32, pub second_spare: u32 }
 
-/// What happens there: a system call, or an instruction that uses the thread pointer.
+/// What happens there: a system call, or an instruction that uses one of the pointers.
 pub enum What { Access(Instruction), Call }
 
 /// Bytes `at..at + length` of the program become a jump to a stub, which also does what stood before and after.
@@ -43,14 +44,14 @@ pub const STUB: usize = 128;
 
 /// Before a jump to an address that it has itself, the prefix means nothing. No compiler copies strings with it, but the
 /// bytes of "dl" in a text look like that.
-fn touches_pointer(i: &Instruction) -> bool { i.segment_prefix() == Register::FS && i.op_kinds().any(|kind| kind == OpKind::Memory) }
+fn touches_pointer(i: &Instruction) -> bool { matches!(i.segment_prefix(), Register::FS | Register::GS) && i.op_kinds().any(|kind| kind == OpKind::Memory) }
 
 fn is_movable(i: &Instruction) -> bool {
     i.flow_control() == FlowControl::Next && !touches_pointer(i) && i.mnemonic() != Mnemonic::Syscall && !i.is_invalid()
 }
 
 /// Whether the bytes could hold something for us. Most functions don't.
-fn is_worth_reading(code: &[u8]) -> bool { code.windows(2).any(|w| w[0] == 0x64 || w == [0x0f, 0x05]) }
+fn is_worth_reading(code: &[u8]) -> bool { code.windows(2).any(|w| matches!(w[0], 0x64 | 0x65) || w == [0x0f, 0x05]) }
 
 /// The instructions that can be reached from the start, in order. Assembly may have data between them.
 fn reachable(code: &[u8], start: u64) -> Vec<Instruction> {
@@ -359,21 +360,35 @@ pub fn assemble(patch: &Patch, base: u64, stub: u64, slots: &Slots, entry: u64) 
     match &patch.what {
         What::Access(old) => {
             let used: HashSet<Register> = InstructionInfoFactory::new().info(old).used_registers().iter().map(|r| r.register().full_register()).collect();
-            let free = [Register::RCX, Register::RDX, Register::RAX, Register::RSI, Register::RDI, Register::R8, Register::R9]
-                .into_iter().find(|r| !used.contains(r)).ok_or_else(|| problem("it uses too many registers".into()))?;
-            code.push(Instruction::with2(Code::Mov_rm64_r64, slot(slots.spare), free).map_err(wrap)?);
-            code.push(Instruction::with2(Code::Mov_r64_rm64, free, slot(slots.pointer)).map_err(wrap)?);
-            if old.memory_base() != Register::None {
-                let sum = MemoryOperand::with_base_index(free, old.memory_base());
-                code.push(Instruction::with2(Code::Lea_r64_m, free, sum).map_err(wrap)?);
-            }
+            let mut others = [Register::RCX, Register::RDX, Register::RAX, Register::RSI, Register::RDI, Register::R8, Register::R9].into_iter().filter(|r| !used.contains(r));
+            let mut other = || others.next().ok_or_else(|| problem("it uses too many registers".into()));
+            let free = other()?;
+            let pointer = slot(if old.segment_prefix() == Register::GS { slots.second_pointer } else { slots.pointer });
+            let (base, index) = (old.memory_base(), old.memory_index());
             let mut new = *old;
             new.set_segment_prefix(Register::None);
             new.set_memory_base(free);
-            new.set_memory_displacement64(old.memory_displacement64() as i32 as i64 as u64);
             new.set_memory_displ_size(8);
             new.set_ip(0);
-            code.push(new);
+            code.push(Instruction::with2(Code::Mov_rm64_r64, slot(slots.spare), free).map_err(wrap)?);
+            if base.is_gpr32() || index.is_gpr32() || (base == Register::None && index == Register::None && old.memory_displ_size() == 4) {
+                // The place is a sum of 32 bits, to which the pointer comes only then.
+                let sum = other()?;
+                let place = MemoryOperand::new(base, index, old.memory_index_scale(), old.memory_displacement64() as i32 as i64, 4, false, Register::None);
+                code.push(Instruction::with2(Code::Mov_rm64_r64, slot(slots.second_spare), sum).map_err(wrap)?);
+                code.push(Instruction::with2(Code::Lea_r32_m, sum.full_register32(), place).map_err(wrap)?);
+                code.push(Instruction::with2(Code::Mov_r64_rm64, free, pointer).map_err(wrap)?);
+                new.set_memory_index(sum);
+                new.set_memory_index_scale(1);
+                new.set_memory_displacement64(0);
+                code.push(new);
+                code.push(Instruction::with2(Code::Mov_r64_rm64, sum, slot(slots.second_spare)).map_err(wrap)?);
+            } else {
+                code.push(Instruction::with2(Code::Mov_r64_rm64, free, pointer).map_err(wrap)?);
+                if base != Register::None { code.push(Instruction::with2(Code::Lea_r64_m, free, MemoryOperand::with_base_index(free, base)).map_err(wrap)?); }
+                new.set_memory_displacement64(old.memory_displacement64() as i32 as i64 as u64);
+                code.push(new);
+            }
             code.push(Instruction::with2(Code::Mov_r64_rm64, free, slot(slots.spare)).map_err(wrap)?);
             code.extend(after.iter().map(move_to_base));
             if after.last().is_none_or(|i| i.flow_control() == FlowControl::Next) {
@@ -490,7 +505,7 @@ pub fn functions(file: &[u8]) -> Option<Vec<Function>> {
 mod tests {
     use super::*;
 
-    const SLOTS: Slots = Slots { context: 0x1480, pointer: 0x1488, spare: 0x1490 };
+    const SLOTS: Slots = Slots { context: 0x1480, pointer: 0x1488, second_pointer: 0x1498, spare: 0x1490, second_spare: 0x14a0 };
 
     fn read(code: &[u8]) -> Found {
         let mut found = Found::default();
@@ -554,6 +569,36 @@ mod tests {
         assert!(list.iter().all(|i| i.segment_prefix() != Register::FS));
         assert!(list.iter().any(|i| i.mnemonic() == Mnemonic::Movups && i.memory_displacement64() as i64 == -0x418));
         assert_eq!(list.last().unwrap().near_branch_target(), 0x1009);
+    }
+
+    #[test]
+    fn stubs_run_with_either_pointer_and_with_short_addresses() {
+        use crate::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let slots = crate::context::slots();
+        let data = [0u64, 11, 22, 33, 44, 55];
+        unsafe { crate::win::TlsSetValue((slots.second_pointer - 0x1480) / 8, data.as_ptr() as *mut _) };
+        unsafe { crate::win::TlsSetValue((slots.pointer - 0x1480) / 8, data[1..].as_ptr() as *mut _) };
+        let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as u64;
+        let run = |code: &[u8], rcx: u64, rdx: u64| -> u64 {
+            let mut all = code.to_vec();
+            all.push(0xc3);
+            let found = read(&all);
+            let stub = memory + 1024;
+            let bytes = assemble(&found.patches[0], memory.wrapping_sub(0x1000), stub, &slots, 0).unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(all.as_ptr(), memory as *mut u8, all.len());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub as *mut u8, bytes.len());
+                std::mem::transmute::<u64, extern "win64" fn(u64, u64) -> u64>(stub)(rcx, rdx)
+            }
+        };
+        // mov rax, gs:[rcx]; mov rax, fs:[rcx]
+        assert_eq!((run(&[0x65, 0x48, 0x8b, 0x01], 8, 0), run(&[0x64, 0x48, 0x8b, 0x01], 8, 0)), (11, 22));
+        // mov rax, gs:[ecx], where only the lower half counts
+        assert_eq!(run(&[0x65, 0x67, 0x48, 0x8b, 0x01], 7 << 32 | 16, 0), 22);
+        // mov rax, gs:[ecx + edx*8 + 8], whose sum goes around
+        assert_eq!(run(&[0x65, 0x67, 0x48, 0x8b, 0x44, 0xd1, 0x08], 0xffff_fff8, 3), 33);
+        // mov rax, gs:[rcx + rdx*8 - 8]; mov rax, gs:[abs 32]
+        assert_eq!((run(&[0x65, 0x48, 0x8b, 0x44, 0xd1, 0xf8], 16, 3), run(&[0x65, 0x48, 0x8b, 0x04, 0x25, 32, 0, 0, 0], 0, 0)), (44, 44));
     }
 
     #[test]

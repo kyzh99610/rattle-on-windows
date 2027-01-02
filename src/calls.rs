@@ -30,7 +30,8 @@ unsafe extern "C" fn rw_syscall(context: *mut Context) {
 /// Returns false if the call has to start again.
 unsafe fn one_call(c: &mut Context) -> bool {
     let (call, args) = (c.rax, [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9]);
-    if call == 158 && matches!(args[0], 0x1002) { c.set_pointer(args[1]); }
+    if call == 158 && args[0] == 0x1002 { c.set_pointer(args[1]); }
+    if call == 158 && args[0] == 0x1001 { c.set_second_pointer(args[1]); }
     if call == 218 { c.clears = args[0]; }
     // A thread can't lose the stack that it still runs on, so that waits until it ends.
     if call == 11 && (args[0]..args[0].saturating_add(args[1])).contains(&c.rsp) {
@@ -95,6 +96,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             24 => { SwitchToThread(); 0 }
             25 => memory::remap(a, b, d, e & 1 != 0),
             26 => memory::sync(a, b),
+            27 => memory::is_there(a, b, d),
             28 => memory::advise(a, b, d),
             32 => files::copy_from(a, 0, false),
             33 => files::copy_to(a, b, false),
@@ -197,8 +199,9 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             146 | 147 if matches!(a, 1 | 2) => if call == 146 { 99 } else { 1 },
             146 | 147 => if matches!(a, 0 | 3 | 5) { 0 } else { -22 },
             157 => own_settings(c, a, b, d),
-            158 if a == 0x1002 => 0,
+            158 if matches!(a, 0x1001 | 0x1002) => 0,
             158 if a == 0x1003 => { put(b, c.pointer); 0 }
+            158 if a == 0x1004 => { put(b, c.second_pointer); 0 }
             162 => 0,
             187 | 221 | 277 => if files::find(a).is_some() { 0 } else { -9 },
             186 | 218 => thread() as i64,
@@ -270,6 +273,7 @@ unsafe fn answer(c: &mut Context, call: u64, [a, b, d, e, f, g]: [u64; 6]) -> i6
             327 if e as i64 == -1 => files::read_parts(a, b, d),
             327 => files::parts_at(a, b, d, e, files::read_at),
             328 if e as i64 == -1 => files::write_parts(a, b, d),
+            324 => order_memory(a),
             328 => files::parts_at(a, b, d, e, files::write_at),
             332 => files::statx(a, b, d, f),
             436 => files::close_range(a, b, d),
@@ -435,8 +439,56 @@ unsafe fn futex(word: u64, operation: u64, value: u32, timeout: u64, realtime: b
             // Instead of moving waiting threads to another word, this wakes them. They all look again what they waited for.
             REQUEUE => { WakeByAddressAll(word as *const u32); 0 }
             WAKE | WAKE_BITSET => { for _ in 0..value { WakeByAddressSingle(word as *const u32); } 0 }
+            6 | 8 | 13 => take_lock(&*(word as *const AtomicU32), operation == 8, if timeout == 0 { None } else { until(timeout, operation == 6 || realtime) }, is_shared),
+            7 => {
+                let (word, own) = (&*(word as *const AtomicU32), thread());
+                if word.load(SeqCst) & LOCK_OWNER != own { return -1; }
+                word.store(0, SeqCst);
+                WakeByAddressSingle(word.as_ptr());
+                0
+            }
             _ => -38,
         }
+    }
+}
+
+const LOCK_OWNER: u32 = 0x3fff_ffff;
+
+/// Takes a lock that says who has it. Linux also lends its owner the importance of those who wait, which Windows does by
+/// itself for threads that don't get to run.
+fn take_lock(word: &AtomicU32, only_tries: bool, limit: Option<u32>, is_shared: bool) -> i64 {
+    const WAITERS: u32 = 1 << 31;
+    let (own, end) = (thread(), limit.map(|ms| Instant::now() + Duration::from_millis(ms as u64)));
+    let mut others = 0;
+    loop {
+        let now = word.load(SeqCst);
+        if now & LOCK_OWNER == 0 {
+            if word.compare_exchange(now, now & WAITERS | others | own, SeqCst, SeqCst).is_ok() { return 0; }
+            continue;
+        }
+        if now & LOCK_OWNER == own { return -35; }
+        if only_tries { return -11; }
+        // Whoever has it then knows that it has to tell us.
+        if now & WAITERS == 0 { let _ = word.compare_exchange(now, now | WAITERS, SeqCst, SeqCst); continue; }
+        // And there may be more like us.
+        others = WAITERS;
+        let left = end.map(|end| end.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as u32);
+        if left == Some(0) { return -110; }
+        if is_shared { unsafe { wait_for_others(word.as_ptr(), now, left) }; }
+        else if let Some(_waits) = signals::waiting_at(word.as_ptr()) { unsafe { WaitOnAddress(word.as_ptr(), &now, 4, left.unwrap_or(u32::MAX)) }; }
+        if signals::interrupts() { return RESTARTS; }
+    }
+}
+
+/// `membarrier`: all other threads of the process see what this one wrote before, and the other way round. Windows has the
+/// same.
+fn order_memory(what: u64) -> i64 {
+    const KNOWN: u64 = 0x7f;
+    match what {
+        0 => KNOWN as i64,
+        1 | 2 | 8 | 32 => { unsafe { FlushProcessWriteBuffers() }; 0 }
+        4 | 16 | 64 => 0,
+        _ => -22,
     }
 }
 

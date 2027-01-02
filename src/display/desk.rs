@@ -114,7 +114,7 @@ unsafe extern "system" {
     pub fn MonitorFromWindow(w: Window, or: u32) -> Handle;
     pub fn MonitorFromPoint(at: Point, or: u32) -> Handle;
     pub fn GetMonitorInfoW(monitor: Handle, to: *mut Monitor) -> i32;
-    pub fn EnumDisplayMonitors(dc: Handle, clip: *const Edges, run: unsafe extern "system" fn(Handle, Handle, *mut Edges, *mut Vec<Handle>) -> i32, with: *mut Vec<Handle>) -> i32;
+    pub fn EnumDisplayMonitors(dc: Handle, clip: *const Edges, run: unsafe extern "system" fn(Handle, Handle, *mut Edges, *mut c_void) -> i32, with: *mut c_void) -> i32;
     pub fn EnumDisplaySettingsW(name: *const u16, which: u32, to: *mut Mode) -> i32;
     pub fn GetDpiForWindow(w: Window) -> u32;
     pub fn SetThreadDpiAwarenessContext(how: isize) -> isize;
@@ -207,4 +207,3 @@ unsafe extern "system" {
     pub fn SetThreadExecutionState(what: u32) -> u32;
 }
 
-pub fn wide(text: &str) -> Vec<u16> { text.encode_utf16().filter(|&c| c != 0).chain([0]).collect() }

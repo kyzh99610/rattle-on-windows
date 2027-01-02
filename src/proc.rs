@@ -289,6 +289,7 @@ fn about_computer(name: &str) -> Option<String> {
         "/proc/sys/net/core/somaxconn" => "4096\n".into(),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => format!("0-{}\n", all - 1),
         "/sys/kernel/mm/transparent_hugepage/enabled" => "always madvise [never]\n".into(),
+        "/etc/machine-id" => own_id("machine") + "\n",
         "/etc/resolv.conf" => name_servers(&adapters()).iter().map(|server| format!("nameserver {server}\n")).collect(),
         "/etc/hosts" => {
             let own = std::env::var("SystemRoot").ok().and_then(|root| std::fs::read(format!("{root}\\System32\\drivers\\etc\\hosts")).ok());
@@ -296,6 +297,18 @@ fn about_computer(name: &str) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A number that only this computer has, and always the same. It's made from the one that Windows gave the computer, which
+/// nobody can tell from it.
+fn own_id(purpose: &str) -> String {
+    const LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const IS_TEXT: u32 = 2;
+    let (mut value, mut size) = ([0u16; 64], 128);
+    unsafe { RegGetValueW(LOCAL_MACHINE, wide(r"SOFTWARE\Microsoft\Cryptography").as_ptr(), wide("MachineGuid").as_ptr(), IS_TEXT, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut size) };
+    let all = format!("rattle-win {purpose} {} {}", computer(), String::from_utf16_lossy(&value));
+    let [a, b] = crate::known::mix(all.as_bytes(), [0; 2]);
+    format!("{a:016x}{b:016x}")
 }
 
 fn new_id() -> String {
@@ -368,6 +381,7 @@ mod tests {
         assert_eq!(read("/proc/cpuinfo").matches("processor\t: ").count(), processors());
         assert_eq!(read("/proc/stat").lines().filter(|l| l.starts_with("cpu")).count(), processors() + 1);
         assert_eq!(read("/proc/sys/kernel/random/uuid").trim().len(), 36);
+        assert!(read("/etc/machine-id").len() == 33 && read("/etc/machine-id") == read("/etc/machine-id"));
         assert_eq!(read(&format!("/proc/{}/comm", family::number())), read("/proc/self/comm"));
         assert!(read("/proc/mounts").contains("C: /c ntfs"));
     }

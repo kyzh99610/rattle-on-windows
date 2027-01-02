@@ -3,7 +3,7 @@
 //! without passing open files on.
 
 use crate::calls::{get, put};
-use crate::display;
+use crate::display::{self, older};
 use crate::events::{self, AGAIN, EINVAL, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::files::{self, Open, Parcel, Receiver, What};
 use crate::pipes::{self, About, BUFFER, Got, Kind, Mail, Message, Paired, Who};
@@ -187,6 +187,7 @@ impl Local {
                 self.moves();
                 return 0;
             }
+            Err(error) if older::is_at(name) => match older::start().then(|| older::wait(|| find(name, self.kind).ok())).flatten() { Some(post) => post, None => return error },
             Err(error) => return error,
         };
         if self.kind == Kind::Datagram {
@@ -208,6 +209,7 @@ impl Local {
                 let Some(keeper) = pipes::keeper(&post, OWNER) else { return REFUSED };
                 let own = About { who: pipes::who(), name: self.name() };
                 let (mine, its) = pipes::pair_of(self.kind, [own, About { who, name: name.to_vec() }]);
+                if older::is_at(name) { older::use_it(); }
                 let its = files::new_open(What::Object(Box::new(its)), 2);
                 let parcel = match Parcel::pack(&[its], keeper) { Ok(parcel) => parcel, Err(_) => return REFUSED };
                 let mut state = post.lock();

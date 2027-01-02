@@ -6,6 +6,7 @@ use std::ffi::c_void;
 pub type Handle = isize;
 pub const INVALID: Handle = -1;
 pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
@@ -169,6 +170,7 @@ unsafe extern "system" {
     pub fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
     pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     pub fn GetProcessTimes(h: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    pub fn FlushProcessWriteBuffers();
     pub fn GetCurrentProcessorNumber() -> u32;
     pub fn GetTickCount64() -> u64;
     pub fn GetLogicalDrives() -> u32;
@@ -255,3 +257,11 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn GetAdaptersAddresses(family: u32, flags: u32, zero: *const c_void, to: *mut c_void, size: *mut u32) -> u32;
 }
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn RegGetValueW(key: isize, path: *const u16, name: *const u16, flags: u32, kind: *mut u32, to: *mut c_void, size: *mut u32) -> i32;
+}
+
+/// A text as Windows wants it.
+pub fn wide(text: &str) -> Vec<u16> { text.encode_utf16().filter(|&c| c != 0).chain([0]).collect() }

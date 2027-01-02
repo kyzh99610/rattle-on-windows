@@ -1,6 +1,7 @@
 //! Pipes, and pairs of connected sockets. Only programs that run here ever have the other end, so these can follow
 //! Linux to the byte: how much fits, which writes stay whole, and what one end hears once the other is gone.
 
+use crate::display::older;
 use crate::events::{self, AGAIN, EBADF, EINVAL, EPIPE, ERR, HUP, IN, OUT, Object, RDHUP, Turn, when};
 use crate::signals::{self, RESTARTS};
 use crate::files::{Open, Parcel, Receiver};
@@ -554,7 +555,9 @@ impl Paired {
 
     /// The same side of it in another process.
     pub fn open(id: u64, side: usize, kind: u8) -> Option<Paired> {
-        Some(Paired { both: Shared::open(id)?, side, kind: [Kind::Stream, Kind::Datagram, Kind::Sequence].into_iter().find(|&k| k as u8 == kind)? })
+        let new = Paired { both: Shared::open(id)?, side, kind: [Kind::Stream, Kind::Datagram, Kind::Sequence].into_iter().find(|&k| k as u8 == kind)? };
+        if older::is_at(&new.about(false).name) { older::use_it(); }
+        Some(new)
     }
 
     pub fn about(&self, is_own: bool) -> About { self.both.lock().about[if is_own { self.side } else { 1 - self.side }].clone() }

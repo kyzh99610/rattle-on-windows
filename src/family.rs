@@ -768,6 +768,7 @@ pub fn variables() -> Vec<Vec<u8>> {
         text.extend(own.map(String::from));
         if of("TERM").is_none() { text.push("TERM=xterm-256color".into()); }
         if of("WAYLAND_DISPLAY").is_none() && of("XDG_RUNTIME_DIR").is_none() && display::is_possible() { text.extend([format!("XDG_RUNTIME_DIR={}", display::FOLDER), format!("WAYLAND_DISPLAY={}", display::SOCKET)]); }
+        if of("DISPLAY").is_none() { text.push(format!("DISPLAY={}", display::older::DISPLAY)); }
         return text.into_iter().map(String::into_bytes).collect();
     }
     for (name, value) in [("HOME", of("USERPROFILE").map(|home| files::linux_name(&home))), ("USER", of("USERNAME")), ("TERM", Some("xterm-256color".into()))] {

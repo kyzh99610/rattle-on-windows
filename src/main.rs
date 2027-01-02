@@ -43,6 +43,7 @@ pub static STACK_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| s
 fn main() {
     family::born();
     tree::start();
+    display::older::keep();
     let args: Vec<String> = std::env::args().collect();
     let (name, outcome) = if let Some(program) = bundle::own() {
         (args[0].clone(), run(program, args.iter().map(|a| a.clone().into_bytes()).collect()).map(|()| 0))

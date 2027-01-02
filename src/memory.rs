@@ -651,6 +651,28 @@ pub fn remap(at: u64, old: u64, new: u64, may_move: bool) -> i64 {
     to as i64
 }
 
+/// `mincore`: programs ask it whether an address is good at all. Windows doesn't tell which memory is on the disk.
+pub fn is_there(at: u64, size: u64, to: u64) -> i64 {
+    if at % PAGE != 0 { return EINVAL; }
+    let Some(size) = pages(size) else { return if size == 0 { 0 } else { ENOMEM } };
+    let Some(end) = at.checked_add(size) else { return ENOMEM };
+    let mut next = at;
+    while next < end {
+        let mut info = MemoryInfo::default();
+        if unsafe { VirtualQuery(next as *const _, &mut info, size_of::<MemoryInfo>()) } == 0 || info.state == MEM_FREE { return ENOMEM; }
+        let to = (info.at + info.size).min(end);
+        // What is only reserved is free as far as the program knows, unless it took it without any rights.
+        if info.state == MEM_RESERVE {
+            let arena = ARENA.lock().unwrap();
+            let Some(parts) = arena.parts(next, to - next) else { return ENOMEM };
+            if !parts.into_iter().all(|(at, size)| arena.is_used(at, size)) { return ENOMEM; }
+        }
+        next = to;
+    }
+    unsafe { std::ptr::write_bytes(to as *mut u8, 1, (size / PAGE) as usize) };
+    0
+}
+
 pub fn advise(at: u64, size: u64, advice: u64) -> i64 {
     const DONTNEED: u64 = 4;
     if advice != DONTNEED { return 0; }

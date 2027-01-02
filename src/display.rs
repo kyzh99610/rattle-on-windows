@@ -8,6 +8,7 @@
 mod desk;
 mod exchange;
 mod keys;
+pub mod older;
 mod picture;
 mod seat;
 mod surface;
@@ -531,9 +532,9 @@ impl Display {
     // Screens
 
     fn find_screens(&mut self) {
-        unsafe extern "system" fn note(monitor: Handle, _dc: Handle, _at: *mut Edges, all: *mut Vec<Handle>) -> i32 { unsafe { (*all).push(monitor) }; 1 }
-        let (mut all, mut cursor) = (vec![], Point::default());
-        unsafe { EnumDisplayMonitors(0, std::ptr::null(), note, &mut all); GetCursorPos(&mut cursor); }
+        unsafe extern "system" fn note(monitor: Handle, _dc: Handle, _at: *mut Edges, all: *mut std::ffi::c_void) -> i32 { unsafe { (*all.cast::<Vec<Handle>>()).push(monitor) }; 1 }
+        let (mut all, mut cursor) = (Vec::<Handle>::new(), Point::default());
+        unsafe { EnumDisplayMonitors(0, std::ptr::null(), note, (&raw mut all).cast()); GetCursorPos(&mut cursor); }
         let first = unsafe { MonitorFromPoint(cursor, 1) };
         self.screens = all.into_iter().map(|handle| {
             let mut info = Monitor { size: size_of::<Monitor>() as u32, all: Edges::default(), work: Edges::default(), flags: 0, name: [0; 32] };
@@ -597,8 +598,6 @@ fn ask_for_attention(window: Window) {
 
 /// Whether the user chose dark windows.
 fn likes_dark() -> bool {
-    #[link(name = "advapi32")]
-    unsafe extern "system" { fn RegGetValueW(key: isize, path: *const u16, name: *const u16, flags: u32, kind: *mut u32, to: *mut std::ffi::c_void, size: *mut u32) -> i32; }
     const CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const IS_NUMBER: u32 = 0x10;
     let (mut value, mut size) = (1u32, 4);

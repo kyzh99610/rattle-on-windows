@@ -23,7 +23,7 @@ pub struct Key([u64; 2]);
 
 /// Two numbers for some bytes. That's xxHash's way to mix them, which is made to be fast, and not against somebody who
 /// wants two texts with the same numbers.
-fn mix(bytes: &[u8], start: [u64; 2]) -> [u64; 2] {
+pub fn mix(bytes: &[u8], start: [u64; 2]) -> [u64; 2] {
     const P: [u64; 3] = [0x9e37_79b1_85eb_ca87, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
     let step = |lane: u64, word: u64| lane.wrapping_add(word.wrapping_mul(P[1])).rotate_left(31).wrapping_mul(P[0]);
     let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
@@ -58,7 +58,7 @@ impl Key {
         // The tables of sections say where the code is.
         let sections = usize::try_from(u64::from_le_bytes(file.get(0x28..0x30)?.try_into().unwrap())).ok()?;
         let slots = context::slots();
-        let facts: Vec<u8> = facts.iter().copied().chain([slots.context, slots.pointer, slots.spare].map(u64::from)).flat_map(u64::to_le_bytes).collect();
+        let facts: Vec<u8> = facts.iter().copied().chain([slots.context, slots.pointer, slots.second_pointer, slots.spare, slots.second_spare].map(u64::from)).flat_map(u64::to_le_bytes).collect();
         let parts = [&facts[..], &file[..file.len().min(4096)], file.get(sections..(sections + (64 << 10)).min(file.len())).unwrap_or_default()];
         Some(Key(parts.iter().chain(code).fold(own_build(), |now, part| mix(part, now))))
     }

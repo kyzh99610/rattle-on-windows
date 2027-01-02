@@ -531,7 +531,7 @@ pub unsafe fn wait_for(set: u64, info: u64, end: Option<Instant>) -> i64 {
 
 // Running a handler
 
-const FRAME: u64 = 8 + 304 + 128 + 48;
+const FRAME: u64 = 8 + 304 + 128 + 56;
 const INFO_IN_FRAME: u64 = 8 + 304;
 const OWN_PART: u64 = INFO_IN_FRAME + 128;
 /// Parts of a `ucontext_t`.
@@ -642,7 +642,8 @@ unsafe fn enter(c: &mut Context, thread: &Thread, info: &Info, fault: Option<&Fa
         put(about + REGISTERS + 192, [0u64; 8]);
         put(about + MASK, c.old_mask.take().unwrap_or(thread.mask()));
         info.write(frame + INFO_IN_FRAME);
-        put(frame + OWN_PART, [MARK, rip, shown, again, context::spare(), frame]);
+        let [spare, second_spare] = context::spare();
+        put(frame + OWN_PART, [MARK, rip, shown, again, spare, second_spare, frame]);
         // A handler starts with the settings for numbers that a program starts with.
         std::ptr::write_bytes(vectors.add(512), 0, 64);
         vectors.add(24).cast::<u32>().write(0x1f80);
@@ -672,9 +673,9 @@ pub unsafe fn leave_handler(c: &mut Context) -> bool {
         let [at, flags, size] = get::<[u64; 3]>(about + 16);
         if !c.is_on_handler_stack() { c.handler_stack = if flags & 2 != 0 { [0; 2] } else { [at, size] }; }
         if let Some(thread) = me() { thread.set_mask(get(about + MASK)); }
-        let [mark, rip, shown, again, spare, frame] = get::<[u64; 6]>(about - 8 + OWN_PART);
+        let [mark, rip, shown, again, spare, second_spare, frame] = get::<[u64; 7]>(about - 8 + OWN_PART);
         if mark != MARK || frame != about - 8 { return false; }
-        context::set_spare(spare);
+        context::set_spare([spare, second_spare]);
         // A handler can send the thread somewhere else, and then the call is over.
         if c.rip != shown { return false; }
         c.rip = rip;
