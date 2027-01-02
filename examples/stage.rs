@@ -16,7 +16,8 @@
 //! copy TEXT, clipboard     fills the clipboard, and says what is in it
 //! ```
 //!
-//! With `--apart`, they have a clipboard of their own, but Windows doesn't draw them.
+//! With `--apart`, they have a clipboard of their own, but Windows doesn't draw them. With `--seen`, they are on the
+//! user's desktop after all, which shows what they really look like.
 
 #![allow(non_snake_case)]
 use std::ffi::c_void;
@@ -33,6 +34,7 @@ type H = isize;
 unsafe extern "system" {
     fn CreateDesktopW(name: *const u16, a: *const u16, b: *const c_void, flags: u32, access: u32, c: *const c_void) -> H;
     fn SetThreadDesktop(d: H) -> i32;
+    fn GetThreadDesktop(thread: u32) -> H;
     fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, a: *const c_void) -> H;
     fn SetProcessWindowStation(station: H) -> i32;
     fn GetUserObjectInformationW(of: H, what: i32, to: *mut c_void, size: u32, needed: *mut u32) -> i32;
@@ -60,6 +62,9 @@ unsafe extern "system" {
     fn VkKeyScanW(c: u16) -> i16;
     fn SetThreadDpiAwarenessContext(how: isize) -> isize;
 }
+#[link(name = "dwmapi")]
+unsafe extern "system" { fn DwmGetWindowAttribute(w: H, which: u32, to: *mut Edges, size: u32) -> i32; }
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(dc: H) -> H;
@@ -72,6 +77,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CreateProcessW(name: *const u16, line: *mut u16, a: *const c_void, b: *const c_void, inherits: i32, flags: u32, env: *const c_void, folder: *const u16, startup: *const Startup, to: *mut Started) -> i32;
     fn GetStdHandle(which: u32) -> H;
+    fn GetCurrentThreadId() -> u32;
     fn GlobalAlloc(flags: u32, size: usize) -> H;
     fn GlobalLock(h: H) -> *mut u16;
     fn GlobalUnlock(h: H) -> i32;
@@ -129,11 +135,15 @@ impl Stage {
             let old = SelectObject(dc, bitmap);
             // What is drawn with its own alpha only comes along if Windows is asked for everything.
             let is_layer = GetWindowLongPtrW(w, -20) & 0x8_0000 != 0;
-            let done = PrintWindow(w, dc, if is_layer { 2 } else { 0 });
+            let done = PrintWindow(w, dc, if is_layer || std::env::args().any(|a| a == "--seen") { 2 } else { 0 });
             let dots = std::slice::from_raw_parts(bits, (wide * high * 4) as usize);
+            // Around a window of the user's desktop is an edge that nobody sees.
+            let (mut seen, edges) = (Edges::default(), 9);
+            if DwmGetWindowAttribute(w, edges, &mut seen, 16) < 0 || seen.right <= seen.left { seen = Edges { left: r.left, top: r.top, right: r.left + wide, bottom: r.top + high }; }
+            let (from, to) = ([seen.left - r.left, seen.top - r.top].map(|n| n.max(0) as usize), [(seen.right - r.left).min(wide), (seen.bottom - r.top).min(high)].map(|n| n as usize));
             let mut bytes = b"BM".to_vec();
-            for n in [54 + dots.len() as u32, 0, 54, 40, wide as u32, -high as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] { bytes.extend(n.to_le_bytes()); }
-            bytes.extend(dots);
+            for n in [(54 + (to[0] - from[0]) * (to[1] - from[1]) * 4) as u32, 0, 54, 40, (to[0] - from[0]) as u32, (from[1] as i32 - to[1] as i32) as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] { bytes.extend(n.to_le_bytes()); }
+            for line in dots.chunks_exact(wide as usize * 4).take(to[1]).skip(from[1]) { bytes.extend(&line[from[0] * 4..to[0] * 4]); }
             std::fs::write(file, bytes).unwrap();
             // Only what the program draws counts, without the frame around it.
             let (mut inner, mut at) = (Edges::default(), [0i32; 2]);
@@ -181,9 +191,10 @@ fn main() {
         name = format!("{station}\\{name}");
     }
     let own = wide(name.rsplit('\\').next().unwrap());
-    let name = wide(&name);
-    let desktop = unsafe { CreateDesktopW(own.as_ptr(), null(), null(), 0, 0x1000_01ff, null()) };
-    assert!(desktop != 0 && unsafe { SetThreadDesktop(desktop) } != 0, "no desktop: {}", std::io::Error::last_os_error());
+    let is_seen = std::env::args().any(|a| a == "--seen");
+    let name = wide(if is_seen { "winsta0\\default" } else { &name });
+    let desktop = unsafe { if is_seen { GetThreadDesktop(GetCurrentThreadId()) } else { CreateDesktopW(own.as_ptr(), null(), null(), 0, 0x1000_01ff, null()) } };
+    assert!(desktop != 0 && (is_seen || unsafe { SetThreadDesktop(desktop) } != 0), "no desktop: {}", std::io::Error::last_os_error());
     // Whatever happens to this program, nothing that it started stays behind.
     const LIMITS: i32 = 9;
     const ENDS_WITH_US: u64 = 0x2000;

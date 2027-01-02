@@ -26,7 +26,7 @@ shows() {
   if [ "${colours:-0}" -ge "$2" ]; then echo "the picture of $1: fine"; else echo "the picture of $1: wrong, as it has ${colours:-no} colours"; fi
 }
 
-# A terminal: the keyboard, pasting, and another size, which the shell hears of.
+# A terminal: the keyboard, pasting, copying, and another size, which the shell hears of.
 foot() {
   { run foot; echo "until foot 30
 wait 1000
@@ -37,6 +37,10 @@ copy echo pasted > /tmp/pasted
 press 42 29 47
 key 0x1c
 wait 500
+type printf '\\033]52;c;Y29waWVk\\007'
+key 0x1c
+wait 500
+clipboard
 type stty size > /tmp/small
 key 0x1c
 wait 500
@@ -45,7 +49,9 @@ wait 1000
 type stty size > /tmp/large; [ \$(cut -d' ' -f2 /tmp/large) -gt \$(cut -d' ' -f2 /tmp/small) ] && echo larger > /tmp/size; exit 0
 key 0x1c
 ended 10"; } | "$stage" --apart > windows/foot.txt 2>&1
-  says "typing into a terminal" keys 42; says "pasting" pasted pasted; says "another size" size larger; ends foot
+  says "typing into a terminal" keys 42; says "pasting" pasted pasted
+  grep -q '^clipboard has "copied"' windows/foot.txt && echo "copying: fine" || echo "copying: wrong"
+  says "another size" size larger; ends foot
 }
 
 # An older program, which needs an X11 server. The bridge starts that by itself.
@@ -85,8 +91,11 @@ sound() {
   (RATTLE_WIN_SOUND=windows/sound.wav linux /tmp/sound >> windows/sound.txt 2>&1 && echo "sound into a file: fine" || echo "sound into a file: wrong") &
   (linux env SILENT=1 /tmp/sound > windows/speaker.txt 2>&1 && echo "sound for the loudspeakers: fine" || echo "sound for the loudspeakers: wrong") &
   wait
+  # A second of it is cut off soon after it began. How soon depends on the clock, but without the cut it would be 3 s.
+  local long=$(node "$(cygpath -m "$here")/heard.mjs" windows/sound.wav | sed 's/.*Hz, \(.*\) s/\1/')
+  case $long in 2.[2-5]) echo "how long it is: fine" ;; *) echo "how long it is: wrong, as it is $long s" ;; esac
   # Half the volume is an eighth of the numbers, as PulseAudio counts like the ear.
-  hears "what is heard" windows/sound.wav "2 channels, 48000 Hz, 2.3 s
+  hears "what is heard" windows/sound.wav "2 channels, 48000 Hz, $long s
 channel 0 from 0.1 to 0.4: 0.500 loud, 500 Hz
 channel 1 from 0.1 to 0.4: 0.500 loud, 500 Hz
 channel 0 from 1 to 1.4: 0.063 loud, 500 Hz

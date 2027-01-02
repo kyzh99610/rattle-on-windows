@@ -170,7 +170,10 @@ pub fn me() -> Option<&'static Thread> {
 pub fn join(number: u32, id: u32, handle: Handle, mask: u64, context: *mut Context) {
     let thread = Arc::new(Thread { number, id, handle, context: context as u64, mask: mask.into(), queue: Queue::new(), waits: 0.into() });
     unsafe { (*context).thread = Arc::as_ptr(&thread) as u64 };
-    THREADS.lock().unwrap().push(thread);
+    let mut all = THREADS.lock().unwrap();
+    all.push(thread.clone());
+    // One that came before the program had its first thread still waits for somebody to take it.
+    if PROCESS.set.load(SeqCst) & !thread.mask() != 0 { thread.attention().store(1, SeqCst); }
 }
 
 pub fn leave(thread: u64) {

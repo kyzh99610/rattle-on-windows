@@ -20,12 +20,14 @@ function run(name) {
   return new Promise(done => {
     const child = spawn(exe, args, {cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true}), out = [], errors = []
     let hangs = false
-    const timer = setTimeout(() => { hangs = true; child.kill('SIGKILL') }, limit)
+    // One that it started may still run and have these open, and then nobody would say that they're closed.
+    const timer = setTimeout(() => { hangs = true; child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy() }, limit)
     child.stdout.on('data', d => out.push(d))
     child.stderr.on('data', d => errors.push(d))
     child.on('close', async (code, signal) => {
       clearTimeout(timer)
-      await remove(cwd)
+      // It can't be deleted while one of them runs in there.
+      await remove(cwd).catch(error => { if (!hangs) throw error })
       // A shell says it this way, too.
       const end = hangs ? 'hangs' : `ends with ${code ?? 128 + os.constants.signals[signal]}`
       done({text: Buffer.concat(out).toString('utf8') + end + '\n', errors: Buffer.concat(errors).toString('utf8')})

@@ -16,9 +16,10 @@ Both runs are real, and their output is shortened. In the second one the compile
 - **Call C, C++ and Rust.** Even the whole SQLite database fits into a Rattle program.
 - **Start other programs** from a proved one, Windows' and Linux'.
 - **Run ordinary Linux programs**, with the packages of Alpine Linux or Ubuntu: Python, GCC, Node.js, tmux, PostgreSQL and many more.
+- **Use Linux programs with windows**, such as Firefox and GIMP, as ordinary windows on your desktop, with sound.
 - **Check proofs on GitHub** with a ready-made action. A small crate takes 25 seconds.
 
-[Try it](#try-it) · [C, C++ and Rust](#call-c-c-and-rust) · [Linux programs](#run-other-linux-programs) · [GitHub action](#check-proofs-on-github) · [Commands](#commands) · [How it works](#how-it-works) · [What we tested](#what-we-tested) · [What it doesn't do](#what-it-doesnt-do)
+[Try it](#try-it) · [C, C++ and Rust](#call-c-c-and-rust) · [Linux programs](#run-other-linux-programs) · [Windows and sound](#linux-programs-with-windows) · [GitHub action](#check-proofs-on-github) · [Commands](#commands) · [How it works](#how-it-works) · [What we tested](#what-we-tested) · [What it doesn't do](#what-it-doesnt-do)
 
 ## Try it
 
@@ -122,6 +123,26 @@ Programs that are static bring all their libraries along, and need no Linux syst
 
 WSL runs a real Linux, and this doesn't. So [some things are missing](#what-it-doesnt-do).
 
+## Linux programs with windows
+
+![Two Linux programs on Windows: Firefox shows this project's page on GitHub, and in front of it GIMP has the picture of the reading corner open](docs/windows.jpg)
+
+These are Firefox and GIMP from Alpine Linux, running on Windows 11. Each of their windows is one of Windows' own, and there is no X server to install. After `setup alpine`, this is all it takes:
+
+```powershell
+.\rattle-win alpine apk add firefox font-dejavu libpulse
+.\rattle-win alpine firefox
+```
+
+In an empty Alpine, that installed 161 packages in 11 seconds. They take 700 MB.
+
+- **What works:** the keyboard with your layout, the mouse, copy and paste with Windows programs in both directions, dropping files into a window, and sharp text on screens with a high resolution.
+- **Sound** goes to the loudspeakers that Windows uses. Programs find it through PulseAudio's library, `libpulse`. Those that only know ALSA need `apk add alsa-plugins-pulse`. Nothing can record: there is no microphone.
+- **Older programs** that only know X11 need `apk add xwayland xwayland-satellite mesa-egl` once. After that, they start like all others. Ubuntu has no package of `xwayland-satellite`, so there they don't work.
+- **The graphics card isn't used.** Your processor draws everything. That's fine for programs like these, but not for 3D games.
+
+We tried Firefox, GIMP, mpv, the editor Mousepad, the terminals foot and xterm, and the calculators of GNOME and KDE in Alpine. In Ubuntu, mpv needs the option `--gpu-sw`. Ubuntu's Firefox is a snap, which doesn't work here.
+
 ## Check proofs on GitHub
 
 Rattle's compiler takes four to six hours to build on 12 cores. GitHub's free runners have 4, and stop a job after six hours. With the action in this repository, a small crate was checked there after 25 seconds, download included. To check every push and pull request, put this in `.github/workflows/proofs.yml`:
@@ -213,16 +234,23 @@ Programs with shared libraries are put together by a part of the Linux system, `
 
 </details>
 
-Set `RATTLE_WIN_TRACE=1` to print each system call.
+<details>
+<summary>Windows and sound</summary>
+
+A Linux program shows a window by drawing into shared memory and telling a display server about it, in a protocol called Wayland. Here that server is a thread in the program itself, which shows the picture in a window of Windows. Sound goes the same way: the program talks to a PulseAudio server, which is another thread in it and hands the sound to Windows.
+
+</details>
+
+Set `RATTLE_WIN_TRACE=1` to print each system call. With `2` it also prints when each one begins, which shows the one that never ends. With `main` it prints only those of each program's first thread.
 
 ## What we tested
 
-After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD with PCIe 5.0 and Windows 11 Pro. With a slower drive, what reads or writes many files, such as the first run, can take some seconds more. You don't need one like it, and graphics cards play no part.
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, types into windows of three programs and listens to what two play, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD with PCIe 5.0 and Windows 11 Pro. With a slower drive, what reads or writes many files, such as the first run, can take some seconds more. You don't need one like it, and graphics cards play no part.
 
 | Compared with Linux, or with what Rattle expects | Result |
 |---|---|
 | 280 random sequences of system calls, after every change | All 56,000 answers the same |
-| 15 C and C++ programs with two C libraries, and a script of BusyBox's shell, after every change | Every line the same |
+| 18 C and C++ programs with two C libraries, and a script of BusyBox's shell, after every change | Every line the same |
 | The steps of a proof, and the finished ray tracer | The same, byte for byte |
 | Rattle's first programs | 26 of 26 |
 | Programs from Rattle's tests that were compiled on Linux | 87 of 87 |
@@ -232,8 +260,9 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 <summary>How we tested, and where it differs</summary>
 
 - **The same answers as Linux.** [A test program](tests/random_calls.c) makes random system calls about files, folders, pipes, memory, locks, timers and signals, and writes down each answer. After every change, GitHub runs 280 such sequences on Linux and here, and all 56,000 answers have to be the same. We ran over 6,000 more, also with sockets. There, and in a few rare cases with files, some answers differ: Windows won't shorten a file that is mapped into memory, for example, or rename a folder with open files in it.
-- **The same words as Linux.** [Six C programs](tests/c) start programs, copy themselves, send each other signals and switch between contexts, and print what happens. [Nine more](tests/shared) are about shared libraries, files and their permissions, hearing of changed files, locks, terminals, job control and shared memory. GitHub builds them with two C libraries, glibc and musl, runs them on Linux and here, and every line has to be the same. Only the one in C++ is just for glibc. So does what [a script of BusyBox's shell](tests/busybox.sh) prints, which is 243 lines.
+- **The same words as Linux.** [Six C programs](tests/c) start programs, copy themselves, send each other signals and switch between contexts, and print what happens. [Twelve more](tests/shared) are about shared libraries, files and their permissions, hearing of changed files, locks, terminals, job control, shared memory, signals that come early, and what programs with windows need. GitHub builds them with two C libraries, glibc and musl, runs them on Linux and here, and every line has to be the same. Only the one in C++ is just for glibc. So does what [a script of BusyBox's shell](tests/busybox.sh) prints, which is 243 lines.
 - **Programs from packages.** In both Alpine 3.25 and Ubuntu 26.04, we compiled and ran programs in C++ and Rust, and ran Java, Node.js with workers, PHP, Perl, Git, Make and FFmpeg, and Python with NumPy, `asyncio` and all three ways of `multiprocessing`. In Alpine, a Vite development server noticed files that Linux and Windows programs saved. In Ubuntu, PostgreSQL 18 answered queries with parallel workers, and no transaction of its benchmark `pgbench` failed. Redis answered about 70,000 requests in a second. Only what we looked at is known to work, of course.
+- **Windows and sound.** After every change, [a script](tests/windows.sh) types into a terminal, copies, pastes, makes the window larger, types into an X11 program, writes Chinese into an editor and saves it. It also [plays sound](tests/sound.c) into a file, and checks how loud, how high and how long it is. We started Firefox 83 times in a row, and it came up each time. We haven't yet tried an input method for Chinese or Japanese by hand, or switching to other loudspeakers while something plays.
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished ray tracer, with `--release` and without, even when Windows had only 4 GB for it.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
 - **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
@@ -245,9 +274,9 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 
 ## What it doesn't do
 
-- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 16,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
+- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 21,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
 - **Prove anything about C code or other programs.** It runs them, and a proof has to take their word.
-- **Be a whole Linux.** There is no Linux kernel here, so containers, debuggers such as `gdb`, and programs that need a window don't work. Programs hear when a file changes (`inotify`), but not when somebody only opens or reads one. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
+- **Be a whole Linux.** There is no Linux kernel here, so containers and debuggers such as `gdb` don't work. Programs can show [windows](#linux-programs-with-windows) and play sound, but can't use the graphics card or a microphone. They hear when a file changes (`inotify`), but not when somebody only opens or reads one. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
 - **Keep users apart.** The Linux systems here remember owners and permissions, but don't enforce them. Everything that runs has your rights.
 - **Replace Bazel.** `rattle-win` has no Rattle crates from the network and no special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
 

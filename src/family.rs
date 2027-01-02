@@ -24,7 +24,7 @@ use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -258,7 +258,7 @@ pub fn look(gone: &[Process]) {
             if signals::is_halted() { for signal in [signals::HANGUP, 18] { own.mail.push(Info::new(signal, Sender::Kernel)); } }
         }
         // The program that runs in this one's place reads its own.
-        if own.process == Process::own() && !own.mail.is_empty() { std::mem::take(&mut own.mail) } else { vec![] }
+        if own.process == Process::own() && !REPLACES.load(SeqCst) && !own.mail.is_empty() { std::mem::take(&mut own.mail) } else { vec![] }
     };
     for info in mail { signals::post(info, None); }
 }
@@ -285,6 +285,9 @@ pub fn ends(status: u32) {
     let Some(seat) = SEAT.get() else { return };
     let mut own = seat.lock();
     if own.status.is_none() { own.status = Some(status); }
+    // The process that has just taken this one's place ends along with it. Without that, it could be anybody's who got
+    // the same number later.
+    if REPLACES.load(SeqCst) && own.process != Process::own() && let Some(process) = own.process.open() { unsafe { TerminateProcess(process, 1); CloseHandle(process); } }
 }
 
 // What the program asks for
@@ -713,8 +716,16 @@ pub fn born() {
     if let Some(copy) = &copy && !context::claim(&copy.context) { fails("Windows put the loader at another address, so this process can't be a copy"); }
     let opens = files::receive(files);
     if has_seat && let Some(seat) = Shared::<Seat>::open(seat_of(self::number())) {
-        seat.lock().process = Process::own();
+        let is_over = {
+            let mut own = seat.lock();
+            if own.status.is_none() { own.process = Process::own(); }
+            own.status.is_some()
+        };
+        // A signal ended the program while this process was still on its way to take its place.
+        if is_over { unsafe { ExitProcess(0) }; }
         let _ = SEAT.set(seat);
+        // Until now nobody here could read what others had sent already.
+        look(&[]);
     }
     ptys::enter(terminal);
     files::leave_window();
@@ -922,6 +933,7 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     let session = acting.map_or(0, |child| if child.has_session.load(SeqCst) != 0 { 0 } else { SEAT.get().map_or(number(), |s| s.lock().session) });
     let (number, mut its_seat) = if acting.is_some() { (0, None) } else { (number(), Some(seat().clone())) };
     let terminal = ptys::own();
+    if acting.is_none() { REPLACES.store(true, SeqCst); }
     let started = start(&text, folder.as_deref(), |to| {
         let giving = Giving::new(to);
         if acting.is_some_and(|child| child.takes_terminal.load(SeqCst) != 0) { ptys::set_group(terminal, to.process.id, if session == 0 { to.process.id } else { session }); }
@@ -932,7 +944,11 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     });
     drop(table);
     match started {
-        Err(error) => error,
+        Err(error) => {
+            // What came meanwhile is for this one after all.
+            if c.newborn.is_none() { REPLACES.store(false, SeqCst); look(&[]); }
+            error
+        }
         Ok(to) if c.newborn.is_some() => {
             let (number, result) = (to.process.id, become_parent(c, to.process.id));
             add_child(number, to, its_seat, group);
@@ -942,12 +958,15 @@ pub unsafe fn execute(c: &mut Context, folder: u64, name: u64, args: u64, env: u
     }
 }
 
+/// Whether a process is on its way to take this one's place. Signals wait in the mail for it then.
+static REPLACES: AtomicBool = AtomicBool::new(false);
+
 /// The process that runs in this one's place, and whether it's another `rattle-win`. That one hears of all signals.
 static IN_PLACE: OnceLock<(Handle, bool)> = OnceLock::new();
 
 /// What happens to a signal for a program that another one runs in the place of. None, if there is no such one.
 pub fn forward(info: Info) -> Option<()> {
-    let &(process, is_ours) = IN_PLACE.get()?;
+    let Some(&(process, is_ours)) = IN_PLACE.get() else { return REPLACES.load(SeqCst).then(|| { send(number(), info); }) };
     if is_ours { send(number(), info); } else if !signals::is_ignored(info.signal) && !signals::is_quiet(info.signal) {
         ends(info.signal);
         unsafe { TerminateProcess(process, 128 + info.signal) };
