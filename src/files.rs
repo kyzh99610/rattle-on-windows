@@ -34,7 +34,7 @@ pub struct Description {
     /// What names this opened file among the owners of locks, and shows that this process has it. Few need that.
     owner: OnceLock<(u64, AtomicIsize)>,
     /// Shows programs that watch files that this one was written to and is still open.
-    writer: OnceLock<Handle>,
+    writer: OnceLock<watches::Writer>,
     /// Whether they watch this one, for a moment.
     is_watched: AtomicU64,
 }
@@ -97,7 +97,7 @@ impl Description {
     fn has_changed(&self) {
         let What::File(handle) = self.what else { return };
         if !watches::is_watched(handle, &self.is_watched) { return; }
-        self.writer.get_or_init(|| watches::show_writer(handle));
+        self.writer.get_or_init(|| watches::Writer::new(handle));
         watches::tell_of_change(handle);
     }
 
@@ -140,7 +140,7 @@ impl Drop for Description {
             _ => {}
         }
         // Only now it's closed.
-        if let Some(&writer) = self.writer.get() { unsafe { CloseHandle(writer); } }
+        self.writer.take();
     }
 }
 
@@ -930,7 +930,7 @@ fn is_for_windows(name: &[u16]) -> bool { as_path(name).extension().is_some_and(
 /// the usual way.
 const NAMED_PIPE: u32 = 0x8000_0024;
 const NAMED_SOCKET: u32 = 0x8000_0023;
-const ITSELF: u32 = 0x0220_0000;
+pub const ITSELF: u32 = 0x0220_0000;
 
 /// A file that stands for something else, with a number for it that is the same in all processes.
 struct Special { kind: u32, id: u64, mode: u32 }
@@ -1649,7 +1649,7 @@ pub unsafe fn access(folder: u64, name: u64, mode: u64) -> i64 {
 
 /// Of Linux's permissions, Windows has one that fits here: whether a file can be written to. The others are only kept.
 unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
-    unsafe {
+    watches::with_news(name, || unsafe {
         let attributes = GetFileAttributesW(name.as_ptr());
         if attributes == u32::MAX { return name_error(name); }
         let is_folder = attributes & 0x10 != 0;
@@ -1657,8 +1657,10 @@ unsafe fn set_writable(name: &[u16], mode: u64) -> i64 {
         // Whoever is root on Linux may write to every file, and in a tree the program is.
         if is_folder || tree::root().is_some() { return 0; }
         result(SetFileAttributesW(name.as_ptr(), if mode & 0o200 != 0 { attributes & !1 } else { attributes | 1 }))
-    }
+    })
 }
+
+fn keep_owner(name: &[u16], owner: [u32; 2], is_special: bool) -> i64 { watches::with_news(name, || { tree::set_owner_of(name, owner, is_special); 0 }) }
 
 /// Where one of Windows' own links leads, as Windows only follows it where a file is opened.
 fn behind(name: Vec<u16>) -> Vec<u16> {
@@ -1679,16 +1681,14 @@ pub unsafe fn set_owner(folder: u64, name: u64, follows: bool, owner: [u32; 2]) 
     unsafe {
         let name = if follows { path!(folder, name) } else { own_path!(folder, name) };
         let name = if follows { behind(name) } else { name };
-        tree::set_owner_of(&name, owner, GetFileAttributesW(name.as_ptr()) & 0x400 != 0);
+        keep_owner(&name, owner, GetFileAttributesW(name.as_ptr()) & 0x400 != 0)
     }
-    0
 }
 
 pub unsafe fn set_open_owner(number: u64, owner: [u32; 2]) -> i64 {
     let open = any!(number);
     let What::File(handle) = open.what else { return 0 };
-    if let Some(name) = full_name(handle) { tree::set_owner_of(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), owner, false); }
-    0
+    full_name(handle).map_or(0, |name| keep_owner(&name.encode_utf16().chain([0]).collect::<Vec<_>>(), owner, false))
 }
 
 pub unsafe fn set_open_mode(number: u64, mode: u64) -> i64 {
@@ -1724,13 +1724,15 @@ pub unsafe fn set_times(folder: u64, name: u64, times: Option<[[i64; 2]; 2]>, fo
 
 unsafe fn set_times_of(name: &[u16], read: *const u64, written: *const u64, how: u32) -> i64 {
     const SET_ATTRIBUTES: u32 = 0x100;
-    unsafe {
+    // Linux takes the time of reading alone for a reading.
+    let tells = |run: &dyn Fn() -> i64| if written.is_null() { run() } else { watches::with_news(name, run) };
+    tells(&|| unsafe {
         let handle = CreateFileW(name.as_ptr(), SET_ATTRIBUTES, 7, std::ptr::null(), 3, how, 0);
         if handle == INVALID { return name_error(name); }
         let done = result(SetFileTime(handle, std::ptr::null(), read, written));
         CloseHandle(handle);
         done
-    }
+    })
 }
 
 /// How big the disk is and how much of it is free.

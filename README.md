@@ -217,7 +217,7 @@ Set `RATTLE_WIN_TRACE=1` to print each system call.
 
 ## What we tested
 
-After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD and Windows 11 Pro. You don't need one like it, and graphics cards play no part.
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD with PCIe 5.0 and Windows 11 Pro. With a slower drive, what reads or writes many files, such as the first run, can take some seconds more. You don't need one like it, and graphics cards play no part.
 
 | Compared with Linux, or with what Rattle expects | Result |
 |---|---|

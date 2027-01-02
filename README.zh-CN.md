@@ -217,7 +217,7 @@ Linux 的 `fork` 能把正在运行的程序复制一份，Windows 没有这个�
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，安装并运行 Alpine Linux 和 Ubuntu 里的程序，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘、Windows 11 Pro。不需要这么高的配置，显卡也完全用不上。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，安装并运行 Alpine Linux 和 Ubuntu 里的程序，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘（PCIe 5.0）、Windows 11 Pro。如果硬盘慢一些，第一次运行这类要读写很多文件的操作，可能会多花几秒。不需要这么高的配置，显卡也完全用不上。
 
 | 和 Linux 或 Rattle 的预期对比 | 结果 |
 |---|---|

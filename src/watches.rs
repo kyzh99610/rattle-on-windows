@@ -77,18 +77,18 @@ enum Waiting {
 }
 
 /// A file that somebody still has open. If that's a program here, it shows when it's done.
-#[derive(Clone, Copy)]
-struct Held { file: File, is_ours: bool, since: Instant, next: Instant, pause: Duration }
+struct Held { file: File, ears: Ears, is_ours: bool, since: Instant, next: Instant, pause: Duration }
 
-/// A folder that Windows watches, and whether also all that is inside of it. `shown` tells those that write there.
-struct Area { handle: Handle, disk: u32, is_deep: bool, shown: Handle, state: Box<Overlapped>, said: Vec<u64> }
+/// A folder that Windows watches, and whether also all that is inside of it. `shown` tells those that write there. Windows keeps
+/// only so much, so what it said moves into `heard` at once. `is_over` means that no more will come.
+struct Area { handle: Handle, disk: u32, is_deep: bool, shown: Handle, state: Box<Overlapped>, said: Vec<u64>, heard: VecDeque<Record>, is_over: bool }
 unsafe impl Send for Area {}
 
 const PENDING: usize = 0x103;
 
 impl Area {
-    /// `bell` rings when Windows has something to tell.
-    fn new(place: &str, is_deep: bool, bell: Handle) -> Option<Area> {
+    /// `bell` rings when Windows has something to tell. The more of `others` there are, the less Windows keeps for each.
+    fn new(place: &str, is_deep: bool, others: usize, bell: Handle) -> Option<Area> {
         const LIST: u32 = 1;
         const SEE: u32 = 0x80;
         const SHARE_ALL: u32 = 7;
@@ -99,8 +99,8 @@ impl Area {
         if handle == INVALID { return None; }
         let mut info = FileInfo::default();
         unsafe { GetFileInformationByHandle(handle, &mut info) };
-        let room = if is_deep { 1 << 19 } else { 1 << 15 };
-        let mut area = Area { handle, disk: info.volume, is_deep, shown: show_area(place, is_deep), state: Box::new(Overlapped { event: bell, ..Default::default() }), said: vec![0; room / 8] };
+        let room = ((1usize << 23) / (others + 1)).clamp(1 << 15, 1 << 19).next_multiple_of(8);
+        let mut area = Area { handle, disk: info.volume, is_deep, shown: show_area(place, is_deep), state: Box::new(Overlapped { event: bell, ..Default::default() }), said: vec![0; room / 8], heard: VecDeque::new(), is_over: false };
         area.listen().then_some(area)
     }
 
@@ -124,23 +124,29 @@ impl Area {
 
     fn is_done(&self) -> bool { unsafe { std::ptr::read_volatile(&self.state.internal[0]) != PENDING } }
 
-    /// What Windows told, or nothing if that was too much to keep. An error is the end.
-    fn take(&self) -> Result<Option<Vec<Record>>, ()> {
+    fn has_news(&self) -> bool { self.is_over || !self.heard.is_empty() }
+
+    fn collect(&mut self) { if !self.is_over && self.is_done() { self.is_over = !self.take() || !self.listen(); } }
+
+    /// Returns false if that is the end.
+    fn take(&mut self) -> bool {
         const TOO_MUCH: usize = 0x10c;
         // The thread that began to listen has ended. Nothing is lost by that.
         const CANCELLED: usize = 0xc000_0120;
+        const ENOUGH: usize = 1 << 17;
         let [status, size] = self.state.internal;
-        if status & 0xffff_ffff == CANCELLED { return Ok(None); }
-        if status != 0 && status != TOO_MUCH { return Err(()); }
+        if status & 0xffff_ffff == CANCELLED { return true; }
+        if status != 0 && status != TOO_MUCH { return false; }
         let all = unsafe { std::slice::from_raw_parts(self.said.as_ptr().cast::<u8>(), size.min(self.said.len() * 8)) };
-        let (mut records, mut at) = (vec![], 0);
-        while status == 0 && let Some(rest) = all.get(at..).filter(|rest| rest.len() >= Record::HEAD) {
+        if status == TOO_MUCH || all.len() < Record::HEAD || self.heard.len() > ENOUGH { self.heard.push_back(Record::default()); return true; }
+        let mut at = 0;
+        while let Some(rest) = all.get(at..).filter(|rest| rest.len() >= Record::HEAD) {
             let (record, next) = Record::read(rest);
-            records.push(record);
+            self.heard.push_back(record);
             if next == 0 { break; }
             at += next;
         }
-        Ok(Some(records))
+        true
     }
 }
 
@@ -156,6 +162,8 @@ impl Drop for Area {
     }
 }
 
+/// More than Windows could keep.
+const TOO_MUCH_TO_TELL: u32 = 0;
 const ADDED: u32 = 1;
 const REMOVED: u32 = 2;
 const MODIFIED: u32 = 3;
@@ -163,7 +171,13 @@ const OLD_NAME: u32 = 4;
 const NEW_NAME: u32 = 5;
 
 /// Windows' `FILE_NOTIFY_EXTENDED_INFORMATION`.
+#[derive(Default)]
 struct Record { what: u32, written: u64, changed: u64, size: u64, attributes: u32, tag: u32, number: u64, name: String }
+
+/// What the last record of a file said, and what we told because of it. `named` is when we heard of its name, if it was about that,
+/// and `has_echo` whether the same came once more.
+#[derive(Clone, Copy)]
+struct Known { size: u64, written: u64, changed: u64, told: u32, named: u64, has_echo: bool }
 
 impl Record {
     const HEAD: usize = 84;
@@ -188,6 +202,19 @@ impl Record {
     }
 
     fn is_folder(&self) -> bool { self.attributes & 0x10 != 0 && !self.is_special() }
+    /// Whether this is what's known already. Windows also gives the times when it tells of a new name, but those may be from a
+    /// later change, which is still to come then.
+    fn is_echo_of(&self, before: Known) -> bool {
+        if [self.size, self.written] != [before.size, before.written] { return false; }
+        if is_marked(self.changed) {
+            // One time in a thousand has the mark by chance. But our programs' changes come in two records.
+            if before.named != 0 && self.changed == before.changed { return !before.has_echo; }
+            return before.told == ATTRIB && (0..=MARKED_EACH).contains(&self.changed.wrapping_sub(before.changed));
+        }
+        if self.is_written() { return self.changed == before.changed && (before.told != 0 || self.size == 0); }
+        // Giving it a name sets its time of change, and the first record may not have that yet.
+        self.changed == before.changed || self.changed <= before.named
+    }
     /// Making or writing a file sets both times. Moving it or changing its permissions sets only one.
     fn is_written(&self) -> bool { self.written == self.changed }
 }
@@ -279,11 +306,35 @@ fn exists(name: &[u16]) -> bool {
 
 fn name_of_writer((disk, number): File) -> Vec<u16> { shared::name(&format!("written-{disk:x}-{number:x}")) }
 
-/// Shows that a program here has written to a file, until the handle is closed.
-pub fn show_writer(handle: Handle) -> Handle {
-    let mut info = FileInfo::default();
-    unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe { CreateEventW(std::ptr::null(), 1, 0, name_of_writer((info.volume, info.number())).as_ptr()) }
+/// Shows that a program here has written to a file and has it open. That's a count, as those who ask also have it open for a
+/// moment. If a program is killed, Windows lets go of it.
+pub struct Writer(Handle);
+
+impl Writer {
+    pub fn new(handle: Handle) -> Writer {
+        const MOST: i32 = i32::MAX;
+        let mut info = FileInfo::default();
+        unsafe {
+            GetFileInformationByHandle(handle, &mut info);
+            let count = CreateSemaphoreW(std::ptr::null(), 0, MOST, name_of_writer((info.volume, info.number())).as_ptr());
+            ReleaseSemaphore(count, 1, std::ptr::null_mut());
+            Writer(count)
+        }
+    }
+}
+
+impl Drop for Writer { fn drop(&mut self) { unsafe { WaitForSingleObject(self.0, 0); CloseHandle(self.0); } } }
+
+fn is_being_written(file: File) -> bool {
+    const MAY_ASK: u32 = 1;
+    let (mut counts, mut size) = ([0i32; 2], 0);
+    unsafe {
+        let count = OpenSemaphoreW(MAY_ASK, 0, name_of_writer(file).as_ptr());
+        if count == 0 { return false; }
+        NtQuerySemaphore(count, 0, counts.as_mut_ptr().cast(), size_of_val(&counts) as u32, &mut size);
+        CloseHandle(count);
+    }
+    counts[0] > 0
 }
 
 /// Windows tells of changes once the file is closed, or when its times are set. So this sets the time of the change, and then lets
@@ -297,6 +348,36 @@ pub fn tell_of_change(handle: Handle) {
         if GetFileInformationByHandleEx(handle, TIMES, now.as_mut_ptr().cast(), size) == 0 { return; }
         for time in [now[2].max(now[3]), BY_ITSELF] { SetFileInformationByHandle(handle, TIMES, [0, 0, time, time, 0].as_ptr().cast(), size); }
     }
+}
+
+/// The last digits of the time of change after one of our programs has set a file's permissions, owner or times. Windows tells of
+/// some changes twice, and with the times that the file has by then. So without this, such news could look like an echo.
+const MARK: u64 = 777;
+/// A thousand of these are a tenth of a millisecond.
+const MARKED_EACH: u64 = 1000;
+
+fn is_marked(changed: u64) -> bool { changed % MARKED_EACH == MARK }
+/// The next time after this one that has the mark.
+fn mark(changed: u64) -> u64 { let after = changed + 1; after + (MARK + MARKED_EACH - after % MARKED_EACH) % MARKED_EACH }
+
+/// Runs something that changes a file's permissions, owner or times, and lets programs that watch it know.
+pub fn with_news(name: &[u16], run: impl FnOnce() -> i64) -> i64 {
+    const TIMES: i32 = 0;
+    const MAY_SEE_AND_SET: u32 = 0x80 | 0x100;
+    let result = run();
+    if result != 0 || !anyone() { return result; }
+    unsafe {
+        let handle = CreateFileW(name.as_ptr(), MAY_SEE_AND_SET, 7, std::ptr::null(), 3, files::ITSELF, 0);
+        if handle == INVALID { return result; }
+        let mut times = [0u64; 5];
+        let size = size_of_val(&times) as u32;
+        // Windows only tells of it if the time of writing is set too.
+        if GetFileInformationByHandleEx(handle, TIMES, times.as_mut_ptr().cast(), size) != 0 && times[3] != 0 {
+            SetFileInformationByHandle(handle, TIMES, [0, 0, times[2], mark(times[3]), 0].as_ptr().cast(), size);
+        }
+        CloseHandle(handle);
+    }
+    result
 }
 
 // What is watched
@@ -316,7 +397,7 @@ struct State {
     waiting: VecDeque<Waiting>,
     held: Vec<Held>,
     /// The size and times that changed files had when they were last heard of.
-    known: HashMap<u64, [u64; 3]>,
+    known: HashMap<u64, Known>,
     /// Files that have several names. Losing one of them isn't a move.
     linked: HashSet<u64>,
     old_name: Option<String>,
@@ -343,7 +424,7 @@ impl State {
 
     fn watch(&mut self, place: &str, is_deep: bool) -> bool {
         if self.areas.get(place).is_some_and(|area| area.is_deep || !is_deep) { return true; }
-        let Some(area) = Area::new(place, is_deep, self.bell) else { return false };
+        let Some(area) = Area::new(place, is_deep, self.areas.len(), self.bell) else { return false };
         // What the others know from before comes first.
         self.catch_up();
         self.areas.insert(place.into(), area);
@@ -409,33 +490,34 @@ impl State {
 
     // Finding out what happened
 
-    /// Takes what Windows has told up to now.
+    fn collect(&mut self) { for area in self.areas.values_mut() { area.collect(); } }
+
+    /// Hears what Windows has told up to now.
     fn catch_up(&mut self) {
-        // What happens inside of a folder comes before what happens to the folder.
-        while let Some(place) = self.areas.iter().rev().find(|(_, area)| area.is_done()).map(|(place, _)| place.clone()) { self.take_from(&place); }
-    }
-
-    /// Returns whether more can come.
-    fn take_from(&mut self, place: &str) -> bool {
-        let Some(area) = self.areas.get_mut(place) else { return false };
-        let (disk, said) = (area.disk, area.take());
-        let goes_on = said.is_ok() && area.listen();
-        // While records are read, it may get another name.
-        if !goes_on { self.areas.remove(place); }
-        match said {
-            Ok(Some(records)) if records.is_empty() => self.make_ready(Event { watch: -1, bits: OVERFLOW, cookie: 0, name: String::new() }),
-            Ok(Some(records)) => for record in records { self.hear(place, disk, record); },
-            _ => {}
+        loop {
+            self.collect();
+            // What happens inside of a folder comes before what happens to the folder.
+            let Some(place) = self.areas.iter().rev().find(|(_, area)| area.has_news()).map(|(place, _)| place.clone()) else { return };
+            self.hear_next(&place);
         }
-        goes_on
     }
 
-    /// Takes the last that Windows has to tell of a folder that is deleted.
+    fn hear_next(&mut self, place: &str) {
+        let Some(area) = self.areas.get_mut(place) else { return };
+        match (area.disk, area.heard.pop_front()) {
+            (_, Some(record)) if record.what == TOO_MUCH_TO_TELL => self.make_ready(Event { watch: -1, bits: OVERFLOW, cookie: 0, name: String::new() }),
+            (disk, Some(record)) => self.hear(place, disk, record),
+            (_, None) => if area.is_over { self.areas.remove(place); }
+        }
+    }
+
+    /// Hears the last that Windows has to tell of a folder that is deleted.
     fn finish(&mut self, place: &str) {
         const LONG_ENOUGH: Duration = Duration::from_millis(50);
         let end = Instant::now() + LONG_ENOUGH;
-        while let Some(area) = self.areas.get(place) && area.is_gone() && Instant::now() < end {
-            if !area.is_done() { std::thread::yield_now(); } else if !self.take_from(place) { break; }
+        while let Some(area) = self.areas.get_mut(place) && area.is_gone() && Instant::now() < end {
+            area.collect();
+            if area.has_news() { self.hear_next(place); } else { std::thread::yield_now(); }
         }
     }
 
@@ -450,16 +532,19 @@ impl State {
         match record.what {
             OLD_NAME => self.old_name = Some(place),
             NEW_NAME => {
+                self.know(&record, 0);
                 let Some(old) = self.old_name.take() else { return };
-                self.close(file, now);
                 let from = self.ears(&old);
+                self.close(file, now);
+                self.follow_held(file, &ears);
                 self.moves((&old, from), (&place, ears), folder_bit, &mut events);
                 self.add(events);
             }
             ADDED if !is_near => {}
             ADDED => {
-                self.know(&record);
+                self.know(&record, 0);
                 let came = !record.is_written();
+                self.follow_held(file, &ears);
                 let from = self.waiting.iter().position(|one| matches!(one, Waiting::Gone { file: gone, .. } if came && *gone == file));
                 if let Some(at) = from && let Some(Waiting::Gone { place: old, ears: from, .. }) = self.waiting.remove(at) {
                     self.moves((&old, from), (&place, ears), folder_bit, &mut events);
@@ -490,15 +575,19 @@ impl State {
             MODIFIED if record.is_special() => self.waiting.retain(|one| !matches!(one, Waiting::Written { file: written, .. } if *written == file)),
             MODIFIED => {
                 let before = self.known.get(&record.number).copied();
-                if before == Some(self.know(&record)) { return; }
+                if before.is_some_and(|before| record.is_echo_of(before)) {
+                    if let Some(known) = self.known.get_mut(&record.number) { known.has_echo = true; }
+                    return;
+                }
+                self.know(&record, if record.is_written() { MODIFY } else { ATTRIB });
                 if is_folder {
                     // Linux doesn't tell of a folder that something in it has changed.
                     if !record.is_written() { self.tell_all(&ears, ATTRIB | IS_FOLDER, &mut events); }
                     return self.add(events);
                 }
-                let is_written = record.is_written() || before.is_some_and(|[size, ..]| size != record.size);
+                let is_written = record.is_written() || before.is_some_and(|before| before.size != record.size);
                 if is_written {
-                    self.waiting.retain(|one| !matches!(one, Waiting::Written { file: written, .. } if *written == file));
+                    self.waiting.retain(|one| !matches!(one, Waiting::Written { file: written, is_last: false, .. } if *written == file));
                     self.settle(now);
                     self.tell_all(&ears, MODIFY, &mut events);
                 }
@@ -510,15 +599,17 @@ impl State {
         }
     }
 
-    fn know(&mut self, record: &Record) -> [u64; 3] {
+    fn know(&mut self, record: &Record, told: u32) {
         const ENOUGH: usize = 1 << 14;
-        let now = [record.size, record.written, record.changed];
+        // Under a new name it still has the content that we told of.
+        let is_known = self.known.get(&record.number).is_some_and(|before| before.told != 0 && [before.size, before.written] == [record.size, record.written]);
+        let mut named = 0;
+        if told == 0 { unsafe { GetSystemTimePreciseAsFileTime(&mut named) } }
+        let told = if told == 0 && is_known { MODIFY } else { told };
         if self.known.len() >= ENOUGH { self.known.clear(); }
-        self.known.insert(record.number, now);
-        now
+        self.known.insert(record.number, Known { size: record.size, written: record.written, changed: record.changed, told, named, has_echo: false });
     }
 
-    /// Any handle on that disk.
     fn near(&self, disk: u32) -> Option<Handle> { self.areas.values().find(|area| area.disk == disk).map(|area| area.handle) }
     fn has_several_names(&self, (disk, number): File) -> bool { self.near(disk).and_then(|near| by_number(near, number, |file| Some(links(file) > 1))).unwrap_or(false) }
 
@@ -556,6 +647,8 @@ impl State {
 
     fn settle(&mut self, now: Instant) {
         while let Some(first) = self.waiting.front() {
+            // Some of this takes its time.
+            for area in self.areas.values_mut() { area.collect(); }
             match first { Waiting::Gone { until, .. } | Waiting::Arrived { until, .. } | Waiting::Written { until, .. } if *until > now => break, _ => {} }
             let mut events = vec![];
             match self.waiting.pop_front().unwrap() {
@@ -563,13 +656,12 @@ impl State {
                 Waiting::Gone { file, place, ears, is_folder, .. } => self.gone(file, &place, ears, is_folder, &mut events),
                 Waiting::Arrived { ears, is_folder, .. } => { let cookie = self.new_cookie(); self.tell(&ears, MOVED_TO | when(is_folder, IS_FOLDER), cookie, &mut events); }
                 Waiting::Written { file, ears, is_last, .. } => match self.is_held(file) {
-                    Some(is_ours) if is_ours || !is_last => { const PAUSE: Duration = Duration::from_millis(20); self.held.push(Held { file, is_ours, since: now, next: now + PAUSE, pause: PAUSE }); }
+                    Some(is_ours) if is_ours || !is_last => { const PAUSE: Duration = Duration::from_millis(20); self.held.push(Held { file, ears, is_ours, since: now, next: now + PAUSE, pause: PAUSE }); }
                     _ => self.tell_all(&ears, CLOSE_WRITE, &mut events),
                 },
             }
             for event in events { self.make_ready(event); }
         }
-        self.look_at_held(now);
     }
 
     fn gone(&mut self, file: File, place: &str, ears: Ears, is_folder: bool, to: &mut Vec<Event>) {
@@ -594,7 +686,7 @@ impl State {
     // When a writer is done
 
     fn wait_for_close(&mut self, file: File, ears: Ears, now: Instant) {
-        if let Some(held) = self.held.iter_mut().find(|held| held.file == file) { held.since = now; return; }
+        if let Some(held) = self.held.iter_mut().find(|held| held.file == file) { (held.since, held.ears) = (now, ears); return; }
         let is_wanted = [ears.around, ears.own].iter().flatten().any(|watch| self.watches.get(watch).is_some_and(|watch| watch.mask & CLOSE_WRITE != 0));
         if is_wanted { self.waiting.push_back(Waiting::Written { file, ears, until: now + MOMENT, is_last: false }); }
     }
@@ -602,14 +694,21 @@ impl State {
     /// Nobody will write to it in this place any more.
     fn close(&mut self, file: File, now: Instant) {
         for one in &mut self.waiting { if let Waiting::Written { file: written, until, is_last, .. } = one && *written == file { (*until, *is_last) = (now, true); } }
+        if let Some(at) = self.held.iter().position(|held| held.file == file) && !is_being_written(file) {
+            let Held { ears, .. } = self.held.swap_remove(at);
+            self.waiting.push_back(Waiting::Written { file, ears, until: now, is_last: true });
+        }
     }
+
+    /// It's still open, but has another name now.
+    fn follow_held(&mut self, file: File, ears: &Ears) { if let Some(held) = self.held.iter_mut().find(|held| held.file == file) { held.ears = ears.clone(); } }
 
     /// Whether a program here has it open and has written to it, or whether at least another program has it open.
     fn is_held(&mut self, file: File) -> Option<bool> {
         // Windows takes some milliseconds to answer. With many files at once there is no time for that.
         const SPAN: Duration = Duration::from_secs(1);
         const MOST: Duration = Duration::from_millis(50);
-        if exists(&name_of_writer(file)) { return Some(true); }
+        if is_being_written(file) { return Some(true); }
         let begun = Instant::now();
         let (since, spent) = self.asked.filter(|(since, _)| begun - *since < SPAN).unwrap_or((begun, Duration::ZERO));
         if spent >= MOST { return None; }
@@ -624,19 +723,18 @@ impl State {
         const LONGEST_PAUSE: Duration = Duration::from_millis(160);
         let mut at = 0;
         while at < self.held.len() {
-            let held = self.held[at];
-            if held.next > now { at += 1; continue; }
-            let file = held.file;
-            if let Some(is_ours) = self.is_held(file) && (is_ours || !held.is_ours && now - held.since < LONG_ENOUGH) {
-                let pause = (held.pause * 2).min(LONGEST_PAUSE);
-                self.held[at] = Held { is_ours, next: now + pause, pause, ..held };
+            for area in self.areas.values_mut() { area.collect(); }
+            let Held { file, is_ours: was_ours, since, next, pause, .. } = self.held[at];
+            if next > now { at += 1; continue; }
+            if let Some(is_ours) = self.is_held(file) && (is_ours || !was_ours && now - since < LONG_ENOUGH) {
+                let pause = (pause * 2).min(LONGEST_PAUSE);
+                let held = &mut self.held[at];
+                (held.is_ours, held.next, held.pause) = (is_ours, now + pause, pause);
                 at += 1;
                 continue;
             }
-            self.held.swap_remove(at);
-            let Some(place) = self.near(file.0).and_then(|near| by_number(near, file.1, place_of)) else { continue };
+            let Held { ears, .. } = self.held.swap_remove(at);
             let mut events = vec![];
-            let ears = self.ears(&place);
             self.tell_all(&ears, CLOSE_WRITE, &mut events);
             for event in events { self.make_ready(event); }
         }
@@ -648,7 +746,7 @@ impl State {
         first.into_iter().chain(self.held.iter().map(|held| held.next)).min()
     }
 
-    fn refresh(&mut self) { self.catch_up(); self.settle(Instant::now()); }
+    fn refresh(&mut self) { self.catch_up(); let now = Instant::now(); self.settle(now); self.look_at_held(now); }
 
     fn add_watch(&mut self, place: String, file: Option<File>, is_folder: bool, mask: u32) -> i64 {
         const EEXIST: i64 = -17;
@@ -811,6 +909,31 @@ mod tests {
         let all = BTreeMap::from([r"\\?\C:\a", r"\\?\C:\a b", r"\\?\C:\a\b", r"\\?\C:\a\b\c", r"\\?\C:\ab"].map(|place| (place.to_string(), ())));
         assert_eq!(all.range(inside(r"\\?\C:\a")).count(), 2);
         assert_eq!(all.range(inside(r"\\?\C:\")).count(), 5);
+    }
+
+    #[test]
+    fn only_echoes_are_dropped() {
+        for changed in [0, 776, 777, 778, 133_800_000_012_345_678] {
+            let marked = mark(changed);
+            assert!(is_marked(marked) && marked > changed && marked <= changed + MARKED_EACH);
+        }
+        let record = |size, written, changed| Record { size, written, changed, ..Default::default() };
+        let known = |size, written, changed, told| Known { size, written, changed, told, named: 0, has_echo: false };
+        // A new name, and then the same again
+        assert!(record(4, 10_000, 20_000).is_echo_of(known(4, 10_000, 20_000, 0)));
+        assert!(record(4, 10_000, 30_000).is_echo_of(Known { named: 30_100, ..known(4, 10_000, 20_000, 0) }));
+        assert!(!record(4, 10_000, 30_200).is_echo_of(Known { named: 30_100, ..known(4, 10_000, 20_000, 0) }));
+        let by_chance = Known { named: 30_100, ..known(4, 10_000, mark(20_000), MODIFY) };
+        assert!(record(4, 10_000, mark(20_000)).is_echo_of(by_chance));
+        assert!(!record(4, 10_000, mark(20_000)).is_echo_of(Known { has_echo: true, ..by_chance }));
+        // Permissions of a new file, after its content and after other permissions
+        assert!(!record(4, 20_000, mark(20_000)).is_echo_of(known(4, 20_000, 20_000, MODIFY)));
+        assert!(!record(4, 20_000, mark(20_000)).is_echo_of(known(4, 20_000, mark(20_000), 0)));
+        assert!(record(4, 10_000, mark(20_000)).is_echo_of(known(4, 10_000, 20_000, ATTRIB)));
+        assert!(!record(4, 10_000, mark(30_000)).is_echo_of(known(4, 10_000, mark(20_000), ATTRIB)));
+        // Content that a new name already knew of
+        assert!(!record(4, 20_000, 20_000).is_echo_of(known(4, 20_000, 20_000, 0)));
+        assert!(record(0, 20_000, 20_000).is_echo_of(known(0, 20_000, 20_000, 0)));
     }
 
     #[test]

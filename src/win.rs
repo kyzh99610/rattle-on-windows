@@ -131,6 +131,9 @@ unsafe extern "system" {
     pub fn CreateEventW(sec: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
     pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
     pub fn SetEvent(h: Handle) -> i32;
+    pub fn CreateSemaphoreW(sec: *const c_void, first: i32, most: i32, name: *const u16) -> Handle;
+    pub fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn ReleaseSemaphore(h: Handle, by: i32, before: *mut i32) -> i32;
     pub fn CreateWaitableTimerExW(sec: *const c_void, name: *const u16, flags: u32, access: u32) -> Handle;
     pub fn SetWaitableTimer(h: Handle, due: *const i64, period: i32, run: *const c_void, with: *const c_void, resume: i32) -> i32;
     pub fn CreateMutexW(sec: *const c_void, owned: i32, name: *const u16) -> Handle;
@@ -242,6 +245,7 @@ unsafe extern "system" {
     pub fn NtCancelIoFileEx(h: Handle, which: *const [usize; 2], status: *mut [usize; 2]) -> i32;
     pub fn NtQuerySystemInformation(what: u32, to: *mut c_void, size: u32, done: *mut u32) -> i32;
     pub fn NtQueryInformationProcess(h: Handle, what: u32, to: *mut c_void, size: u32, done: *mut u32) -> i32;
+    pub fn NtQuerySemaphore(h: Handle, what: u32, to: *mut c_void, size: u32, done: *mut u32) -> i32;
     pub fn NtQueryInformationFile(h: Handle, status: *mut [u64; 2], to: *mut c_void, size: u32, what: u32) -> i32;
     pub fn NtSetInformationFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32, what: u32) -> i32;
     pub fn NtSetEaFile(h: Handle, status: *mut [u64; 2], from: *const c_void, size: u32) -> i32;

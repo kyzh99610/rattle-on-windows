@@ -51,6 +51,27 @@ static void events(const char *step) {
     }
   }
 }
+// Of how many files named q00 to q99 it tells each kind of event.
+static void counts(const char *step) {
+  _Alignas(8) char text[4096];
+  uint32_t seen[100] = {0};
+  struct pollfd wait = {.fd = all, .events = POLLIN};
+  while (poll(&wait, 1, 400) == 1) {
+    ssize_t size = read(all, text, sizeof text);
+    for (char *at = text; at < text + size;) {
+      struct inotify_event *e = (void *)at;
+      if (e->len && e->name[0] == 'q') seen[atoi(e->name + 1)] |= e->mask;
+      at += sizeof *e + e->len;
+    }
+  }
+  printf("%s:", step);
+  for (size_t i = 0; i < sizeof bits / sizeof *bits; i++) {
+    int files = 0;
+    for (int f = 0; f < 100; f++) files += (seen[f] & bits[i].bit) != 0;
+    if (files) printf(" %d %s", files, bits[i].name);
+  }
+  printf("\n");
+}
 static void say(const char *what, int result) { if (result < 0) printf("%s: %s\n", what, strerror(errno)); else printf("%s: %d\n", what, result); }
 static void put(const char *name, const char *text, int flags) { int f = open(name, O_WRONLY | flags, 0644); if (write(f, text, strlen(text)) < 0) perror(name); close(f); }
 
@@ -152,6 +173,48 @@ int main(void) {
   if (!child) { put("w/from a child", "x", O_CREAT); _exit(0); }
   waitpid(child, 0, 0); events("from a child");
   rename("w", "elsewhere"); unlink("elsewhere/b"); events("the folder is elsewhere");
+
+  // Written slowly, and then renamed or deleted as soon as it's closed
+  mkdir("slow", 0755); say("slow", inotify_add_watch(all, "slow", ALL));
+  for (int is_deleted = 0; is_deleted < 2; is_deleted++) {
+    held = open("slow/part", O_WRONLY | O_CREAT, 0644);
+    for (int i = 0; i < 3; i++) { if (write(held, "text", 4) < 0) return 1; usleep(40000); }
+    close(held);
+    if (is_deleted) unlink("slow/part"); else rename("slow/part", "slow/whole");
+    events(is_deleted ? "slowly, then deleted" : "slowly, then renamed");
+  }
+
+  // Faster than the clock of Windows' files ticks
+  mkdir("quick", 0755); say("quick", inotify_add_watch(all, "quick", ALL));
+  char name[20], to[20];
+#define EACH(...) for (int i = 0; i < 100; i++) { snprintf(name, sizeof name, "quick/q%02d", i); __VA_ARGS__; }
+  EACH(put(name, "x", O_CREAT); chmod(name, 0700)) counts("made with permissions");
+  EACH(snprintf(to, sizeof to, "quick/r%02d", i); rename(name, to); rename(to, name); chmod(name, 0600)) counts("renamed with permissions");
+  EACH(struct timespec times[2] = {{.tv_sec = i}, {.tv_nsec = UTIME_OMIT}}; utimensat(AT_FDCWD, name, times, 0)) counts("time of reading");
+  EACH(put(name, "y", O_APPEND)) counts("appended");
+  EACH(unlink(name)) counts("deleted");
+  EACH(mkdir(name, 0755); chmod(name, 0700)) counts("folders");
+  EACH(rmdir(name)) counts("folders deleted");
+  for (int part = 0; part < 4; part++) if (!fork()) {
+    EACH(if (i % 4 == part) { put(name, "x", O_CREAT); snprintf(to, sizeof to, "quick/r%02d", i); rename(name, to); chmod(to, 0700); rename(to, name); })
+    _exit(0);
+  }
+  while (waitpid(-1, 0, 0) > 0);
+  counts("four at once");
+  EACH(unlink(name)) counts("deleted again");
+  for (int part = 0; part < 4; part++) if (!fork()) {
+    EACH(if (i % 4 == part) {
+      int f = open(name, O_WRONLY | O_CREAT, 0644);
+      if (write(f, "x", 1) < 0) _exit(1);
+      usleep(12000 + i % 7 * 1000);
+      if (write(f, "y", 1) < 0) _exit(1);
+      close(f);
+      if (i % 8 < 4) unlink(name); else { snprintf(to, sizeof to, "quick/r%02d", i); rename(name, to); }
+    })
+    _exit(0);
+  }
+  while (waitpid(-1, 0, 0) > 0);
+  counts("four slow ones at once");
 
   // A child takes over, as in programs that go into the background
   int done[2];
