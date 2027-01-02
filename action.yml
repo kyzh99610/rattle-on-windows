@@ -15,9 +15,9 @@ runs:
     - shell: pwsh
       env:
         COMMANDS: ${{ inputs.run }}
-        PROGRAM: https://github.com/kyzh99610/rattle-on-windows/releases/download/v0.4.0/rattle-win.exe
+        PROGRAM: https://github.com/kyzh99610/rattle-on-windows/releases/download/v0.5.0/rattle-win.exe
         # Of the program that GitHub built for that release. The program knows the hash of the toolchain itself.
-        SHA256: 553b2c2e4858debb60910cdfd7fb183d7894de9b4a04a8364e7192e6decd737f
+        SHA256: 11ca40a495065861bcd76cb412c8e1561d1ba8065d6d9f01fdb05b5bea58dca6
       run: |
         if (-not $IsWindows) { throw "this action needs a Windows runner, such as windows-latest" }
         $folder = Join-Path $env:RUNNER_TEMP "rattle-win"
