@@ -19,6 +19,7 @@ rattle-win rattle ARGS                run Rattle's compiler itself
 rattle-win PROGRAM [ARGS]             run a Linux program, whether Rattle's compiler made it or not
 rattle-win setup alpine               download Alpine Linux, a small system with shared libraries. Or `ubuntu`
 rattle-win alpine [PROGRAM ARGS]      run a program in there, or its shell. Or `ubuntu`
+rattle-win setup graphics [FOLDER]    let programs in `ubuntu`, or in another system like it, use the graphics cards
 rattle-win unpack ARCHIVE FOLDER      unpack another Linux system, such as one for containers
 rattle-win in FOLDER [PROGRAM ARGS]   run a program in there, or its shell
 rattle-win kill PID [SIGNAL]          send TERM or another signal to a running program that waits for it
@@ -65,6 +66,7 @@ pub fn command(args: &[String]) -> Option<Result<i32>> {
         "help" | "--help" | "-h" => { println!("{HELP}"); Ok(0) }
         "--version" | "-V" => { println!("rattle-win {}", env!("CARGO_PKG_VERSION")); Ok(0) }
         "setup" if matches!(args.len(), 2 | 3) && args[1] == "zig" => setup::setup_zig(args.get(2).map(String::as_str)).map(|()| 0),
+        "setup" if matches!(args.len(), 2 | 3) && args[1] == "graphics" => crate::graphics::connect(args.get(2).map(String::as_str)).map(|()| 0),
         "setup" if matches!(args.len(), 2 | 3) && setup::tree_folder(&args[1]).is_some() => setup::setup_tree(&args[1], args.get(2).map(String::as_str)).map(|()| 0),
         "unpack" if args.len() == 3 => crate::unpack::unpack(Path::new(&args[1]), Path::new(&args[2])).map(|count| { println!("{count} files. Now try:\n  rattle-win in {}", args[2]); 0 }),
         "setup" if args.len() < 3 => setup::setup(args.get(1).map(String::as_str)).map(|()| 0),

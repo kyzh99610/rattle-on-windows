@@ -323,9 +323,9 @@ fn new_id() -> String {
 }
 
 /// The devices in `/dev`: the permissions, the number of the file, and what Linux calls the device.
-pub const DEVICES: [(&str, u32, [u64; 2]); 7] = [
+pub const DEVICES: [(&str, u32, [u64; 2]); 8] = [
     ("null", 0o666, [4, 0x103]), ("zero", 0o666, [5, 0x105]), ("full", 0o666, [6, 0x107]), ("random", 0o666, [7, 0x108]),
-    ("urandom", 0o666, [8, 0x109]), ("tty", 0o666, [11, 0x500]), ("ptmx", 0o666, [2, 0x502]),
+    ("urandom", 0o666, [8, 0x109]), ("tty", 0o666, [11, 0x500]), ("ptmx", 0o666, [2, 0x502]), ("dxg", 0o666, [12, 0xa7d]),
 ];
 
 pub fn device(name: &str) -> Option<(u32, [u64; 2])> {

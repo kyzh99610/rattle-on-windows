@@ -117,10 +117,10 @@ pub fn name_servers(adapters: &[Adapter]) -> Vec<IpAddr> {
 
 /// The files in `/dev` that only Linux has.
 #[derive(Clone, Copy)]
-enum Device { Zero, Full, Random }
+enum Device { Zero, Full, Random, Cards }
 
 pub fn device(name: &str) -> Option<Box<dyn Object>> {
-    Some(Box::new(match name { "/dev/zero" => Device::Zero, "/dev/full" => Device::Full, "/dev/random" | "/dev/urandom" => Device::Random, _ => return None }))
+    Some(Box::new(match name { "/dev/zero" => Device::Zero, "/dev/full" => Device::Full, "/dev/random" | "/dev/urandom" => Device::Random, crate::graphics::NAME => Device::Cards, _ => return None }))
 }
 
 pub fn random(to: &mut [u8]) -> i64 {
@@ -131,18 +131,19 @@ pub fn random(to: &mut [u8]) -> i64 {
 
 impl Object for Device {
     fn read(&self, to: &mut [u8]) -> Option<i64> {
-        if matches!(self, Device::Random) { return Some(random(to)); }
+        match self { Device::Random => return Some(random(to)), Device::Cards => return Some(-22), _ => {} }
         to.fill(0);
         Some(to.len() as i64)
     }
-    fn write(&self, from: &[u8]) -> Option<i64> { Some(if matches!(self, Device::Full) { -28 } else { from.len() as i64 }) }
+    fn write(&self, from: &[u8]) -> Option<i64> { Some(match self { Device::Full => -28, Device::Cards => -22, _ => from.len() as i64 }) }
     fn ready(&self) -> u32 { IN | OUT }
     fn turn(&self) -> &Turn { static NEVER: Turn = Turn::new(); &NEVER }
     fn news(&self) -> [u32; 2] { [0; 2] }
     fn mode(&self) -> u32 { 0o020666 }
+    fn draws(&self) -> bool { matches!(self, Device::Cards) }
     fn give(&self, _to: &crate::files::Receiver) -> Option<(u8, Vec<u8>)> {
         let mut rest = vec![];
-        ["/dev/zero", "/dev/full", "/dev/random"][*self as usize].to_string().put(&mut rest);
+        ["/dev/zero", "/dev/full", "/dev/random", crate::graphics::NAME][*self as usize].to_string().put(&mut rest);
         Some((crate::events::DEVICE, rest))
     }
 }

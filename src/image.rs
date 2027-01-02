@@ -75,6 +75,9 @@ pub fn comes_from_call(at: u64) -> bool {
     before[2] == 0xe8 || [5, 4, 1, 0].iter().any(|&n| before[n] == 0xff && before[n + 1] >> 3 & 7 == 2)
 }
 
+/// Whether the code of a library with such a name lies in there.
+pub fn holds(start: u64, end: u64, is_it: impl Fn(&str) -> bool) -> bool { parts().any(|p| start <= p.code.0 && p.code.1 <= end && is_it(&p.name)) }
+
 /// How far into the program or into which library an address is, for messages.
 pub fn place_of(at: u64) -> String {
     let at = shown(at);
@@ -365,7 +368,8 @@ pub fn rewrite_mapped(file: &[u8], name: &str, at: u64, size: u64, offset: u64) 
         let is_here = |address: u64, length: u64| { let to = base.wrapping_add(address); to >= at && to + length <= at + size };
         found.patches.retain(|p| is_here(p.at, p.length as u64));
         found.traps.retain(|&t| is_here(t, 2));
-        if !found.patches.is_empty() || !found.traps.is_empty() { all.push((base, found, key)); }
+        // Without anything to change it's in the list as well, for messages and for who asks what is where.
+        if found.patches.is_empty() && found.traps.is_empty() { add_part(Part { name: name.to_string(), base, code: (at, at + size), ..Part::default() }); } else { all.push((base, found, key)); }
     }
     for (base, found, key) in all {
         let stubs = ((found.patches.len() * rewrite::STUB).max(1) as u64).next_multiple_of(PAGE);

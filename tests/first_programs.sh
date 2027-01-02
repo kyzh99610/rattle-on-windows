@@ -4,6 +4,7 @@
 # FOLDER is `rattle/tests/first_programs` of Rattle's source, and OPTION what goes to `rattle-win build`. LOADER is the
 # path of rattle-win.exe, and AT_ONCE says how many are made at the same time.
 here=$(cd "$(dirname "$0")" && pwd -W); export LOADER=$(realpath "${LOADER:-$here/../target/release/rattle-win.exe}")
+[ -d "$1" ] || { echo "there is no folder $1"; exit 1; }
 export FROM=$(cd "$1" && pwd) OPTION=$2 WORK=$(mktemp -d)
 
 # Git on Windows leaves a link as a file that holds the other one's name.

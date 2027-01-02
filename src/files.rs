@@ -1457,6 +1457,7 @@ pub unsafe fn device_control(number: u64, request: u64, to: u64) -> i64 {
     unsafe {
         match (request, &open.what) {
             (_, What::File(handle)) if is_console(*handle) && let Some(result) = terminal::control(request, to) => result,
+            (_, What::Object(object)) if object.draws() => crate::graphics::control(request, to),
             (_, What::Object(object)) if request != SET_NONBLOCKING && let Some(side) = object.terminal() => side.control(request, to),
             (SET_NONBLOCKING, _) => control(number, 4, (open.status() & !NONBLOCKING | if get::<u32>(to) != 0 { NONBLOCKING } else { 0 }) as u64),
             (UNREAD, What::Socket(_)) => net::unread(number, to),

@@ -17,9 +17,10 @@
 - **启动其他程序。** 证明过的程序可以启动 Windows 程序，也可以启动 Linux 程序。
 - **运行普通的 Linux 程序**，可以直接装 Alpine Linux 或 Ubuntu 的软件包：Python、GCC、Node.js、tmux、PostgreSQL 等等。
 - **使用带窗口的 Linux 程序**，例如 Firefox 和 GIMP，它们就是桌面上普通的窗口，也有声音。
+- **让 Linux 程序用上显卡。** Blender 可以用它画图，PyTorch 可以用 CUDA 在它上面计算。
 - **在 GitHub 上检查证明。** 有现成的 action，小项目只要 25 秒。
 
-[试一试](#试一试) · [C、C++ 和 Rust](#调用-cc-和-rust) · [Linux 程序](#运行别的-linux-程序) · [窗口和声音](#带窗口的-linux-程序) · [GitHub action](#在-github-上检查证明) · [命令](#命令) · [原理](#原理) · [测试结果](#测试结果) · [做不到的事](#做不到的事)
+[试一试](#试一试) · [C、C++ 和 Rust](#调用-cc-和-rust) · [Linux 程序](#运行别的-linux-程序) · [窗口和声音](#带窗口的-linux-程序) · [显卡](#显卡) · [GitHub action](#在-github-上检查证明) · [命令](#命令) · [原理](#原理) · [测试结果](#测试结果) · [做不到的事](#做不到的事)
 
 ## 试一试
 
@@ -139,9 +140,43 @@ WSL 里运行的是真正的 Linux，这里不是，所以[还有些事情做不
 - **能用的：** 键盘（按你的键盘布局）、鼠标、和 Windows 程序互相复制粘贴、把文件拖进窗口，高分辨率屏幕上文字也清晰。
 - **声音**从 Windows 当前使用的扬声器放出来。程序通过 PulseAudio 的库 `libpulse` 找到它，只认 ALSA 的程序要先 `apk add alsa-plugins-pulse`。不能录音，因为没有接麦克风。
 - **只支持 X11 的老程序**，要先装一次 `apk add xwayland xwayland-satellite mesa-egl`，之后和别的程序一样启动。Ubuntu 没有 `xwayland-satellite` 这个软件包，所以这类程序在 Ubuntu 里用不了。
-- **用不上显卡。** 画面全靠处理器来画，上面这类程序没有问题，3D 游戏就不行了。
+- **画面全靠处理器来画。** 上面这类程序没有问题。Ubuntu 里的程序还可以[改用显卡](#显卡)。
 
-我们在 Alpine 里试过 Firefox、GIMP、mpv、编辑器 Mousepad、终端 foot 和 xterm，还有 GNOME 和 KDE 的计算器。在 Ubuntu 里，mpv 要加上 `--gpu-sw` 选项。Ubuntu 的 Firefox 是 snap 包，在这里用不了。
+我们在 Alpine 里试过 Firefox、GIMP、mpv、编辑器 Mousepad、终端 foot 和 xterm，还有 GNOME 和 KDE 的计算器。在 Ubuntu 里，如果没有接上显卡，mpv 要加上 `--gpu-sw` 选项。Ubuntu 的 Firefox 是 snap 包，在这里用不了。
+
+## 显卡
+
+![Windows 上的 Linux 版 Blender，画面里是深色地面上的六十个彩色小球](docs/blender.jpg)
+
+图里是 Ubuntu 的 Blender，运行在 Windows 上，由一块 Intel Arc B580 来画。NVIDIA 和 AMD 的显卡也可以。运行一次 `setup graphics`，Ubuntu 里的程序就能用上显卡，同样不需要 WSL：
+
+```powershell
+.\rattle-win setup ubuntu
+.\rattle-win setup graphics
+.\rattle-win ubuntu apt-get update
+.\rattle-win ubuntu apt-get install -y blender libwayland-cursor0 libwayland-egl1
+.\rattle-win ubuntu blender
+```
+
+Blender 会带上 340 个软件包，我们装了四分钟。
+
+- **OpenGL 4.6**：Intel、NVIDIA 和 AMD 的显卡都能用，程序有没有窗口都可以。如果有好几块显卡，把 `MESA_D3D12_DEFAULT_ADAPTER_NAME` 设成显卡名字的一部分，例如 `NVIDIA`，就能指定用哪一块。
+- **CUDA**：NVIDIA 显卡装着平时用的 Windows 驱动就行。PyTorch 只要在 Python 虚拟环境里 `pip install torch`。两个 1500 × 1500 的矩阵相乘，我们的 RTX 4060 Ti 用了 0.6 毫秒，处理器用了大约 100 毫秒。
+- **OpenCL**：Intel 显卡先 `apt-get install intel-opencl-icd` 就能用。
+- **Vulkan** 目前还是靠处理器。
+
+能快多少要看程序。下面是 glmark2 里两项测试每秒画出的帧数，窗口大小 1280 × 720：
+
+| | 简单的场景 | 大片地形 |
+|---|---|---|
+| 处理器，16 核 | 430 | 31 |
+| 同一个处理器里的 AMD 核显 | 437 | 123 |
+| Intel Arc B580 | 185 | 145 |
+| NVIDIA RTX 4060 Ti | 281 | 197 |
+
+每一帧画好以后，都要先从显卡搬回普通内存，再由 Windows 显示出来，每次要花几毫秒。所以本来就很好画的画面不会变快。想让处理器来画，就设置 `GALLIUM_DRIVER=llvmpipe`。
+
+显卡厂商只为使用 glibc 的系统（例如 Ubuntu）提供驱动，所以在 Alpine 里用不了。
 
 ## 在 GitHub 上检查证明
 
@@ -180,6 +215,7 @@ jobs:
 | `rattle-win 程序 [参数]` | 运行 Linux 程序：Rattle 编译器生成的，或者[别的程序](#运行别的-linux-程序) |
 | `rattle-win setup alpine`（或 `ubuntu`） | 下载一个小型 Linux 系统 |
 | `rattle-win alpine [程序 参数]`（或 `ubuntu`） | 运行其中的程序，不写程序就打开 shell |
+| `rattle-win setup graphics [文件夹]` | 让 `ubuntu`（或者另一个类似的系统）里的程序能用显卡 |
 | `rattle-win unpack 压缩包 文件夹` | 从 `.tar.gz` 解压别的 Linux 系统 |
 | `rattle-win in 文件夹 [程序 参数]` | 和 `alpine` 一样，用的是那个文件夹里的系统 |
 | `rattle-win kill 进程号 [信号]` | 给正在等信号的程序发送 `TERM` 或别的信号 |
@@ -241,11 +277,20 @@ Linux 程序要显示窗口，是先把画面画进共享内存，再用一种�
 
 </details>
 
-设置 `RATTLE_WIN_TRACE=1` 可以打印每一次系统调用。设成 `2`，每次调用开始时也会打印，能看出是哪一个一直没有返回。设成 `main`，就只打印每个程序第一个线程的调用。
+<details>
+<summary>显卡</summary>
+
+Windows 里有 Linux 版的 Direct3D，显卡厂商的驱动里也有 Linux 版的驱动和 CUDA。它们本来是给 WSL 用的，都通过同一个设备 `/dev/dxg` 工作。在 WSL 里，由 Linux 内核把每个调用转交给 Windows。在这里，转交的是加载器。每个调用在 Windows 里都有一个对应的函数，用的数据结构连每个字段都一样，所以大多数调用可以直接交过去。OpenGL 来自 Mesa，它有一个用 Direct3D 来画图的驱动。
+
+如果没有装 WSL，`setup graphics` 会从微软的 WSL 安装包里下载其中的 2 MB，也就是 Direct3D 的三个库。它还会让 `apt` 避开 Mesa 26.2.4，因为那一版的这个驱动可能会把自己锁死。
+
+</details>
+
+设置 `RATTLE_WIN_TRACE=1` 可以打印每一次系统调用。设成 `2`，每次调用开始时也会打印，能看出是哪一个一直没有返回。设成 `main`，就只打印每个程序第一个线程的调用。无论设成哪个，程序崩溃时都会列出是哪些函数一路调用到那里的。
 
 ## 测试结果
 
-每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，安装并运行 Alpine Linux 和 Ubuntu 里的程序，在三个程序的窗口里打字，检查两个程序放出来的声音，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘（PCIe 5.0）、Windows 11 Pro。如果硬盘慢一些，第一次运行这类要读写很多文件的操作，可能会多花几秒。不需要这么高的配置，显卡也完全用不上。
+每次改动之后，GitHub 都会在一台 Windows Server 2025、16 GB 内存的电脑上重新编译本项目，证明并运行本页开头的程序、一个调用 C 的程序和一个启动其他程序的程序，编译并运行 [Rattle 的 26 个入门程序](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs)，安装并运行 Alpine Linux 和 Ubuntu 里的程序，在三个程序的窗口里打字，检查两个程序放出来的声音，再[确认写错的程序会被拒绝](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml)。其余结果和本页的时间都来自同一台电脑：Ryzen 9 9950X、128 GB DDR5-5600 内存、十铨 T-FORCE NVMe 固态硬盘（PCIe 5.0）、Windows 11 Pro。如果硬盘慢一些，第一次运行这类要读写很多文件的操作，可能会多花几秒。不需要这么高的配置。只有和[显卡](#显卡)有关的结果用到了它的显卡：16 GB 的 NVIDIA RTX 4060 Ti、12 GB 的 Intel Arc B580，以及处理器里的 AMD 核显。
 
 | 和 Linux 或 Rattle 的预期对比 | 结果 |
 |---|---|
@@ -263,6 +308,7 @@ Linux 程序要显示窗口，是先把画面画进共享内存，再用一种�
 - **输出和 Linux 相同。** [六个 C 程序](tests/c)会启动别的程序、复制自己、互相发信号、在多个上下文之间切换，并打印出经过。[另外十二个](tests/shared)检查动态库、文件和权限、文件变动通知、文件锁、终端、任务控制、共享内存、程序刚启动时收到的信号，以及带窗口的程序要用到的功能。GitHub 用 glibc 和 musl 两种 C 标准库各编译一遍（其中用 C++ 写的那个只用 glibc），在 Linux 和这里分别运行，每一行都必须相同。[一段 BusyBox shell 脚本](tests/busybox.sh)打印的 243 行也一样。
 - **软件包里的程序。** 在 Alpine 3.25 和 Ubuntu 26.04 里，我们都编译并运行了 C++ 和 Rust 程序，运行了 Java、带 worker 的 Node.js、PHP、Perl、Git、Make 和 FFmpeg，还有 Python 的 NumPy、`asyncio` 和 `multiprocessing` 的三种启动方式。在 Alpine 里，Vite 开发服务器能发现 Linux 程序和 Windows 程序保存的文件。在 Ubuntu 里，PostgreSQL 18 用并行进程完成了查询，它自带的压力测试 `pgbench` 没有一个事务失败；Redis 每秒回答大约 7 万个请求。当然，没试过的程序我们不能保证。
 - **窗口和声音。** 每次改动之后，[一个脚本](tests/windows.sh)会在终端窗口里打字、复制、粘贴、把窗口拉大，在一个 X11 程序里打字，再在编辑器里写中文并保存。它还会把[一段声音](tests/sound.c)放进文件，检查音量、音高和长度。我们把 Firefox 连续启动了 83 次，每次都正常打开。还没有试过的是：亲手用中文或日文输入法打字，以及播放途中换一个扬声器。
+- **显卡。** GitHub 的电脑没有显卡，所以[这些测试](tests/graphics.sh)在我们自己的电脑上跑。在每块显卡上，程序会往显存里写数据再读回来，在不断收到信号的同时等显卡完成工作，和另一个进程共用显存，再用 OpenGL 画图；在 NVIDIA 显卡上还会用 CUDA 计算。其中 Direct3D 和 OpenGL 的程序，我们每次同时开四个，一共跑了 74 次，没有一次出错。我们还用过 Blender、游戏 SuperTuxKart、mpv 和 GTK 的演示程序，用 PyTorch 训练了一个小网络，也用 OpenCL 算过。大模型和长时间运行都还没有试过。
 - **证明相同。** 我们拿一个由两个 crate 组成的程序，分别在 Windows 和 Linux 上运行 `contracts`、`theorem`、`typing` 和 `verdict` 这些步骤，五个结果逐字节相同。上面那个光线追踪程序，加不加 `--release`，两边生成的文件也都逐字节相同，Windows 上只给 4 GB 内存时也一样。
 - **拒绝也相同。** 把这个程序里的一个 `==` 改成 `!=`，两边都拒绝编译，报错信息一样。标准库的一个证明文件在复制时损坏了，也被查了出来。
 - **Rattle 自带的示例。** `tests/first_programs` 里的 26 个程序，我们用三种方式各做了一遍：带证明、带证明加 `--release`、`--unproved`。每一遍 26 个程序的输出和退出码都符合 Rattle 的预期。
@@ -274,9 +320,9 @@ Linux 程序要显示窗口，是先把画面画进共享内存，再用一种�
 
 ## 做不到的事
 
-- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 21,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
+- **自身只有很小一部分经过证明。** Rattle 的证明针对的是一个 Linux 模型。这里由加载器和 Windows 代替了 Linux，而没有任何东西证明它们的行为和那个模型一致。只有[加载器的一小部分](rules/src/lib.rt)用 Rattle 证明过：怎样记录内存和文件锁的占用情况，怎样对大小和时间取整。例如，它为新内存挑选的位置，一定没有正在使用。这大约是 22,000 行代码里的 100 行。所以，一个程序的可信范围只到系统调用为止。其余部分，我们靠[反复和 Linux 对比](#测试结果)。
 - **不能证明 C 代码或其他程序。** 它能运行它们，但证明里只能相信它们的承诺。
-- **不是完整的 Linux。** 这里没有 Linux 内核，所以容器和 `gdb` 这样的调试器都用不了。程序可以显示[窗口](#带窗口的-linux-程序)、播放声音，但用不了显卡和麦克风。文件变动时程序能收到通知（`inotify`），但如果只是有人打开或读取文件，就收不到。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
+- **不是完整的 Linux。** 这里没有 Linux 内核，所以容器和 `gdb` 这样的调试器都用不了。程序可以显示[窗口](#带窗口的-linux-程序)、播放声音、使用[显卡](#显卡)，但用不了麦克风，Vulkan 也只能靠处理器。文件变动时程序能收到通知（`inotify`），但如果只是有人打开或读取文件，就收不到。程序用到还没做的系统调用时会得到错误 `ENOSYS`，设置 `RATTLE_WIN_TRACE=1` 可以看到是哪一个。
 - **不能把用户隔开。** 这里的 Linux 系统会记住文件的所有者和权限，但不会真的拦人。运行的所有程序都拥有你的权限。
 - **不能代替 Bazel。** `rattle-win` 不能从网上下载 Rattle 的 crate，也不支持给某个 crate 单独设置选项。代码一有改动，`check` 和 `build` 就重新证明整个 crate。只有 `watch` 会跳过没改动的部分，做法和 Rattle 自己的 `.dev` 目标一样。
 
@@ -302,4 +348,4 @@ cargo build --release
 
 ## 许可证
 
-Apache-2.0。Rattle 版权归 Anthropic PBC 所有（Copyright 2026），使用同样的许可证。工具链包含 Rattle 的编译器和标准库，转发时请一并附上 `notices` 文件夹里的许可证。带有 C 代码的程序还包含 [musl](https://musl.libc.org) 的一部分，它使用 MIT 许可证。
+Apache-2.0。Rattle 版权归 Anthropic PBC 所有（Copyright 2026），使用同样的许可证。工具链包含 Rattle 的编译器和标准库，转发时请一并附上 `notices` 文件夹里的许可证。带有 C 代码的程序还包含 [musl](https://musl.libc.org) 的一部分，它使用 MIT 许可证。`setup` 为显卡或 Linux 系统下载的东西，使用各自作者的许可证。

@@ -842,6 +842,8 @@ pub fn variables() -> Vec<Vec<u8>> {
         if of("WAYLAND_DISPLAY").is_none() && of("XDG_RUNTIME_DIR").is_none() && display::is_possible() { text.extend([format!("XDG_RUNTIME_DIR={}", display::FOLDER), format!("WAYLAND_DISPLAY={}", display::SOCKET)]); }
         if of("PULSE_SERVER").is_none() { text.push(format!("PULSE_SERVER={}", sound::address())); }
         if of("DISPLAY").is_none() { text.push(format!("DISPLAY={}", display::older::DISPLAY)); }
+        // Mesa has a driver for the cards, and only takes it by itself if it finds no other.
+        if of("GALLIUM_DRIVER").is_none() && tree::root().is_some_and(crate::graphics::is_connected) { text.push("GALLIUM_DRIVER=d3d12".into()); }
         return text.into_iter().map(String::into_bytes).collect();
     }
     for (name, value) in [("HOME", of("USERPROFILE").map(|home| files::linux_name(&home))), ("USER", of("USERNAME")), ("TERM", Some("xterm-256color".into()))] {

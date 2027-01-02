@@ -452,6 +452,8 @@ pub fn protect(at: u64, size: u64, protection: u64) -> i64 {
 }
 
 pub fn map(wanted: u64, size: u64, protection: u64) -> i64 {
+    // CUDA needs addresses that a card can use as well. It only asks for them, and gives up if it gets others.
+    if protection == 0 && size >= HUGE && wanted != 0 && !ARENA.lock().unwrap().in_range(wanted, size) && let at @ 1.. = map_at(wanted, size, 0) { return at; }
     if protection == 0 && let Some(size) = pages(size) {
         let mut arena = ARENA.lock().unwrap();
         let Some(at) = arena.find(size, wanted) else { return ENOMEM };
@@ -648,6 +650,7 @@ pub fn map_at(at: u64, size: u64, protection: u64) -> i64 {
 
 pub fn unmap(at: u64, size: u64) -> i64 {
     let Some(size) = pages(size) else { return EINVAL };
+    if crate::image::holds(at, at + size, crate::graphics::is_called_late) { return 0; }
     let mut arena = ARENA.lock().unwrap();
     if arena.unmap_files(at, size) { return 0; }
     let Some(parts) = arena.parts(at, size) else { return EINVAL };

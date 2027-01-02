@@ -85,6 +85,10 @@ pub trait Object: Send + Sync {
     fn pair(&self) -> Option<&Paired> { None }
     fn local(&self) -> Option<&Local> { None }
     fn terminal(&self) -> Option<&Side> { None }
+    /// Whether its calls are for the graphics cards.
+    fn draws(&self) -> bool { false }
+    /// What Windows knows it by, if a call may hand that on.
+    fn handle(&self) -> Option<Handle> { None }
     /// The name of a folder that only Linux has.
     fn folder(&self) -> Option<&str> { None }
     /// How long a read waits for anything at all, if not for ever.
@@ -113,6 +117,7 @@ pub const LOCAL: u8 = 10;
 pub const TERMINAL: u8 = 11;
 pub const WATCHES: u8 = 12;
 pub const ENDING: u8 = 13;
+pub const ON_CARD: u8 = 14;
 
 /// Something that another process gave to this one.
 pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
@@ -128,6 +133,7 @@ pub fn receive(kind: u8, from: &mut &[u8]) -> Option<Box<dyn Object>> {
         TERMINAL => Box::new(ptys::receive(from)?),
         WATCHES => Box::new(Watches::receive(from)),
         ENDING => Box::new(Ending::receive(from)),
+        ON_CARD => crate::graphics::receive(from),
         _ => return None,
     })
 }
@@ -367,6 +373,16 @@ pub fn sleep_until(end: Instant) -> bool {
         if signals::interrupts() { return false; }
         tools.set_clock(end);
         if let Some(_waits) = signals::waiting_for(tools.wake) { unsafe { WaitForMultipleObjects(2, [tools.wake, tools.clock].as_ptr(), 0, u32::MAX) }; }
+    })
+}
+
+/// Waits for something of Windows'. False means that a signal came first.
+pub fn wait_for_event(event: Handle) -> bool {
+    TOOLS.with(|tools| loop {
+        // What is there already doesn't need anything else.
+        if unsafe { WaitForSingleObject(event, 0) } == 0 { return true; }
+        if signals::interrupts() { return false; }
+        if let Some(_waits) = signals::waiting_for(tools.wake) && unsafe { WaitForMultipleObjects(2, [event, tools.wake].as_ptr(), 0, u32::MAX) } == 0 { return true; }
     })
 }
 

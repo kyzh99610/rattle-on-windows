@@ -7,9 +7,10 @@
 //! code keeps data below `rsp`, and for the same reason nothing here relies on Windows handling a fault.
 
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionBlock,
+    BlockEncoder, BlockEncoderOptions, Code, FlowControl, Instruction, InstructionBlock,
     InstructionInfoFactory, MemoryOperand, Mnemonic, OpKind, Register,
 };
+use crate::newer::{self, Reader};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -59,8 +60,8 @@ fn reachable(code: &[u8], start: u64) -> Vec<Instruction> {
     while let Some(mut at) = todo.pop() {
         while !seen.contains_key(&at) {
             let Some(rest) = at.checked_sub(start).and_then(|from| code.get(from as usize..)).filter(|c| !c.is_empty()) else { break };
-            let i = Decoder::with_ip(64, rest, at, DecoderOptions::NONE).decode();
-            if i.is_invalid() { break; }
+            let Some(i) = Reader::new(rest, at).next() else { break };
+            if i.is_invalid() && newer::length(rest).is_none() { break; }
             seen.insert(at, i);
             if i.op0_kind() == OpKind::NearBranch64 { todo.push(i.near_branch_target()); }
             if matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Exception) { break; }
@@ -73,7 +74,7 @@ fn reachable(code: &[u8], start: u64) -> Vec<Instruction> {
 /// Reads one function, whose bytes are `code` and which starts at `start`.
 pub fn read_function(code: &[u8], start: u64, has_size: bool, found: &mut Found) -> Result<(), String> {
     if !is_worth_reading(code) { return Ok(()); }
-    let list = if has_size { Decoder::with_ip(64, code, start, DecoderOptions::NONE).into_iter().collect() } else { reachable(code, start) };
+    let list = if has_size { Reader::new(code, start).collect() } else { reachable(code, start) };
     let targets: HashSet<u64> = list.iter().filter(|i| matches!(i.op0_kind(), OpKind::NearBranch64)).map(|i| i.near_branch_target()).collect();
     let mut taken = 0;
     for (n, i) in list.iter().enumerate() { if is_ours(i) { add_patch(&list, n, &|at| targets.contains(&at), &mut taken, found)?; } }
@@ -108,7 +109,7 @@ pub fn read_plain(code: &[u8], address: u64, found: &mut Found) -> Result<(), St
     const PART: usize = 1 << 17;
     /// As many neighbours as `around` could ever want.
     const NEAR: usize = 5;
-    let decode = |at: usize| Decoder::with_ip(64, &code[at..], address + at as u64, DecoderOptions::NONE);
+    let decode = |at: usize| Reader::new(&code[at..], address + at as u64);
     let starts: Vec<usize> = (0..code.len().div_ceil(PART)).filter_map(|n| if n == 0 { Some(0) } else { start_near(code, n * PART) }).collect();
     let targets: Vec<AtomicU64> = (0..code.len() / 64 + 1).map(|_| AtomicU64::new(0)).collect();
     let (next, parts) = (AtomicUsize::new(0), Mutex::new(vec![]));
@@ -118,7 +119,7 @@ pub fn read_plain(code: &[u8], address: u64, found: &mut Found) -> Result<(), St
             // A few more, for those at the edge.
             let mut list: Vec<Instruction> = Vec::with_capacity(PART / 3);
             let mut beyond = 0;
-            for i in &mut decode(starts[n]) {
+            for i in decode(starts[n]) {
                 if i.op0_kind() == OpKind::NearBranch64 && let Some(to) = i.near_branch_target().checked_sub(address).filter(|&to| to < code.len() as u64) {
                     targets[to as usize / 64].fetch_or(1 << (to % 64), SeqCst);
                 }
@@ -162,7 +163,7 @@ pub fn read_regions(code: &[u8], address: u64, regions: &[Region], found: &mut F
     const NEAR: usize = 5;
     const PART: u64 = 1 << 17;
     let bytes = |r: &Region| &code[(r.start - address) as usize..(r.end - address) as usize];
-    let decode = |r: &Region| Decoder::with_ip(64, bytes(r), r.start, DecoderOptions::NONE);
+    let decode = |r: &Region| Reader::new(bytes(r), r.start);
     // Parts of about the same size, as functions are anything from a few bytes to many pages.
     let split = |regions: &[Region]| {
         let (mut parts, mut size) = (vec![vec![]], 0);
@@ -181,7 +182,7 @@ pub fn read_regions(code: &[u8], address: u64, regions: &[Region], found: &mut F
     let mut windows: Vec<(Vec<Instruction>, usize)> = side_by_side(&split(&worth), |part| {
         let mut windows = vec![];
         for r in part {
-            let list: Vec<Instruction> = decode(r).into_iter().collect();
+            let list: Vec<Instruction> = decode(r).collect();
             list.iter().for_each(&note);
             for (n, _) in list.iter().enumerate().filter(|&(n, i)| is_ours(i) && (r.is_function || is_surely_code(&list, n))) {
                 let first = n.saturating_sub(NEAR);
@@ -191,7 +192,7 @@ pub fn read_regions(code: &[u8], address: u64, regions: &[Region], found: &mut F
         windows
     }).into_iter().flatten().collect();
     if windows.iter().any(|(list, n)| list[*n].len() < JUMP) {
-        side_by_side(&split(&rest), |part| for r in part { decode(r).into_iter().for_each(|i| note(&i)) });
+        side_by_side(&split(&rest), |part| for r in part { decode(r).for_each(|i| note(&i)) });
     }
     windows.sort_by_key(|(list, n)| list[*n].ip());
     let is_target = |at: u64| at.checked_sub(address).is_some_and(|to| targets.get(to as usize / 64).is_some_and(|t| t.load(SeqCst) >> (to % 64) & 1 != 0));
@@ -299,7 +300,7 @@ fn start_near(code: &[u8], at: usize) -> Option<usize> {
         let from = at.saturating_sub(back);
         let end = (at + 64).min(code.len());
         let reads: Vec<Vec<usize>> = (from..from + LONGEST).map(|start| {
-            let mut all: Vec<usize> = Decoder::with_ip(64, &code[start..end], start as u64, DecoderOptions::NONE).into_iter().map(|i| i.ip() as usize).collect();
+            let mut all: Vec<usize> = Reader::new(&code[start..end], start as u64).map(|i| i.ip() as usize).collect();
             all.retain(|&ip| ip >= at);
             all
         }).collect();
@@ -507,6 +508,7 @@ pub fn functions(file: &[u8]) -> Option<Vec<Function>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_x86::{Decoder, DecoderOptions};
 
     const SLOTS: Slots = Slots { context: 0x1480, pointer: 0x1488, second_pointer: 0x1498, spare: 0x1490, second_spare: 0x14a0 };
 

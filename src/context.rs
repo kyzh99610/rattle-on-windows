@@ -387,6 +387,12 @@ pub unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 
             (*context).redirect(registers, rw_interrupted as *const () as u64);
             return -1;
         }
+        if crate::calls::is_traced() {
+            (*context).take(registers);
+            let c = &*context;
+            eprintln!("[{} crashes at {}, address {address:#x}, called by {}\n rax {:x} rbx {:x} rcx {:x} rdx {:x} rsi {:x} rdi {:x} rbp {:x} rsp {:x}\n r8 {:x} r9 {:x} r10 {:x} r11 {:x} r12 {:x} r13 {:x} r14 {:x} r15 {:x}]", GetCurrentThreadId(),
+                image::place_of(*rip), callers(c.rsp), c.rax, c.rbx, c.rcx, c.rdx, c.rsi, c.rdi, c.rbp, c.rsp, c.r8, c.r9, c.r10, c.r11, c.r12, c.r13, c.r14, c.r15);
+        }
         registers.add(0x80).cast::<u64>().write(code as u64);
         registers.add(0x88).cast::<u64>().write(*rip);
         registers.add(0x98).cast::<u64>().write((*context).host_rsp - 40);
@@ -419,14 +425,20 @@ pub unsafe fn what_it_does(thread: Handle, context: *const Context) -> String {
         let name = String::from_utf8_lossy(&c.name).trim_end_matches('\0').to_string();
         let (what, rsp) = if image::is_program(rip) { (format!("runs at {}", image::place_of(rip)), get::<u64>(at as u64 + 0x98)) }
             else { (format!("is in call {} {:x?} at {}", c.rax, [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9], image::place_of(c.rip)), c.rsp) };
-        let mut stack = [0u64; 512];
-        ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), std::ptr::null_mut());
-        let callers: Vec<String> = stack.iter().filter(|&&at| image::comes_from_call(at)).take(12).map(|&at| image::place_of(at)).collect();
         let ([mut user, mut kernel], mut rest) = ([0u64; 2], [0u64; 2]);
         let [created, ended] = &mut rest;
         GetThreadTimes(thread, created, ended, &mut kernel, &mut user);
-        format!("{name:?} ({} ms) {what}, called by {}", (user + kernel) / 10_000, callers.join(", "))
+        format!("{name:?} ({} ms) {what}, called by {}", (user + kernel) / 10_000, callers(rsp))
     }
+}
+
+/// Who called, as far as the top of a stack tells. Places that a call comes back to may also be old ones.
+unsafe fn callers(rsp: u64) -> String {
+    let mut stack = [0u64; 512];
+    for (n, part) in stack.chunks_mut(64).enumerate() {
+        unsafe { ReadProcessMemory(GetCurrentProcess(), (rsp + n as u64 * 512) as *const _, part.as_mut_ptr().cast(), size_of_val(part), std::ptr::null_mut()) };
+    }
+    stack.iter().filter(|&&at| image::comes_from_call(at)).take(12).map(|&at| image::place_of(at)).collect::<Vec<_>>().join(", ")
 }
 
 /// Makes another thread look for signals, if it runs the program's code or is about to go back to it. In all other

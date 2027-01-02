@@ -17,9 +17,10 @@ Both runs are real, and their output is shortened. In the second one the compile
 - **Start other programs** from a proved one, Windows' and Linux'.
 - **Run ordinary Linux programs**, with the packages of Alpine Linux or Ubuntu: Python, GCC, Node.js, tmux, PostgreSQL and many more.
 - **Use Linux programs with windows**, such as Firefox and GIMP, as ordinary windows on your desktop, with sound.
+- **Use your graphics card** in Linux programs. Blender draws with it, and PyTorch calculates on it with CUDA.
 - **Check proofs on GitHub** with a ready-made action. A small crate takes 25 seconds.
 
-[Try it](#try-it) · [C, C++ and Rust](#call-c-c-and-rust) · [Linux programs](#run-other-linux-programs) · [Windows and sound](#linux-programs-with-windows) · [GitHub action](#check-proofs-on-github) · [Commands](#commands) · [How it works](#how-it-works) · [What we tested](#what-we-tested) · [What it doesn't do](#what-it-doesnt-do)
+[Try it](#try-it) · [C, C++ and Rust](#call-c-c-and-rust) · [Linux programs](#run-other-linux-programs) · [Windows and sound](#linux-programs-with-windows) · [Graphics cards](#graphics-cards) · [GitHub action](#check-proofs-on-github) · [Commands](#commands) · [How it works](#how-it-works) · [What we tested](#what-we-tested) · [What it doesn't do](#what-it-doesnt-do)
 
 ## Try it
 
@@ -139,9 +140,43 @@ In an empty Alpine, that installed 161 packages in 11 seconds. They take 700 MB.
 - **What works:** the keyboard with your layout, the mouse, copy and paste with Windows programs in both directions, dropping files into a window, and sharp text on screens with a high resolution.
 - **Sound** goes to the loudspeakers that Windows uses. Programs find it through PulseAudio's library, `libpulse`. Those that only know ALSA need `apk add alsa-plugins-pulse`. Nothing can record: there is no microphone.
 - **Older programs** that only know X11 need `apk add xwayland xwayland-satellite mesa-egl` once. After that, they start like all others. Ubuntu has no package of `xwayland-satellite`, so there they don't work.
-- **The graphics card isn't used.** Your processor draws everything. That's fine for programs like these, but not for 3D games.
+- **Your processor draws everything.** That's fine for programs like these. For Ubuntu's, you can [use your graphics card](#graphics-cards) instead.
 
-We tried Firefox, GIMP, mpv, the editor Mousepad, the terminals foot and xterm, and the calculators of GNOME and KDE in Alpine. In Ubuntu, mpv needs the option `--gpu-sw`. Ubuntu's Firefox is a snap, which doesn't work here.
+We tried Firefox, GIMP, mpv, the editor Mousepad, the terminals foot and xterm, and the calculators of GNOME and KDE in Alpine. In Ubuntu, mpv needs the option `--gpu-sw` as long as it can't use a graphics card. Ubuntu's Firefox is a snap, which doesn't work here.
+
+## Graphics cards
+
+![Blender for Linux on Windows, with sixty coloured balls on a dark floor](docs/blender.jpg)
+
+This is Ubuntu's Blender on Windows, and an Intel Arc B580 draws it. Cards from NVIDIA and AMD work too. `setup graphics` lets the programs in Ubuntu use them, and needs no WSL either:
+
+```powershell
+.\rattle-win setup ubuntu
+.\rattle-win setup graphics
+.\rattle-win ubuntu apt-get update
+.\rattle-win ubuntu apt-get install -y blender libwayland-cursor0 libwayland-egl1
+.\rattle-win ubuntu blender
+```
+
+Blender brings 340 packages along, which took four minutes.
+
+- **OpenGL 4.6** works on cards from Intel, NVIDIA and AMD, for programs with and without windows. If you have more than one card, set `MESA_D3D12_DEFAULT_ADAPTER_NAME` to a part of its name, such as `NVIDIA`.
+- **CUDA** works on NVIDIA's cards with your usual driver for Windows. PyTorch needs nothing but `pip install torch` in a virtual environment of Python. Our RTX 4060 Ti multiplied two matrices of 1500 × 1500 numbers in 0.6 ms, and the processor took about 100.
+- **OpenCL** works on Intel's cards after `apt-get install intel-opencl-icd`.
+- **Vulkan** still runs on your processor.
+
+How much you gain depends on the program. These are pictures per second in a window of 1280 × 720, from two tests of glmark2:
+
+| | A simple scene | A large landscape |
+|---|---|---|
+| Processor, 16 cores | 430 | 31 |
+| Graphics inside the same processor (AMD) | 437 | 123 |
+| Intel Arc B580 | 185 | 145 |
+| NVIDIA RTX 4060 Ti | 281 | 197 |
+
+Each finished picture goes from the card back to ordinary memory before Windows shows it. That costs a few milliseconds every time, so what is easy to draw gains nothing. To let the processor draw, set `GALLIUM_DRIVER=llvmpipe`.
+
+The makers only offer their drivers for systems with the C library glibc, such as Ubuntu. So this doesn't work in Alpine.
 
 ## Check proofs on GitHub
 
@@ -180,6 +215,7 @@ Each line under `run` is one of the [commands](#commands), without the `rattle-w
 | `rattle-win PROGRAM [ARGS]` | Runs a Linux program: one that Rattle's compiler made, or [any other](#run-other-linux-programs) |
 | `rattle-win setup alpine`, or `ubuntu` | Downloads a small Linux system |
 | `rattle-win alpine [PROGRAM ARGS]`, or `ubuntu` | Runs a program in it, or its shell |
+| `rattle-win setup graphics [FOLDER]` | Lets the programs in `ubuntu`, or in another system like it, use the graphics cards |
 | `rattle-win unpack ARCHIVE FOLDER` | Unpacks another Linux system from a `.tar.gz` |
 | `rattle-win in FOLDER [PROGRAM ARGS]` | The same as `alpine`, for the system in that folder |
 | `rattle-win kill PID [SIGNAL]` | Sends `TERM` or another signal to a running program that waits for it |
@@ -241,11 +277,20 @@ A Linux program shows a window by drawing into shared memory and telling a displ
 
 </details>
 
-Set `RATTLE_WIN_TRACE=1` to print each system call. With `2` it also prints when each one begins, which shows the one that never ends. With `main` it prints only those of each program's first thread.
+<details>
+<summary>Graphics cards</summary>
+
+Windows has Linux versions of Direct3D, and the makers' drivers bring Linux versions of theirs and of CUDA. They are for WSL, and they all talk to one device, `/dev/dxg`. In WSL, Linux's kernel passes each of those calls on to Windows. Here the loader does that. Every call has a function in Windows that takes the same structure, field by field, so most of them go straight on. OpenGL comes from Mesa, which has a driver that draws with Direct3D.
+
+If WSL isn't installed, `setup graphics` downloads 2 MB out of Microsoft's package of it, which are the three libraries of Direct3D. It also keeps `apt` from taking Mesa 26.2.4, whose driver for this can lock itself out.
+
+</details>
+
+Set `RATTLE_WIN_TRACE=1` to print each system call. With `2` it also prints when each one begins, which shows the one that never ends. With `main` it prints only those of each program's first thread. With each of them, a program that crashes also says which functions led there.
 
 ## What we tested
 
-After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, types into windows of three programs and listens to what two play, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD with PCIe 5.0 and Windows 11 Pro. With a slower drive, what reads or writes many files, such as the first run, can take some seconds more. You don't need one like it, and graphics cards play no part.
+After every change, GitHub builds this project on a PC with Windows Server 2025 and 16 GB of memory. There it proves and runs the program from the top of this page, one that calls C and one that starts others, makes [Rattle's 26 first programs](https://github.com/anthropics/rattle/tree/main/rattle/tests/first_programs), installs and runs programs of Alpine Linux and Ubuntu, types into windows of three programs and listens to what two play, and [checks that a wrong program is refused](https://github.com/kyzh99610/rattle-on-windows/actions/workflows/check.yml). The other results, and the times on this page, are from one PC: Ryzen 9 9950X, 128 GB of DDR5-5600 memory, a T-FORCE NVMe SSD with PCIe 5.0 and Windows 11 Pro. With a slower drive, what reads or writes many files, such as the first run, can take some seconds more. You don't need one like it. Only the results about [graphics](#graphics-cards) have to do with its cards: an NVIDIA RTX 4060 Ti with 16 GB, an Intel Arc B580 with 12 GB and the AMD graphics in the processor.
 
 | Compared with Linux, or with what Rattle expects | Result |
 |---|---|
@@ -263,6 +308,7 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 - **The same words as Linux.** [Six C programs](tests/c) start programs, copy themselves, send each other signals and switch between contexts, and print what happens. [Twelve more](tests/shared) are about shared libraries, files and their permissions, hearing of changed files, locks, terminals, job control, shared memory, signals that come early, and what programs with windows need. GitHub builds them with two C libraries, glibc and musl, runs them on Linux and here, and every line has to be the same. Only the one in C++ is just for glibc. So does what [a script of BusyBox's shell](tests/busybox.sh) prints, which is 243 lines.
 - **Programs from packages.** In both Alpine 3.25 and Ubuntu 26.04, we compiled and ran programs in C++ and Rust, and ran Java, Node.js with workers, PHP, Perl, Git, Make and FFmpeg, and Python with NumPy, `asyncio` and all three ways of `multiprocessing`. In Alpine, a Vite development server noticed files that Linux and Windows programs saved. In Ubuntu, PostgreSQL 18 answered queries with parallel workers, and no transaction of its benchmark `pgbench` failed. Redis answered about 70,000 requests in a second. Only what we looked at is known to work, of course.
 - **Windows and sound.** After every change, [a script](tests/windows.sh) types into a terminal, copies, pastes, makes the window larger, types into an X11 program, writes Chinese into an editor and saves it. It also [plays sound](tests/sound.c) into a file, and checks how loud, how high and how long it is. We started Firefox 83 times in a row, and it came up each time. We haven't yet tried an input method for Chinese or Japanese by hand, or switching to other loudspeakers while something plays.
+- **Graphics cards.** GitHub's PCs have none, so we run [these tests](tests/graphics.sh) on ours. On each card, programs fill memory and read it back, wait for the card while signals arrive, share its memory with another process, and draw with OpenGL. On NVIDIA's, one also calculates with CUDA. We ran those for Direct3D and OpenGL 74 times, four at once, and none failed. We also used Blender, the game SuperTuxKart, mpv and GTK's demo, trained a small network with PyTorch, and calculated with OpenCL. We tried no large models and no long sessions.
 - **The same proofs.** For a program with two crates, we ran the steps `contracts`, `theorem`, `typing` and `verdict` here and on Linux. All five results were the same, byte for byte. So was the finished ray tracer, with `--release` and without, even when Windows had only 4 GB for it.
 - **The same refusals.** When we turned an `==` in that program into `!=`, both refused it, with the same message. A proof file of the library that was damaged while copying was refused too.
 - **Rattle's examples.** We made the 26 programs in its `tests/first_programs` in three ways: proved, proved with `--release`, and with `--unproved`. Each time, all 26 gave the output and the exit code that Rattle expects.
@@ -274,9 +320,9 @@ After every change, GitHub builds this project on a PC with Windows Server 2025 
 
 ## What it doesn't do
 
-- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 21,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
+- **Prove much about itself.** Rattle proves things about a model of Linux. Here this loader and Windows take Linux's place, and nothing proves that they behave like that model. Only [a small part of the loader](rules/src/lib.rt) is proved, with Rattle: how it keeps track of memory and of locks on files, and how it rounds sizes and times. When it picks a place for new memory, for example, nothing there is in use. That is about 100 of 22,000 lines. So treat a program as verified down to its system calls, and no further. For the rest, we [compare it with Linux](#what-we-tested), again and again.
 - **Prove anything about C code or other programs.** It runs them, and a proof has to take their word.
-- **Be a whole Linux.** There is no Linux kernel here, so containers and debuggers such as `gdb` don't work. Programs can show [windows](#linux-programs-with-windows) and play sound, but can't use the graphics card or a microphone. They hear when a file changes (`inotify`), but not when somebody only opens or reads one. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
+- **Be a whole Linux.** There is no Linux kernel here, so containers and debuggers such as `gdb` don't work. Programs can show [windows](#linux-programs-with-windows), play sound and use [graphics cards](#graphics-cards), but there is no microphone, and Vulkan runs on the processor. They hear when a file changes (`inotify`), but not when somebody only opens or reads one. A system call that is missing fails with `ENOSYS`, and `RATTLE_WIN_TRACE=1` shows which.
 - **Keep users apart.** The Linux systems here remember owners and permissions, but don't enforce them. Everything that runs has your rights.
 - **Replace Bazel.** `rattle-win` has no Rattle crates from the network and no special settings for a crate. `check` and `build` prove a whole crate again after any change to it. Only `watch` skips what hasn't changed, as Rattle's own `.dev` targets do.
 
@@ -302,4 +348,4 @@ The toolchain holds Rattle's compiler, its library and the checked proofs of bot
 
 ## License
 
-Apache-2.0. Rattle is Copyright 2026 Anthropic PBC and under the same license. A toolchain holds Rattle's compiler and library, so if you pass one on, pass on the licenses in its `notices` folder too. A program with C code also holds parts of [musl](https://musl.libc.org), which is under the MIT license.
+Apache-2.0. Rattle is Copyright 2026 Anthropic PBC and under the same license. A toolchain holds Rattle's compiler and library, so if you pass one on, pass on the licenses in its `notices` folder too. What `setup` downloads for the graphics cards or for a Linux system is under the licenses of those who made it. A program with C code also holds parts of [musl](https://musl.libc.org), which is under the MIT license.
